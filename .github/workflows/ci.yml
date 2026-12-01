@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Nim ${{ matrix.nim-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        nim-version: ["stable"]
+        include:
+          # 2.0.10 is the minimum supported.
+          - os: ubuntu-latest
+            nim-version: "2.0.10"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: ${{ matrix.nim-version }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The rg oracle tests skip themselves when rg is missing.
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install ripgrep (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ripgrep
+
+      - name: Install ripgrep (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ripgrep -y --no-progress
+
+      - name: Install dependencies
+        run: nimble install --depsOnly -y
+
+      - name: Type-check the Windows branches
+        if: runner.os != 'Windows'
+        run: nim check --path:src --os:windows src/shirabe.nim
+
+      - name: Run the test suite
+        run: nimble test -y
+
+      - name: Build and run the CLI
+        shell: bash
+        run: |
+          nimble build -y
+          ./sb --version
+          test "$(./sb -c -F 'proc main*' src/shirabe/cli.nim)" = 1
