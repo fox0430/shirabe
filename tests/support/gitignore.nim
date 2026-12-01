@@ -8,6 +8,11 @@ proc initRepository*(isolated: IsolatedEnv, root: string) =
   let res = isolated.git(root, @["init", "-q"])
   doAssert res.exitCode == 0, res.errorOutput
 
+proc configPath*(path: string): string =
+  ## `path` as a git config value. git reads `\` there as an escape, so a
+  ## Windows path is written with `/`, which git and Windows both accept.
+  path.replace('\\', '/')
+
 proc stdinPaths*(paths: openArray[string]): string =
   for path in paths:
     result.add path

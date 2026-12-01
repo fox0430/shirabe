@@ -107,6 +107,9 @@ proc newIsolatedEnv*(): IsolatedEnv =
       result.env[key] = value
 
   result.env["HOME"] = result.home
+  # rg on Windows finds the home through USERPROFILE, not HOME.
+  when defined(windows):
+    result.env["USERPROFILE"] = result.home
   result.env["XDG_CONFIG_HOME"] = result.xdgConfigHome
   result.env["GIT_CONFIG_NOSYSTEM"] = "1"
   # rg reads the system config even under GIT_CONFIG_NOSYSTEM.
@@ -118,6 +121,19 @@ proc newIsolatedEnv*(): IsolatedEnv =
 proc remove*(isolated: IsolatedEnv) =
   if isolated.root.len > 0 and dirExists(isolated.root):
     removeDir(isolated.root)
+
+proc readToEnd(stream: Stream): string =
+  ## Reads until end of file. `Stream.readAll` stops at the first read
+  ## shorter than its buffer, and a Windows pipe returns one whenever the
+  ## child flushes, as `git check-ignore --stdin` does after each path.
+  var buffer {.noinit.}: array[4096, char]
+  while true:
+    let count = stream.readData(addr buffer[0], buffer.len)
+    if count <= 0:
+      break
+    let start = result.len
+    result.setLen(start + count)
+    copyMem(addr result[start], addr buffer[0], count)
 
 proc run*(
     isolated: IsolatedEnv,
@@ -147,8 +163,8 @@ proc run*(
     if input.isSome:
       child.inputStream.write(input.get)
       child.inputStream.close()
-    result.output = child.outputStream.readAll()
-    result.errorOutput = child.errorStream.readAll()
+    result.output = child.outputStream.readToEnd()
+    result.errorOutput = child.errorStream.readToEnd()
     result.exitCode = child.waitForExit()
   finally:
     child.close()

@@ -94,6 +94,10 @@ proc checkAgainstRg(
   if showHidden:
     args.add "--hidden"
   var expected = rgFiles(isolated, root, args, checkAncestors)
+  # rg lists native paths; the stack takes `/` separated ones.
+  when defined(windows):
+    for path in expected.mitems:
+      path = path.replace('\\', '/')
   expected.sort()
   if actual != expected:
     checkpoint "stack has: " & $actual
@@ -568,30 +572,32 @@ suite "info/exclude":
       ],
     )
 
-  test "commondir keeps leading and trailing spaces like git":
-    let fixture = newFixture()
-    defer:
-      fixture.remove()
-    let isolated = newIsolatedEnv()
-    defer:
-      isolated.remove()
+  # Windows drops trailing spaces from names, so " common " cannot exist there.
+  when not defined(windows):
+    test "commondir keeps leading and trailing spaces like git":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
 
-    discard fixture.gitFile("gitdirs/wt", rel = "work/.git")
-    discard fixture.file("work/gitdirs/wt/commondir", "../ common \r\n")
-    discard fixture.file("work/gitdirs/ common /info/exclude", "*.log\n")
-    discard fixture.file("work/gitdirs/common/info/exclude", "*.txt\n")
-    discard fixture.file("work/a.log")
-    discard fixture.file("work/b.txt")
+      discard fixture.gitFile("gitdirs/wt", rel = "work/.git")
+      discard fixture.file("work/gitdirs/wt/commondir", "../ common \r\n")
+      discard fixture.file("work/gitdirs/ common /info/exclude", "*.log\n")
+      discard fixture.file("work/gitdirs/common/info/exclude", "*.txt\n")
+      discard fixture.file("work/a.log")
+      discard fixture.file("work/b.txt")
 
-    # git strips only the trailing CR and LF, so the spaced name is used.
-    checkFiles(
-      isolated,
-      fixture.path("work"),
-      [
-        "b.txt", "gitdirs/ common /info/exclude", "gitdirs/common/info/exclude",
-        "gitdirs/wt/commondir",
-      ],
-    )
+      # git strips only the trailing CR and LF, so the spaced name is used.
+      checkFiles(
+        isolated,
+        fixture.path("work"),
+        [
+          "b.txt", "gitdirs/ common /info/exclude", "gitdirs/common/info/exclude",
+          "gitdirs/wt/commondir",
+        ],
+      )
 
   test "anchored exclude patterns count from the repository root":
     let fixture = newFixture()
@@ -843,7 +849,8 @@ suite "global ignore":
     let ignores = isolated.home / "my-ignore"
     writeFile(ignores, "*.log\n")
     writeFile(
-      isolated.home / ".gitconfig", "[core]\n\texcludesFile = " & ignores & "\n"
+      isolated.home / ".gitconfig",
+      "[core]\n\texcludesFile = " & configPath(ignores) & "\n",
     )
 
     discard fixture.gitDir(".git")
@@ -864,7 +871,7 @@ suite "global ignore":
     let ignores = isolated.home / "system-ignore"
     writeFile(ignores, "*.log\n")
     let system = isolated.root / "systemconfig"
-    writeFile(system, "[core]\n\texcludesFile = " & ignores & "\n")
+    writeFile(system, "[core]\n\texcludesFile = " & configPath(ignores) & "\n")
     isolated.env.del("GIT_CONFIG_NOSYSTEM")
     isolated.env["GIT_CONFIG_SYSTEM"] = system
 
@@ -904,12 +911,13 @@ suite "global ignore":
     writeFile(lastRules, "*.last\n")
     writeFile(
       isolated.xdgConfigHome / "git" / "config",
-      "[core]\n\texcludesFile = " & xdgRules & "\n",
+      "[core]\n\texcludesFile = " & configPath(xdgRules) & "\n",
     )
     writeFile(
       isolated.home / ".gitconfig",
-      "[alias]\n\texcludesFile = " & aliasRules & "\n" & "[core]\n\texcludesFile = " &
-        firstRules & "\n" & "[core]\n\texcludesFile = " & lastRules & "\n",
+      "[alias]\n\texcludesFile = " & configPath(aliasRules) & "\n" &
+        "[core]\n\texcludesFile = " & configPath(firstRules) & "\n" &
+        "[core]\n\texcludesFile = " & configPath(lastRules) & "\n",
     )
 
     # A real repository, so git can be asked as well.
