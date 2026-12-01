@@ -1195,7 +1195,13 @@ suite "cli search":
 
     let bothRes = capture(output, ["-n", "hit", both])
     check bothRes.code == 0
-    check bothRes.output == "1:hit\n4:hit\n"
+    when defined(macosx):
+      # rg maps no file on macOS, so it reads this one in chunks and ends
+      # at its first match from the NUL chunk on.
+      check bothRes.output ==
+        "1:hit\nbinary file matches (found \"\\0\" byte around offset 70005)\n"
+    else:
+      check bothRes.output == "1:hit\n4:hit\n"
 
     let afterRes = capture(output, ["-n", "hit", after])
     check afterRes.code == 0
@@ -1222,12 +1228,14 @@ suite "cli search":
     let early = tree.file("early.dat", "y".repeat(65_534) & "\n\0\nhit\n")
     let bom = tree.file("bom.dat", "\xEF\xBB\xBF" & lines.repeat(1000) & "z\0\nhit\n")
 
-    check capture(output, ["-n", "hit", grown]).output == "2:hit\n4:hit\n"
     when defined(macosx):
-      # rg maps no file on macOS, so it reads this one in chunks too.
+      # rg maps no file on macOS, so it reads these in chunks too.
+      check capture(output, ["-n", "hit", grown]).output ==
+        "binary file matches (found \"\\0\" byte around offset 70006)\n"
       check capture(output, ["-n", "hit", later]).output ==
         "binary file matches (found \"\\0\" byte around offset 100001)\n"
     else:
+      check capture(output, ["-n", "hit", grown]).output == "2:hit\n4:hit\n"
       check capture(output, ["-n", "hit", later]).output == "1002:hit\n"
       check capture(output, ["-n", "hit", edge]).output == "3:hit\n"
     check capture(output, ["-n", "hit", early]).output ==
@@ -1466,9 +1474,11 @@ when defined(posix):
 
   proc readPty(master: cint): string =
     ## What was written to the other end of `master`, with the termios `\r`
-    ## terminator taken off each line.
+    ## terminator taken off each line. It must be read while the other end is
+    ## still open: macOS drops what is unread once that end is closed.
     var buffer = newString(4096)
-    while true:
+    var fds = [TPollfd(fd: master, events: POLLIN)]
+    while poll(addr fds[0], 1, 200) > 0 and (fds[0].revents and POLLIN) != 0:
       let n = posix.read(master, addr buffer[0], buffer.len)
       if n <= 0:
         break
@@ -1488,11 +1498,12 @@ when defined(posix):
     var errFile = open(errPath, fmWrite)
     try:
       result.code = cliMain(args, outFile, errFile, inFile)
+      outFile.flushFile()
+      result.output = readPty(master)
     finally:
       outFile.close()
       errFile.close()
-    result.output = readPty(master)
-    discard posix.close(master)
+      discard posix.close(master)
 
   suite "cli terminal":
     test "line numbers show on a terminal":
