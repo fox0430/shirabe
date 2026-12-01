@@ -2,8 +2,8 @@
 
 import
   std/[
-    algorithm, atomics, locks, monotimes, options, os, random, strtabs, strutils, times,
-    typedthreads, unittest,
+    algorithm, atomics, locks, monotimes, options, os, random, sequtils, strtabs,
+    strutils, times, typedthreads, unittest,
   ]
 when defined(posix):
   import std/posix
@@ -1091,7 +1091,9 @@ suite "walk enumeration":
         team.add batch.paths
       team.sort()
       check team == walked(globs, sorted = false)
-      if hasRg():
+      # rg reads POSIX classes in globs since 16.0.0.
+      let posixClass = globs.anyIt("[:" in it)
+      if hasRg() and (not posixClass or rgAtLeast(16, 0)):
         var opts = defaultWalkOptions()
         opts.sorted = true
         opts.globs = globs
