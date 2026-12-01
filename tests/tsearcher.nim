@@ -1,0 +1,1012 @@
+## Tests searching one file in chunks: hit fields, encodings, binary chunks,
+## long lines, the text cut, the step limit, limits and the stop flag.
+
+import std/[atomics, os, strutils, unicode, unittest]
+import shirabe/[searcher, walk]
+import support/fixture
+
+type SearchOutcome = object
+  hits: seq[Hit]
+  status: SearchStatus
+  diagnostics: seq[string]
+
+proc utf16(text: string, littleEndian: bool): string =
+  ## Encodes `text` as UTF-16 with a byte order mark.
+  proc addUnit(dest: var string, unit: int) =
+    if littleEndian:
+      dest.add char(unit and 0xFF)
+      dest.add char((unit shr 8) and 0xFF)
+    else:
+      dest.add char((unit shr 8) and 0xFF)
+      dest.add char(unit and 0xFF)
+
+  result = if littleEndian: "\xFF\xFE" else: "\xFE\xFF"
+  for rune in text.runes:
+    let code = int(rune)
+    if code < 0x10000:
+      result.addUnit code
+    else:
+      let pair = code - 0x10000
+      result.addUnit 0xD800 + (pair shr 10)
+      result.addUnit 0xDC00 + (pair and 0x3FF)
+
+proc searchFixture(
+    fixture: Fixture,
+    rel, pattern: string,
+    fixed = false,
+    caseMode = cmSensitive,
+    crlf = false,
+    maxHits = 0,
+    maxLineBytes = 0,
+    stop: WalkSignal = nil,
+    chunkSize = 0,
+): SearchOutcome =
+  var options =
+    SearchOptions(pattern: pattern, fixed: fixed, caseMode: caseMode, crlf: crlf)
+  if maxLineBytes > 0:
+    options.maxLineBytes = maxLineBytes
+  var searcher = newSearcher(options)
+  when defined(shirabeTestHooks):
+    let previousChunkSize = testChunkSize
+    if chunkSize > 0:
+      testChunkSize = chunkSize
+    defer:
+      testChunkSize = previousChunkSize
+  result.status = searchFile(
+    searcher,
+    fixture.path(rel),
+    rel,
+    result.hits,
+    result.diagnostics,
+    maxHits = maxHits,
+    stop = stop,
+  )
+
+proc flushSizes(
+    path: string, flushAt: int, flushBytes = 0
+): tuple[sizes: seq[int], total, hitsProduced, remaining: int] =
+  ## Searches `path` with a flush callback that counts and drops the batches.
+  var searcher = newSearcher(defaultSearchOptions("hit"))
+  var sizes: seq[int]
+  var total = 0
+  let flush: HitFlusher = proc(
+      hits: var seq[Hit], diagnostics: var seq[string]
+  ): bool {.closure, gcsafe.} =
+    sizes.add hits.len
+    inc total, hits.len
+    hits.setLen(0)
+    true
+  var hits: seq[Hit]
+  var diagnostics: seq[string]
+  discard searchFile(
+    searcher,
+    path,
+    "many.txt",
+    hits,
+    diagnostics,
+    flush = flush,
+    flushAt = flushAt,
+    flushBytes = flushBytes,
+  )
+  (sizes, total, searcher.hitsProduced, hits.len)
+
+proc rows(hits: openArray[Hit]): seq[tuple[line: int, column: int, text: string]] =
+  for hit in hits:
+    result.add (hit.line, hit.column, hit.text)
+
+type BelowRootOutcome = object
+  walkStatus: WalkStatus
+  controlHits: int
+  escapeStatus: SearchStatus
+  hits: int
+  diagnostics: seq[string]
+
+proc searchBelowRoot(root, inside, escapeAbs, escapeRel: string): BelowRootOutcome =
+  ## Opens `root` for a walk, then searches `inside` below it and `escapeRel`,
+  ## a path that climbs out of the root.
+  var searcher = newSearcher(defaultSearchOptions("hit"))
+  var hits: seq[Hit]
+  var diagnostics: seq[string]
+  var walkDiagnostics: seq[string]
+  var rootDir = noRootDirHandle
+  var controlHits = -1
+  var escapeStatus = ssStopped
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    if path == inside:
+      var controlDiagnostics: seq[string]
+      discard searchFileBelow(
+        searcher, rootDir, root / inside, inside, hits, controlDiagnostics
+      )
+      controlHits = hits.len
+      hits.setLen(0)
+      diagnostics.setLen(0)
+      escapeStatus =
+        searchFileBelow(searcher, rootDir, escapeAbs, escapeRel, hits, diagnostics)
+    true
+  result.walkStatus = walkFilesWithRoot(
+    root, defaultWalkOptions(), visit, walkDiagnostics, rootDir = rootDir
+  )
+  result.controlHits = controlHits
+  result.escapeStatus = escapeStatus
+  result.hits = hits.len
+  result.diagnostics = diagnostics
+
+proc searchNulBelow(
+    root, inside, nulRel: string
+): tuple[
+  walkStatus: WalkStatus, status: SearchStatus, hits: int, diagnostics: seq[string]
+] =
+  ## Walks `root` and searches `nulRel`, a path that holds a NUL byte, below
+  ## it once `inside` is visited.
+  var searcher = newSearcher(defaultSearchOptions("hit"))
+  var hits: seq[Hit]
+  var diagnostics: seq[string]
+  var walkDiagnostics: seq[string]
+  var rootDir = noRootDirHandle
+  var status = ssStopped
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    if path == inside:
+      status = searchFileBelow(
+        searcher, rootDir, root / "missing.txt", nulRel, hits, diagnostics
+      )
+    true
+  var opts = defaultWalkOptions()
+  opts.ignoreFiles = {}
+  result.walkStatus =
+    walkFilesWithRoot(root, opts, visit, walkDiagnostics, rootDir = rootDir)
+  result.status = status
+  result.hits = hits.len
+  result.diagnostics = diagnostics
+
+suite "hits":
+  test "one hit per line, at the first match":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("sample.txt", "alpha beta\nzero\nbeta beta\n")
+
+    let outcome = searchFixture(fixture, "sample.txt", "beta")
+    check outcome.status == ssDone
+    check outcome.diagnostics.len == 0
+    check rows(outcome.hits) == @[(1, 6, "alpha beta"), (3, 0, "beta beta")]
+    check outcome.hits[0].path == "sample.txt"
+    check outcome.hits[0].textStart == 0
+    check not outcome.hits[0].truncated
+
+  test "line numbers are 1-based and a final line needs no newline":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("lines.txt", "one\ntwo\nthree")
+
+    check rows(searchFixture(fixture, "lines.txt", "three").hits) == @[(3, 0, "three")]
+    check searchFixture(fixture, "lines.txt", "nothing").hits.len == 0
+
+  test "an empty file has no hits":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("empty.txt", "")
+
+    let outcome = searchFixture(fixture, "empty.txt", "")
+    check outcome.status == ssDone
+    check outcome.hits.len == 0
+
+  test "without crlf the text keeps the carriage return":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("crlf.txt", "foo\r\nbar\r\nend\r")
+
+    # `o.` takes the carriage return as its second byte, so the line the
+    # matcher reads holds it, and so does the text.
+    check rows(searchFixture(fixture, "crlf.txt", "o.$").hits) == @[(1, 2, "foo\r")]
+    check rows(searchFixture(fixture, "crlf.txt", "bar").hits) == @[(2, 0, "bar\r")]
+    check rows(searchFixture(fixture, "crlf.txt", "end").hits) == @[(3, 0, "end\r")]
+
+  test "crlf leaves the line's last carriage return out of the text":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("crlf.txt", "foo\r\n\r\nmid\rx\r\nend\r")
+
+    check rows(searchFixture(fixture, "crlf.txt", "foo$", crlf = true).hits) ==
+      @[(1, 0, "foo")]
+    # A `\r` inside the line stays; only the one that ends it goes.
+    check rows(searchFixture(fixture, "crlf.txt", "x$", crlf = true).hits) ==
+      @[(3, 4, "mid\rx")]
+    # At the end of the file a last `\r` is a cut `\r\n` to the matcher.
+    check rows(searchFixture(fixture, "crlf.txt", "end$", crlf = true).hits) ==
+      @[(4, 0, "end")]
+    check rows(searchFixture(fixture, "crlf.txt", "^$", crlf = true).hits) ==
+      @[(2, 0, "")]
+
+  test "columns count bytes":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("jp.txt", "x日本語\n")
+
+    check rows(searchFixture(fixture, "jp.txt", "日本").hits) ==
+      @[(1, 1, "x日本語")]
+
+  test "invalid UTF-8 stays in the text":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bad.txt", "\xE9abc\n")
+
+    check rows(searchFixture(fixture, "bad.txt", "abc").hits) == @[(1, 1, "\xE9abc")]
+
+  test "search options reach the matcher":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("opts.txt", "Foo foo\nFOO\n")
+
+    check rows(searchFixture(fixture, "opts.txt", "foo").hits) == @[(1, 4, "Foo foo")]
+    check rows(searchFixture(fixture, "opts.txt", "foo", caseMode = cmInsensitive).hits) ==
+      @[(1, 0, "Foo foo"), (2, 0, "FOO")]
+    check searchFixture(fixture, "opts.txt", "f.o", fixed = true).hits.len == 0
+
+  test "a second file appends after the first":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("one.txt", "a\n")
+    let rel = nativePath("sub/two.txt")
+    discard fixture.file(rel, "a\na\n")
+
+    var searcher = newSearcher(defaultSearchOptions("a"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    check searchFile(searcher, fixture.path("one.txt"), "one.txt", hits, diagnostics) ==
+      ssDone
+    check searchFile(searcher, fixture.path(rel), rel, hits, diagnostics) == ssDone
+    check hits.len == 3
+    check hits[0].path == "one.txt"
+    check hits[1].path == rel
+    check hits[2].path == rel
+
+suite "chunks":
+  test "a line longer than a chunk is searched whole":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "x".repeat(100) & "needle" & "y".repeat(100)
+    discard fixture.file("long.txt", line & "\nshort\n")
+
+    let outcome = searchFixture(fixture, "long.txt", "needle", chunkSize = 16)
+    check rows(outcome.hits) == @[(1, 100, line)]
+
+  test "a line split by a chunk boundary is not searched in pieces":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "aa" & "b".repeat(70)
+    discard fixture.file("span.txt", line & "\n")
+
+    let outcome =
+      searchFixture(fixture, "span.txt", "b".repeat(70), fixed = true, chunkSize = 8)
+    check rows(outcome.hits) == @[(1, 2, line)]
+
+  test "an incomplete tail is not searched before its line is complete":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "needle" & "x".repeat(100)
+    discard fixture.file("tail.txt", "short\n" & line & "\ndone\n")
+
+    # The first read ends after `needle`, inside the second line.
+    let outcome = searchFixture(fixture, "tail.txt", "needle", chunkSize = 32)
+    check rows(outcome.hits) == @[(2, 0, line)]
+
+  test "line numbers continue across chunks":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("many.txt", "a\nb\nc\nd\ne\n")
+
+    let outcome = searchFixture(fixture, "many.txt", "[a-e]", chunkSize = 2)
+    check rows(outcome.hits) ==
+      @[(1, 0, "a"), (2, 0, "b"), (3, 0, "c"), (4, 0, "d"), (5, 0, "e")]
+
+  test "a match in the final line is found":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("nonl.txt", "first\nlast")
+
+    let outcome = searchFixture(fixture, "nonl.txt", "last", chunkSize = 4)
+    check rows(outcome.hits) == @[(2, 0, "last")]
+
+suite "encodings":
+  test "a UTF-8 byte order mark is dropped":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bom8.txt", "\xEF\xBB\xBFfoo\nbar\n")
+
+    check rows(searchFixture(fixture, "bom8.txt", "^foo").hits) == @[(1, 0, "foo")]
+    check rows(searchFixture(fixture, "bom8.txt", "bar").hits) == @[(2, 0, "bar")]
+
+  test "UTF-16LE is decoded to UTF-8":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("le.txt", utf16("foo\nbar\n", littleEndian = true))
+
+    check rows(searchFixture(fixture, "le.txt", "bar").hits) == @[(2, 0, "bar")]
+
+  test "UTF-16BE is decoded to UTF-8":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("be.txt", utf16("foo\nbar\n", littleEndian = false))
+
+    check rows(searchFixture(fixture, "be.txt", "bar").hits) == @[(2, 0, "bar")]
+
+  test "UTF-16 columns count the decoded bytes":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("le-jp.txt", utf16("日foo\n", littleEndian = true))
+
+    check rows(searchFixture(fixture, "le-jp.txt", "foo").hits) == @[(1, 3, "日foo")]
+
+  test "a surrogate pair split by a chunk boundary is carried":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("emoji.txt", utf16("A😀B\n", littleEndian = true))
+
+    # The first read ends inside the pair, and then inside a later unit.
+    check rows(searchFixture(fixture, "emoji.txt", "B", chunkSize = 3).hits) ==
+      @[(1, 5, "A😀B")]
+
+  test "UTF-16 line numbers continue across chunks":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let text = "aa\nneedle\nbb\n😀x\nneedle\ncc\nd\n"
+    discard fixture.file("lines8.txt", text)
+    discard fixture.file("lines16le.txt", utf16(text, littleEndian = true))
+    discard fixture.file("lines16be.txt", utf16(text, littleEndian = false))
+
+    let expected = @[(2, 0, "needle"), (5, 0, "needle")]
+    check rows(searchFixture(fixture, "lines8.txt", "needle", chunkSize = 5).hits) ==
+      expected
+    check rows(searchFixture(fixture, "lines16le.txt", "needle", chunkSize = 5).hits) ==
+      expected
+    check rows(searchFixture(fixture, "lines16be.txt", "needle", chunkSize = 5).hits) ==
+      expected
+
+  test "a UTF-16 NUL makes the chunk binary":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("nul16.txt", utf16("a\0b\n", littleEndian = true))
+
+    check searchFixture(fixture, "nul16.txt", "a").hits.len == 0
+
+suite "binary":
+  test "a NUL in the first chunk suppresses the whole chunk":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bin1.txt", "foo\nbar\0baz\n")
+
+    let outcome = searchFixture(fixture, "bin1.txt", "foo", chunkSize = 16)
+    check outcome.status == ssDone
+    check outcome.hits.len == 0
+
+  test "a NUL in a later chunk keeps the earlier hits":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bin2.txt", "foo\nbar\nbas\0z\n")
+
+    let outcome = searchFixture(fixture, "bin2.txt", "ba", chunkSize = 8)
+    check outcome.status == ssDone
+    check rows(outcome.hits) == @[(2, 0, "bar")]
+
+  test "a stop at a NUL chunk is reported with its offset":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("late.txt", "foo\nbar\nbas\0z\n")
+    discard fixture.file("text.txt", "foo\n")
+
+    var searcher = newSearcher(defaultSearchOptions("ba"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    let previousChunkSize = testChunkSize
+    testChunkSize = 8
+    defer:
+      testChunkSize = previousChunkSize
+    check searchFile(searcher, fixture.path("late.txt"), "late.txt", hits, diagnostics) ==
+      ssDone
+    check searcher.binaryStopped
+    check not searcher.binary
+    check searcher.binaryOffset == 11
+    check searcher.hitsProduced == 1
+    check hits.len == 1
+    check hits[0].kind == hkMatch
+
+    check searchFile(searcher, fixture.path("text.txt"), "text.txt", hits, diagnostics) ==
+      ssDone
+    check not searcher.binaryStopped
+    check searcher.binaryOffset == -1
+
+  test "allowBinary searches the NUL chunk and reports it":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bin3.txt", "aaa\0hhhit\n")
+
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    check searchFile(
+      searcher,
+      fixture.path("bin3.txt"),
+      "bin3.txt",
+      hits,
+      diagnostics,
+      allowBinary = true,
+    ) == ssDone
+    check searcher.binary
+    check searcher.binaryOffset == 3
+    check searcher.hitsProduced == 1
+    check rows(hits) == @[(1, 6, "aaa\0hhhit")]
+
+suite "text cut":
+  test "a match past the cap keeps context before it":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "x".repeat(600) & "needle" & "y".repeat(600)
+    discard fixture.file("cut.txt", line & "\n")
+
+    let outcome = searchFixture(fixture, "cut.txt", "needle")
+    check outcome.hits.len == 1
+    let hit = outcome.hits[0]
+    check hit.column == 600
+    check hit.textStart == 600 - maxTextHead
+    check hit.text.len == defaultMaxLineBytes
+    check hit.text.find("needle") == maxTextHead
+    check hit.truncated
+
+  test "a match before the cap keeps the head":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "needle" & "y".repeat(600)
+    discard fixture.file("head.txt", line & "\n")
+
+    let hit = searchFixture(fixture, "head.txt", "needle").hits[0]
+    check hit.column == 0
+    check hit.textStart == 0
+    check hit.text.len == defaultMaxLineBytes
+    check hit.text.startsWith("needle")
+    check hit.truncated
+
+  test "a short line is not cut":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("short.txt", "needle here\n")
+
+    let hit = searchFixture(fixture, "short.txt", "needle").hits[0]
+    check hit.text == "needle here"
+    check hit.textStart == 0
+    check not hit.truncated
+
+  test "the cap comes from the options":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("cap.txt", "a".repeat(100) & "\n")
+
+    let hit = searchFixture(fixture, "cap.txt", "a", maxLineBytes = 20).hits[0]
+    check hit.text.len == 20
+    check hit.textStart == 0
+    check hit.truncated
+
+  test "a cut falls on a UTF-8 character boundary":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("utf8-head.txt", "あ".repeat(10) & "\n")
+
+    let hit = searchFixture(fixture, "utf8-head.txt", "あ", maxLineBytes = 4).hits[0]
+    check hit.text == "あ"
+    check hit.text.len == 3
+    check hit.truncated
+
+  test "a window around a match starts on a boundary":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "あ".repeat(200) & "needle"
+    discard fixture.file("utf8-window.txt", line & "\n")
+
+    let hit = searchFixture(fixture, "utf8-window.txt", "needle").hits[0]
+    check hit.column == 600
+    check hit.textStart == 474
+    check hit.text.len == 132
+    check hit.text.endsWith("needle")
+    check validateUtf8(hit.text) == -1
+    check hit.truncated
+
+  test "a match on the character at the cap stays in the text":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "a".repeat(511) & "あ" & "b".repeat(10)
+    discard fixture.file("straddle.txt", line & "\n")
+
+    let hit = searchFixture(fixture, "straddle.txt", "あ").hits[0]
+    check hit.column == 511
+    check hit.column - hit.textStart < hit.text.len
+    check hit.text.find("あ") == hit.column - hit.textStart
+    check hit.truncated
+
+  test "a window keeps room for the match's first character":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "x".repeat(600) & "日本" & "y".repeat(10)
+    discard fixture.file("window-cap.txt", line & "\n")
+
+    let hit =
+      searchFixture(fixture, "window-cap.txt", "日本", maxLineBytes = 128).hits[0]
+    check hit.column == 600
+    check hit.text.len <= 128
+    check hit.column - hit.textStart < hit.text.len
+    check hit.text.find("日") == hit.column - hit.textStart
+    check hit.truncated
+
+suite "limits":
+  test "maxHits stops the file":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("many.txt", "a\na\na\n")
+
+    let cut = searchFixture(fixture, "many.txt", "a", maxHits = 2)
+    check cut.status == ssCut
+    check cut.hits.len == 2
+
+    let all = searchFixture(fixture, "many.txt", "a", maxHits = 5)
+    check all.status == ssDone
+    check all.hits.len == 3
+
+  test "a file with exactly maxHits hits is not cut":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("many.txt", "a\na\na\nb\n")
+
+    let exact = searchFixture(fixture, "many.txt", "a", maxHits = 3)
+    check exact.status == ssDone
+    check exact.hits.len == 3
+
+  test "maxHits counts only the hits of this call":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("two.txt", "a\na\n")
+    var searcher = newSearcher(defaultSearchOptions("a"))
+    var hits = @[Hit(path: "earlier", line: 1, column: 0, text: "a")]
+    var diagnostics: seq[string]
+
+    check searchFile(
+      searcher, fixture.path("two.txt"), "two.txt", hits, diagnostics, maxHits = 1
+    ) == ssCut
+    check hits.len == 2
+    check hits[0].path == "earlier"
+    check searcher.hitsProduced == 1
+
+  test "a flush goes out early once the text reaches its limit":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # Ten bytes of text a hit: 35 bytes are reached by the fourth.
+    discard fixture.file("many.txt", repeat("hit 567890\n", 10))
+
+    check flushSizes(fixture.path("many.txt"), 100, 35).sizes == @[4, 4]
+    check flushSizes(fixture.path("many.txt"), 100, 35).remaining == 2
+    check flushSizes(fixture.path("many.txt"), 3, 35).sizes == @[3, 3, 3]
+    check flushSizes(fixture.path("many.txt"), 0, 35).sizes == @[4, 4]
+    check flushSizes(fixture.path("many.txt"), 100).sizes.len == 0
+
+  test "a flush callback takes the hits while the file is searched":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("many.txt", "hit\n".repeat(600))
+
+    let outcome = flushSizes(fixture.path("many.txt"), 100)
+    check outcome.total == 600
+    check outcome.hitsProduced == 600
+    check outcome.sizes.len == 6
+    check outcome.sizes == @[100, 100, 100, 100, 100, 100]
+    check outcome.remaining == 0
+
+  test "the step limit is a diagnostic and the search carries on":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("evil.txt", "foo\n" & "a".repeat(40) & "b\n")
+    discard fixture.file("ok.txt", "foo\n")
+
+    var searcher = newSearcher(SearchOptions(pattern: "foo|(a+)+$"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    check searchFile(searcher, fixture.path("evil.txt"), "evil.txt", hits, diagnostics) ==
+      ssDone
+    check hits.len == 1
+    check diagnostics.len == 1
+    check diagnostics[0].contains("step limit")
+    check diagnostics[0].contains("evil.txt")
+
+    check searchFile(searcher, fixture.path("ok.txt"), "ok.txt", hits, diagnostics) ==
+      ssDone
+    check hits.len == 2
+    check hits[1].path == "ok.txt"
+
+  test "a line over the read limit is a diagnostic and the rest is skipped":
+    const limit = 16 * 1024 * 1024
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # The first line is found; the oversized line and the lines after it are
+    # not searched, and the file is not searched in pieces.
+    discard
+      fixture.file("huge.txt", "needle\n" & "a".repeat(limit) & "needle\nneedle\n")
+    discard fixture.file("next.txt", "needle\n")
+
+    let huge = searchFixture(fixture, "huge.txt", "needle")
+    check huge.status == ssDone
+    check rows(huge.hits) == @[(1, 0, "needle")]
+    check huge.diagnostics.len == 1
+    if huge.diagnostics.len == 1:
+      check "line too long" in huge.diagnostics[0]
+      check "huge.txt" in huge.diagnostics[0]
+
+    let next = searchFixture(fixture, "next.txt", "needle")
+    check rows(next.hits) == @[(1, 0, "needle")]
+    check next.diagnostics.len == 0
+
+  test "a line of exactly the read limit is searched whole":
+    const limit = 16 * 1024 * 1024
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "a".repeat(limit - "needle".len) & "needle"
+    discard fixture.file("edge.txt", line & "\n")
+
+    let outcome = searchFixture(fixture, "edge.txt", "needle")
+    check outcome.status == ssDone
+    check outcome.diagnostics.len == 0
+    check outcome.hits.len == 1
+    if outcome.hits.len == 1:
+      check outcome.hits[0].line == 1
+      check outcome.hits[0].column == limit - "needle".len
+
+  test "a UTF-16 line near the limit keeps the lines after it":
+    const limit = 16 * 1024 * 1024
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # U+3042 takes two bytes in UTF-16 and three in UTF-8, so the decoded
+    # buffer outgrows the limit while the line itself stays under it.
+    let line = "あ".repeat(limit div 3 - 1)
+    discard
+      fixture.file("near.txt", utf16(line & "\nneedle\nneedle\n", littleEndian = true))
+
+    let outcome = searchFixture(fixture, "near.txt", "needle")
+    check outcome.status == ssDone
+    check outcome.diagnostics.len == 0
+    check rows(outcome.hits) == @[(2, 0, "needle"), (3, 0, "needle")]
+
+  test "a UTF-16 line near the limit when the file goes on":
+    const limit = 16 * 1024 * 1024
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "あ".repeat(limit div 3 - 1)
+    discard fixture.file(
+      "near.txt",
+      utf16(line & "\nneedle\n" & "pad\n".repeat(100_000), littleEndian = true),
+    )
+
+    let outcome = searchFixture(fixture, "near.txt", "needle")
+    check outcome.status == ssDone
+    check outcome.diagnostics.len == 0
+    check rows(outcome.hits) == @[(2, 0, "needle")]
+
+  test "a line of exactly the read limit with a CRLF end is searched whole":
+    const limit = 16 * 1024 * 1024
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "a".repeat(limit - "needle".len) & "needle"
+    discard fixture.file("crlf.txt", line & "\r\nneedle\r\n")
+
+    let outcome = searchFixture(fixture, "crlf.txt", "needle", crlf = true)
+    check outcome.status == ssDone
+    check outcome.diagnostics.len == 0
+    check outcome.hits.len == 2
+    if outcome.hits.len == 2:
+      check outcome.hits[0].line == 1
+      check outcome.hits[0].column == limit - "needle".len
+      check outcome.hits[1].line == 2
+      check outcome.hits[1].column == 0
+
+suite "stop and errors":
+  test "a raised stop flag ends the file at once":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("one.txt", "a\n")
+    var flag: Atomic[bool]
+    flag.store(true)
+
+    let outcome = searchFixture(fixture, "one.txt", "a", stop = addr flag)
+    check outcome.status == ssStopped
+    check outcome.hits.len == 0
+
+  test "an unreadable file is a diagnostic":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+
+    let outcome = searchFixture(fixture, "missing.txt", "a")
+    check outcome.status == ssDone
+    check outcome.hits.len == 0
+    check outcome.diagnostics.len == 1
+    check outcome.diagnostics[0].startsWith("unable to read")
+
+  test "an uninitialized searcher raises ValueError":
+    var searcher: Searcher
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    expect ValueError:
+      discard searchFile(searcher, "unused.txt", "unused.txt", hits, diagnostics)
+    check hits.len == 0
+    check diagnostics.len == 0
+
+  test "a symlink is not followed when the walk asks not to":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("target.txt", "hit\n")
+    var created = false
+    try:
+      discard fixture.symlink("link.txt", "target.txt")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      var searcher = newSearcher(defaultSearchOptions("hit"))
+      var hits: seq[Hit]
+      var diagnostics: seq[string]
+      check searchFile(
+        searcher,
+        fixture.path("link.txt"),
+        "link.txt",
+        hits,
+        diagnostics,
+        followSymlinks = false,
+      ) == ssDone
+      check hits.len == 0
+      check diagnostics.len == 1
+      check diagnostics[0].startsWith("unable to read")
+
+      diagnostics.setLen(0)
+      check searchFile(
+        searcher, fixture.path("link.txt"), "link.txt", hits, diagnostics
+      ) == ssDone
+      check hits.len == 1
+      check diagnostics.len == 0
+
+  test "a directory is refused when links are disabled":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.dir("d")
+
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    check searchFile(
+      searcher, fixture.path("d"), "d", hits, diagnostics, followSymlinks = false
+    ) == ssDone
+    check hits.len == 0
+    check diagnostics.len == 1
+    check diagnostics[0].startsWith("unable to read")
+
+  test "a directory is refused when links are followed":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.dir("d")
+
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    check searchFile(searcher, fixture.path("d"), "d", hits, diagnostics) == ssDone
+    check hits.len == 0
+    check diagnostics.len == 1
+    check diagnostics[0].startsWith("unable to read 'd': ")
+    check diagnostics[0].len > "unable to read 'd': ".len
+
+  when defined(posix):
+    test "a FIFO is refused instead of waited for when links are followed":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.fifo("pipe")
+
+      var searcher = newSearcher(defaultSearchOptions("hit"))
+      var hits: seq[Hit]
+      var diagnostics: seq[string]
+      check searchFile(searcher, fixture.path("pipe"), "pipe", hits, diagnostics) ==
+        ssDone
+      check hits.len == 0
+      check diagnostics == @["unable to read 'pipe': it is not a regular file"]
+
+    test "a FIFO is refused instead of waited for when links are disabled":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.fifo("pipe")
+
+      var searcher = newSearcher(defaultSearchOptions("hit"))
+      var hits: seq[Hit]
+      var diagnostics: seq[string]
+      check searchFile(
+        searcher,
+        fixture.path("pipe"),
+        "pipe",
+        hits,
+        diagnostics,
+        followSymlinks = false,
+      ) == ssDone
+      check hits.len == 0
+      check diagnostics.len == 1
+      check diagnostics[0].startsWith("unable to read")
+
+    test "a path that climbs out of the root is refused":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let escapePath =
+        fixture.root / ".." /
+        ("shirabe-escape-" & extractFilename(fixture.root) & ".txt")
+      writeFile(escapePath, "hit\n")
+      defer:
+        removeFile(escapePath)
+      discard fixture.file("inside.txt", "hit\n")
+
+      let outcome = searchBelowRoot(
+        fixture.root, "inside.txt", escapePath, ".." / extractFilename(escapePath)
+      )
+      check outcome.walkStatus == wsDone
+      check outcome.controlHits == 1
+      check outcome.escapeStatus == ssDone
+      check outcome.hits == 0
+      check outcome.diagnostics.len == 1
+      check outcome.diagnostics[0].startsWith("unable to read")
+
+  test "a path with a NUL byte is refused instead of truncated":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let escapeName = "shirabe-nul-" & extractFilename(fixture.root) & ".txt"
+    let escapePath = parentDir(fixture.root) / escapeName
+    writeFile(escapePath, "hit\n")
+    defer:
+      removeFile(escapePath)
+    discard fixture.file("inside.txt", "hit\n")
+
+    let outcome =
+      searchNulBelow(fixture.root, "inside.txt", ".." & '\0' & DirSep & escapeName)
+    check outcome.walkStatus == wsDone
+    check outcome.status == ssDone
+    check outcome.hits == 0
+    check outcome.diagnostics.len == 1
+    check "NUL byte" in outcome.diagnostics[0]
+
+when defined(posix):
+  import std/[monotimes, posix, times]
+
+  type PipeWrite = object
+    fd: cint
+    pieces: seq[string]
+    pause: int ## Milliseconds to wait before each piece
+    closeAfter: int ## Milliseconds to wait after the last piece
+
+  proc writePieces(job: PipeWrite) {.thread.} =
+    for piece in job.pieces:
+      sleep(job.pause)
+      if piece.len > 0:
+        doAssert write(job.fd, unsafeAddr piece[0], piece.len) == piece.len
+    sleep(job.closeAfter)
+    doAssert close(job.fd) == 0
+
+  proc searchPipe(
+      pieces: seq[string], pause: int, closeAfter = 0, stopAtFirst = false
+  ): tuple[status: SearchStatus, hits: seq[Hit], bom: bool, elapsed: Duration] =
+    ## Searches a pipe for "hit" while a thread writes `pieces` into it,
+    ## `pause` milliseconds apart, and closes it `closeAfter` milliseconds
+    ## later. With `stopAtFirst` the flush stops the search at its first hit.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    var reader: File
+    doAssert open(reader, FileHandle(fds[0]), fmRead)
+    defer:
+      reader.close()
+    var writer: Thread[PipeWrite]
+    createThread(
+      writer,
+      writePieces,
+      PipeWrite(fd: fds[1], pieces: pieces, pause: pause, closeAfter: closeAfter),
+    )
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    var found: seq[Hit]
+    let flush: HitFlusher = proc(
+        batch: var seq[Hit], diagnostics: var seq[string]
+    ): bool {.closure, gcsafe.} =
+      found.add batch
+      batch.setLen(0)
+      not stopAtFirst
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    let start = getMonoTime()
+    result.status = searchStream(
+      searcher, reader, "<stdin>", hits, diagnostics, flush = flush, flushAt = 1
+    )
+    result.elapsed = getMonoTime() - start
+    found.add hits
+    result.hits = found
+    result.bom = searcher.bom
+    joinThread(writer)
+
+  suite "streams":
+    test "a line from a pipe is searched before the pipe ends":
+      # rg prints it at once; a read that waits for a full chunk would wait
+      # for the writer to close the pipe.
+      let res =
+        searchPipe(@["x\nhit\nmore"], pause = 0, closeAfter = 2000, stopAtFirst = true)
+      check res.status == ssStopped
+      check res.elapsed < initDuration(milliseconds = 1000)
+      check res.hits.len == 1
+      check res.hits[0].line == 2
+      check res.hits[0].text == "hit"
+
+    test "a line cut across reads is searched whole":
+      let res = searchPipe(@["h", "it", "\nhit"], pause = 50)
+      check res.status == ssDone
+      check res.hits.len == 2
+      check res.hits[0].text == "hit"
+      check res.hits[1].line == 2
+
+    test "a byte order mark cut across reads is still found":
+      var res = searchPipe(@["\xEF", "\xBB", "\xBFhit\n"], pause = 50)
+      check res.bom
+      check res.hits.len == 1
+      check res.hits[0].text == "hit"
+      res = searchPipe(@["\xFF", "\xFEh\0i\0t\0\n\0"], pause = 50)
+      check res.bom
+      check res.hits.len == 1
+      check res.hits[0].text == "hit"
+
+    test "a stream shorter than a byte order mark":
+      let res = searchPipe(@["hi", "t"], pause = 50)
+      check not res.bom
+      check res.hits.len == 1
+      check res.hits[0].text == "hit"

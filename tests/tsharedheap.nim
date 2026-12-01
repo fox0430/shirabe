@@ -1,0 +1,155 @@
+## Checks the build-time contract: the parallel runs need one heap shared by
+## their threads, while the single-threaded entry points also run under the
+## memory managers that give each thread its own heap.
+
+import std/[compilesettings, options, os, osproc, strutils, tempfiles, unittest]
+import shirabe/[walk, searcher]
+
+const
+  nimExe = getCurrentCompilerExe()
+  srcDir = currentSourcePath().parentDir.parentDir / "src"
+  searchPaths = querySettingSeq(MultipleValueSetting.searchPaths)
+  lazyPaths = querySettingSeq(MultipleValueSetting.lazyPaths)
+  nimblePaths = querySettingSeq(MultipleValueSetting.nimblePaths)
+  threadLocalHeaps = ["refc", "markAndSweep"]
+
+proc pathArgs(): string =
+  ## The paths this test was compiled with, so the inner compiler finds the
+  ## same modules as the outer one. The work tree comes last because the
+  ## last `--path` wins, and it has to win over an installed copy.
+  for path in nimblePaths:
+    if path.len > 0:
+      result.add " --nimblePath:" & quoteShell(path)
+  for path in searchPaths & lazyPaths:
+    if path.len > 0 and path != srcDir:
+      result.add " --path:" & quoteShell(path)
+  result.add " --path:" & quoteShell(srcDir)
+
+proc compileWith(
+    dir, mm, command, name, body: string
+): tuple[output: string, exitCode: int] =
+  ## Runs `nim <command>` on a module holding `body`, with `mm` selected.
+  let source = dir / (name & ".nim")
+  writeFile(source, body)
+  let line =
+    quoteShell(nimExe) & " " & command & " --mm:" & mm & " --hints:off" &
+    " --warnings:off --nimcache:" & quoteShell(dir / (name & "-" & mm & "-cache")) &
+    " -o:" & quoteShell(dir / (name & "-" & mm).addFileExt(ExeExt)) & pathArgs() & " " &
+    quoteShell(source)
+  execCmdEx(line)
+
+const walkAndSearch = """
+import std/[options, os]
+import shirabe/[walk, searcher]
+
+var root {.threadvar.}: string
+var files {.threadvar.}: int
+var hits {.threadvar.}: int
+var finder {.threadvar.}: Searcher
+
+root = paramStr(1)
+finder = newSearcher(SearchOptions(pattern: "needle"))
+var diagnostics: seq[string]
+discard walkFiles(
+  root,
+  WalkOptions(ignoreFiles: allIgnoreSources),
+  proc(path: string): bool {.gcsafe.} =
+    inc files
+    var found: seq[Hit]
+    var errors: seq[string]
+    discard finder.searchFile(root / path, path, found, errors)
+    hits += found.len
+    # A full collection with every file finds any rule the collector cannot
+    # see from its roots.
+    GC_fullCollect()
+    true,
+  diagnostics,
+  env = proc(key: string): Option[string] {.gcsafe.} =
+    # Leave out the host's /etc/gitconfig as well.
+    if key == "GIT_CONFIG_NOSYSTEM": some("1") else: none(string),
+)
+echo files, " ", hits
+"""
+
+proc makeTree(root: string) =
+  ## A repository with a nested one and ignore files on every level, so the
+  ## walk fills levels and repositories of the arena.
+  createDir(root / ".git")
+  writeFile(root / ".gitignore", "*.log\n")
+  for i in 0 ..< 12:
+    let dir = root / ("d" & $i)
+    createDir(dir / "inner")
+    writeFile(dir / ".gitignore", "x*.tmp\n")
+    writeFile(dir / ".ignore", "skip.txt\n")
+    writeFile(dir / "keep.txt", "needle\nhay\nneedle\n")
+    writeFile(dir / "x1.tmp", "needle\n")
+    writeFile(dir / "skip.txt", "needle\n")
+    writeFile(dir / "out.log", "needle\n")
+    writeFile(dir / "inner" / "deep.txt", "needle\n")
+  createDir(root / "sub" / ".git")
+  writeFile(root / "sub" / ".gitignore", "local.txt\n")
+  writeFile(root / "sub" / "local.txt", "needle\n")
+  writeFile(root / "sub" / "kept.txt", "needle\n")
+
+proc expected(root: string): string =
+  ## The counts the default memory manager gives for the same tree.
+  var files, hits: int
+  var searcher = newSearcher(SearchOptions(pattern: "needle"))
+  var diagnostics: seq[string]
+  discard walkFiles(
+    root,
+    WalkOptions(ignoreFiles: allIgnoreSources),
+    proc(path: string): bool =
+      inc files
+      var found: seq[Hit]
+      var errors: seq[string]
+      discard searcher.searchFile(root / path, path, found, errors)
+      hits += found.len
+      true,
+    diagnostics,
+    env = proc(key: string): Option[string] {.gcsafe.} =
+      # Leave out the host's /etc/gitconfig as well.
+      if key == "GIT_CONFIG_NOSYSTEM":
+        some("1")
+      else:
+        none(string),
+  )
+  $files & " " & $hits
+
+suite "memory manager":
+  for mm in threadLocalHeaps:
+    test "a " & mm & " build that imports the pool is refused":
+      let dir = createTempDir("shirabe-mm", "")
+      defer:
+        removeDir(dir)
+      let (output, code) =
+        compileWith(dir, mm, "check", "pool", "import shirabe/pool\n")
+      check code != 0
+      check output.contains("shared heap")
+
+    test "a " & mm & " build that starts a walk team is refused":
+      let dir = createTempDir("shirabe-mm", "")
+      defer:
+        removeDir(dir)
+      let body =
+        "import shirabe/walk\n" &
+        "var team = newWalkTeam(\".\", defaultWalkOptions(), 1)\n"
+      let (output, code) = compileWith(dir, mm, "check", "team", body)
+      check code != 0
+      check output.contains("shared heap")
+
+    test "the walk and the searcher run under " & mm:
+      let dir = createTempDir("shirabe-mm", "")
+      defer:
+        removeDir(dir)
+      let tree = dir / "tree"
+      makeTree(tree)
+      let (output, code) = compileWith(dir, mm, "c", "single", walkAndSearch)
+      if code != 0:
+        checkpoint(output)
+      require code == 0
+      let exe = dir / ("single-" & mm).addFileExt(ExeExt)
+      let run = execCmdEx(quoteShell(exe) & " " & quoteShell(tree))
+      checkpoint(run.output)
+      check run.exitCode == 0
+      check run.output.strip() == expected(tree)

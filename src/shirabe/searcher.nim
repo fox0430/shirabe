@@ -1,0 +1,1039 @@
+## Searches one file in chunks and reports its matching lines.
+##
+## A `Searcher` owns a compiled matcher and its scratch context, so like the
+## matcher it belongs to the thread that made it: a worker builds its own.
+##
+## Files are read in chunks rather than mapped. A map would turn a file that
+## is truncated during the search into a SIGBUS, which takes the whole process
+## down, and reading in chunks keeps the memory a search holds bounded. The
+## read size doubles while a line does not fit, so a minified line is still
+## handed to the matcher in one piece, up to 16 MiB. A longer line is a
+## diagnostic and the rest of the file is skipped.
+##
+## Only complete lines go to the matcher: the tail after the last newline is
+## carried to the next read. If the matcher's step limit trips, the file is
+## reported as a diagnostic and the search moves on to the next file.
+
+import std/[atomics, options, os, strutils]
+import ./[matcher, walk]
+
+when defined(windows):
+  import std/winlean
+  import ./ignore/readlimit
+else:
+  import std/posix
+  import ./beneath
+
+export
+  matcher.CaseMode, matcher.SearchOptions, matcher.PatternError,
+  matcher.defaultSearchOptions, matcher.defaultMaxLineBytes, WalkSignal
+
+const
+  defaultChunkSize* = 64 * 1024 ## Bytes read at a time before a line is split.
+
+  maxTextHead* = 128
+    ## Bytes of context kept before a match when the line is cut around it.
+
+  maxLineReadBytes = 16 * 1024 * 1024
+    ## Most bytes held of a line's content, without its terminator or the
+    ## `\r` of a `crlf` line end. A longer line is a diagnostic and the rest
+    ## of the file is skipped; the line is never searched in pieces.
+
+when defined(shirabeTestHooks):
+  var testChunkSize* = defaultChunkSize
+    ## Test hook: shorten the reads so chunk boundaries land where a test
+    ## wants. Zero or a negative value means `defaultChunkSize`.
+
+type
+  LineEnd* = enum
+    ## What ended a hit's line in the file.
+    leNone ## The end of the file
+    leLf ## `\n`
+    leCrLf ## `\r\n` under `crlf`; `text` leaves out the `\r`
+    leCr ## A `\r` at the end of the file under `crlf`, left out of `text`
+
+  HitKind* = enum
+    hkMatch ## A matching line
+    hkBinaryStop
+      ## Not a line: the file's next chunk held a NUL, so the search stopped
+      ## there and kept the hits before it. It follows the file's last hit,
+      ## and only `path` and `nulOffset` are set. `searchFile` never adds
+      ## one; a search run does, from `binaryStopped`.
+
+  Hit* = object
+    kind*: HitKind
+    path*: string ## Relative to the search root, OS separators
+    line*: int ## 1-based
+    column*: int ## Byte offset of the first match in the line, 0-based
+    text*: string
+      ## The line or a cut of it, without its `\n`. Under `crlf` the line's
+      ## last `\r` is left out too, as the matcher does not see it.
+    textStart*: int ## Byte offset of `text` in the line
+    truncated*: bool
+    ending*: LineEnd
+    nulOffset*: int ## For `hkBinaryStop`, the offset of the NUL in the read stream
+
+  SearchStatus* = enum
+    ssDone ## Every chunk was read and searched
+    ssCut ## The file held a hit past the caller's limit
+    ssStopped ## The stop flag was raised
+
+  HitFlusher* =
+    proc(hits: var seq[Hit], diagnostics: var seq[string]): bool {.closure, gcsafe.}
+    ## Takes the hits and diagnostics gathered so far and leaves both empty.
+    ## A call for `flushBytes` may leave them as they are instead; the next
+    ## one comes when as much text has gathered again. Returning false stops
+    ## the file with `ssStopped`.
+
+  Searcher* = object
+    ## Built by `newSearcher`; the search entry points raise `ValueError` on
+    ## a zero `Searcher`.
+    matcher: Matcher
+    initialized: bool ## Set by `newSearcher`; the entry points refuse a zero value
+    cap: int
+    crlf: bool
+    gatheredBytes: int ## Text of the hits gathered since the flush was last called
+    binary*: bool ## The last search saw a NUL and searched past it
+    binaryOffset*: int ## Offset of the first NUL in the read stream, or -1
+    binaryStopped*: bool
+      ## The last search stopped at a chunk holding a NUL, as it does without
+      ## `allowBinary`; `binaryOffset` tells where that NUL is
+    hitNulOffset*: int
+      ## Once `binary` is set, the offset in the read stream of the first NUL
+      ## in the line of the hit added last, or -1 when that line has none.
+      ## With `flushAt = 1` the flush sees it for the hit it is handed.
+    hitsProduced*: int ## Hits the last search added, flushed ones included
+    bom*: bool ## The last search read a byte order mark and dropped it
+
+  Encoding = enum
+    encRaw
+    encUtf16LE
+    encUtf16BE
+
+  Utf16State = object
+    pending: string ## A unit or surrogate pair cut by the chunk boundary
+
+  ChunkReader = object
+    file: File ## Read on Windows; POSIX reads `fd`
+    fd: FileHandle
+    encoding: Encoding
+    littleEndian: bool
+    first: bool
+    bom: bool ## The first read began with a byte order mark
+    decoder: Utf16State
+    raw: string
+    stream: bool
+      ## Read with one system call at a time, so a line is searched as soon
+      ## as it arrives instead of once a whole chunk has.
+
+  BufferOutcome = enum
+    boFinished
+    boCut
+    boStopped ## The flush callback stopped the file
+    boLimit
+
+proc c_memchr(
+  s: pointer, c: cint, n: csize_t
+): pointer {.importc: "memchr", header: "<string.h>".}
+
+proc indexOfByte(bytes: string, b: char, first, last: int): int =
+  ## Index of the first `b` in `bytes[first ..< last]`, or -1.
+  if first >= last:
+    return -1
+  let found = c_memchr(unsafeAddr bytes[first], cint(ord(b)), csize_t(last - first))
+  if found == nil:
+    -1
+  else:
+    cast[int](found) - cast[int](unsafeAddr bytes[0])
+
+when defined(linux):
+  proc c_memrchr(
+    s: pointer, c: cint, n: csize_t
+  ): pointer {.importc: "memrchr", header: "<string.h>".}
+
+proc lastIndexOfByte(bytes: string, b: char, first, last: int): int =
+  ## Index of the last `b` in `bytes[first ..< last]`, or -1.
+  if first >= last:
+    return -1
+  when defined(linux):
+    let found = c_memrchr(unsafeAddr bytes[first], cint(ord(b)), csize_t(last - first))
+    if found == nil:
+      -1
+    else:
+      cast[int](found) - cast[int](unsafeAddr bytes[0])
+  else:
+    result = last - 1
+    while result >= first and bytes[result] != b:
+      dec result
+    if result < first:
+      result = -1
+
+proc growUninit(s: var string, newLen: int) {.inline.} =
+  ## Grows `s` for a read to fill. Nim 2.2.10 and later leave the new bytes
+  ## unset; older versions zero them.
+  when compiles(setLenUninit(s, newLen)):
+    s.setLenUninit(newLen)
+  else:
+    s.setLen(newLen)
+
+proc countNewlines(bytes: string, first, last: int): int =
+  ## Counts the newlines in `bytes[first ..< last]`. A plain loop, which the
+  ## C compiler vectorizes once the checks are off, beats a memchr call per
+  ## newline on text whose lines are short.
+  if first >= last:
+    return 0
+  {.push overflowChecks: off, rangeChecks: off, boundChecks: off.}
+  let p = cast[ptr UncheckedArray[uint8]](unsafeAddr bytes[first])
+  var count = 0'u
+  for i in 0 ..< last - first:
+    count += uint(p[i] == uint8('\n'))
+  {.pop.}
+  int(count)
+
+proc isContinuation(b: char): bool {.inline.} =
+  (ord(b) and 0xC0) == 0x80
+
+proc addCodePoint(dest: var string, code: int) =
+  if code < 0x80:
+    dest.add char(code)
+  elif code < 0x800:
+    dest.add char(0xC0 or (code shr 6))
+    dest.add char(0x80 or (code and 0x3F))
+  elif code < 0x10000:
+    dest.add char(0xE0 or (code shr 12))
+    dest.add char(0x80 or ((code shr 6) and 0x3F))
+    dest.add char(0x80 or (code and 0x3F))
+  else:
+    dest.add char(0xF0 or (code shr 18))
+    dest.add char(0x80 or ((code shr 12) and 0x3F))
+    dest.add char(0x80 or ((code shr 6) and 0x3F))
+    dest.add char(0x80 or (code and 0x3F))
+
+proc readUnit(bytes: string, i: int, littleEndian: bool): int {.inline.} =
+  if littleEndian:
+    ord(bytes[i]) or (ord(bytes[i + 1]) shl 8)
+  else:
+    (ord(bytes[i]) shl 8) or ord(bytes[i + 1])
+
+proc decodeUtf16(
+    bytes: string, littleEndian, atEof: bool, state: var Utf16State, dest: var string
+) =
+  ## Appends the UTF-8 form of `bytes` to `dest`. A code unit or a surrogate
+  ## pair cut by the chunk boundary is carried to the next call; at the end of
+  ## the file an incomplete unit becomes U+FFFD.
+  let data =
+    if state.pending.len > 0:
+      state.pending & bytes
+    else:
+      bytes
+  state.pending.setLen(0)
+  var i = 0
+  while i + 1 < data.len:
+    let unit = readUnit(data, i, littleEndian)
+    if unit >= 0xD800 and unit <= 0xDBFF:
+      if i + 3 < data.len:
+        let low = readUnit(data, i + 2, littleEndian)
+        if low >= 0xDC00 and low <= 0xDFFF:
+          addCodePoint(dest, 0x10000 + ((unit - 0xD800) shl 10) + (low - 0xDC00))
+          i += 4
+        else:
+          addCodePoint(dest, 0xFFFD)
+          i += 2
+      else:
+        break # The rest of the pair is in the next chunk.
+    elif unit >= 0xDC00 and unit <= 0xDFFF:
+      addCodePoint(dest, 0xFFFD)
+      i += 2
+    else:
+      addCodePoint(dest, unit)
+      i += 2
+  if i < data.len:
+    if atEof:
+      while i < data.len:
+        addCodePoint(dest, 0xFFFD)
+        i += min(2, data.len - i)
+    else:
+      state.pending = data[i .. ^1]
+
+proc switchToUtf16(
+    source: var ChunkReader, buffer: var string, offset: int, littleEndian, atEof: bool
+) =
+  ## Drops the byte order mark and decodes the first read as UTF-16.
+  source.encoding = if littleEndian: encUtf16LE else: encUtf16BE
+  source.littleEndian = littleEndian
+  let payload =
+    if offset + 2 < buffer.len:
+      buffer[offset + 2 .. ^1]
+    else:
+      ""
+  buffer.setLen(offset)
+  decodeUtf16(payload, littleEndian, atEof, source.decoder, buffer)
+
+when defined(windows):
+  proc crtRead(
+    fd: cint, buffer: pointer, count: cuint
+  ): cint {.importc: "_read", header: "<io.h>".}
+
+  var errno {.importc, header: "<errno.h>".}: cint
+
+  proc cStrerror(error: cint): cstring {.importc: "strerror", header: "<string.h>".}
+
+  proc clearCrtError() =
+    errno = 0
+    setLastError(0)
+
+  proc crtError(fallback: string): string =
+    ## The message for a failed C runtime call made after `clearCrtError`.
+    ## The CRT folds many Win32 errors into a few `errno` codes, so the last
+    ## error, set only when a Win32 call failed, is the precise one and is
+    ## taken first.
+    let code = osLastError()
+    if code.int32 != 0:
+      result = osErrorMsg(code).strip(leading = false)
+    elif errno != 0:
+      result = $cStrerror(errno)
+    if result.len == 0:
+      result = fallback
+
+proc readChunk(
+    source: var ChunkReader, dest: pointer, size: int, atEof: var bool
+): int =
+  ## Reads up to `size` bytes into `dest`. A file is read until `size` bytes
+  ## or its end. A stream gives what one read returns, and ends only with a
+  ## read of nothing.
+  if not source.stream:
+    when defined(windows):
+      clearCrtError()
+      try:
+        result = readBuffer(source.file, dest, size)
+      except IOError:
+        raise newException(IOError, crtError("cannot read"))
+    else:
+      # The descriptor is read without stdio, which would add an fstat and
+      # a buffer per file.
+      while result < size:
+        let n = int(
+          posix.read(source.fd, cast[pointer](cast[int](dest) + result), size - result)
+        )
+        if n > 0:
+          result += n
+        elif n == 0:
+          break
+        elif errno != EINTR:
+          raise newException(IOError, $strerror(errno))
+    atEof = result < size
+    return
+  let fd = source.fd
+  while true:
+    when defined(windows):
+      clearCrtError()
+      let n = int(crtRead(cint(fd), dest, cuint(min(size, int(high(int32))))))
+    else:
+      let n = int(posix.read(fd, dest, size))
+    if n >= 0:
+      atEof = n == 0
+      return n
+    when defined(windows):
+      raise newException(IOError, crtError("cannot read"))
+    else:
+      if errno != EINTR:
+        raise newException(IOError, $strerror(errno))
+
+proc readInto(
+    source: var ChunkReader, buffer: var string, size: int, atEof, nulFound: var bool
+) =
+  ## Appends one read to `buffer`, decoded to UTF-8. `nulFound` tells that the
+  ## new bytes hold a NUL, which makes the chunk binary and unsearchable.
+  if source.encoding == encRaw:
+    let offset = buffer.len
+    buffer.growUninit(offset + size)
+    var n = readChunk(source, addr buffer[offset], size, atEof)
+    if source.first and source.stream:
+      # As rg does, a stream is read until three bytes or its end before it
+      # is checked for a byte order mark.
+      while n < 3 and n < size and not atEof:
+        n += readChunk(source, addr buffer[offset + n], size - n, atEof)
+    buffer.setLen(offset + n)
+    var start = offset
+    if source.first:
+      source.first = false
+      if n >= 3 and buffer[offset] == '\xEF' and buffer[offset + 1] == '\xBB' and
+          buffer[offset + 2] == '\xBF':
+        buffer.delete(offset .. offset + 2)
+        source.bom = true
+      elif n >= 2 and buffer[offset] == '\xFF' and buffer[offset + 1] == '\xFE':
+        switchToUtf16(source, buffer, offset, littleEndian = true, atEof)
+        source.bom = true
+      elif n >= 2 and buffer[offset] == '\xFE' and buffer[offset + 1] == '\xFF':
+        switchToUtf16(source, buffer, offset, littleEndian = false, atEof)
+        source.bom = true
+    nulFound = indexOfByte(buffer, '\0', start, buffer.len) >= 0
+  else:
+    source.raw.setLen(size)
+    let n = readChunk(source, addr source.raw[0], size, atEof)
+    source.raw.setLen(n)
+    var decoded: string
+    decodeUtf16(source.raw, source.littleEndian, atEof, source.decoder, decoded)
+    nulFound = indexOfByte(decoded, '\0', 0, decoded.len) >= 0
+    buffer.add decoded
+
+proc cutBefore(bytes: string, stop, floor: int): int =
+  ## Moves `stop` back off a cut UTF-8 character. An invalid byte stands for
+  ## one character, so at most one continuation run is skipped.
+  result = stop
+  var steps = 0
+  while result < bytes.len and result > floor and steps < 3 and
+      isContinuation(bytes[result]):
+    dec result
+    inc steps
+
+proc cutAfter(bytes: string, start, ceiling: int): int =
+  ## Moves `start` forward off a continuation byte.
+  result = start
+  var steps = 0
+  while result < ceiling and steps < 3 and isContinuation(bytes[result]):
+    inc result
+    inc steps
+
+proc charEndAt(bytes: string, at, limit: int): int =
+  ## One past the character starting at `at`, at most four bytes on and no
+  ## further than `limit`.
+  result = min(at + 1, limit)
+  while result < limit and result - at < 4 and isContinuation(bytes[result]):
+    inc result
+
+proc makeText(
+    bytes: string, lineStart, contentEnd, matchStart, matchEnd, cap: int
+): tuple[text: string, textStart: int, truncated: bool] =
+  ## Takes the line's text, cutting it to `cap` bytes. A match past the cut
+  ## keeps up to `maxTextHead` bytes before it in the text. The first
+  ## character of a non-empty match stays in the text when the cap fits it.
+  let contentLen = contentEnd - lineStart
+  if contentLen <= cap:
+    return (bytes[lineStart ..< contentEnd], 0, false)
+  if matchStart - lineStart < cap:
+    let stop = cutBefore(bytes, lineStart + cap, lineStart)
+    if matchEnd == matchStart or stop > matchStart:
+      return (bytes[lineStart ..< stop], 0, true)
+    # The cap splits the match's first character and the head cut ends
+    # before it, so fall through to a window that holds that character.
+  let firstCharEnd = charEndAt(bytes, matchStart, contentEnd)
+  let back = min(maxTextHead, max(0, cap - (firstCharEnd - matchStart)))
+  var start = max(lineStart, matchStart - back)
+  start = cutAfter(bytes, start, matchStart)
+  var stop = min(contentEnd, start + cap)
+  stop = cutBefore(bytes, stop, start)
+  (bytes[start ..< stop], start - lineStart, true)
+
+proc searchBuffer(
+    searcher: var Searcher,
+    bytes: string,
+    searchLen: int,
+    path: string,
+    firstLine: int,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits: int,
+    flush: HitFlusher,
+    flushAt, flushBytes: int,
+    nextLine: var int,
+    streamBase: int,
+): BufferOutcome =
+  ## Searches the complete lines in `bytes[0 ..< searchLen]` and appends one
+  ## hit per matching line. `maxHits` is the number of hits to add for the
+  ## file, or zero for no limit; a match past it stops the buffer with
+  ## `boCut` and is not added. `flush` is called once a positive `flushAt`
+  ## of hits or a positive `flushBytes` of their text has gathered, whichever
+  ## comes first. `nextLine` is the number of the line that follows the last
+  ## newline, for the carried tail.
+  var pos = 0
+  var line = firstLine
+  while pos < searchLen:
+    var found: Option[Span]
+    try:
+      found = searcher.matcher.find(bytes, pos)
+    except RegexLimitError:
+      diagnostics.add "search step limit reached in '" & path & "'"
+      return boLimit
+    if found.isNone:
+      line += countNewlines(bytes, pos, searchLen)
+      break
+    if maxHits > 0 and searcher.hitsProduced >= maxHits:
+      return boCut
+    let span = found.get
+    let matchStart = span.a
+    var lineStart = pos
+    let lastNl = lastIndexOfByte(bytes, '\n', pos, matchStart)
+    if lastNl >= 0:
+      line += countNewlines(bytes, pos, lastNl + 1)
+      lineStart = lastNl + 1
+    var lineEnd = indexOfByte(bytes, '\n', matchStart, searchLen)
+    if lineEnd < 0:
+      lineEnd = searchLen
+    # The text is the line as the matcher read it. Under crlf the line's
+    # last `\r`, before the `\n` or at the end of the file, is not part of
+    # the line; without it the `\r` is a byte of the line like any other.
+    var contentEnd = lineEnd
+    if searcher.crlf and lineEnd > lineStart and bytes[lineEnd - 1] == '\r':
+      dec contentEnd
+    let text = makeText(bytes, lineStart, contentEnd, matchStart, span.b, searcher.cap)
+    if searcher.binary:
+      let nul = indexOfByte(bytes, '\0', lineStart, lineEnd)
+      searcher.hitNulOffset =
+        if nul >= 0:
+          streamBase + nul
+        else:
+          -1
+    searcher.gatheredBytes += text.text.len
+    hits.add Hit(
+      path: path,
+      line: line,
+      column: matchStart - lineStart,
+      text: text.text,
+      textStart: text.textStart,
+      truncated: text.truncated,
+      ending:
+        if lineEnd < searchLen:
+          (if contentEnd < lineEnd: leCrLf else: leLf)
+        else:
+          (if contentEnd < lineEnd: leCr else: leNone),
+    )
+    inc searcher.hitsProduced
+    if flush != nil and (
+      (flushAt > 0 and hits.len >= flushAt) or
+      (flushBytes > 0 and searcher.gatheredBytes >= flushBytes)
+    ):
+      searcher.gatheredBytes = 0
+      if not flush(hits, diagnostics):
+        return boStopped
+    if lineEnd >= searchLen:
+      break
+    pos = lineEnd + 1
+    inc line
+  nextLine = line
+  boFinished
+
+proc newSearcher*(options: SearchOptions): Searcher {.raises: [PatternError].} =
+  ## Compiles `options` into a searcher for the calling thread.
+  result.matcher = newMatcher(options)
+  result.initialized = true
+  result.cap = textCap(options)
+  result.crlf = options.crlf
+  result.binaryOffset = -1
+  result.hitNulOffset = -1
+
+when defined(windows):
+  proc openSearchFile(
+      path: string, follow: bool, file: var File, message: var string
+  ): bool =
+    ## Opens the file to search. Without `follow`, a path that is a symlink
+    ## or another name-surrogate reparse point is refused, and so is an
+    ## AF_UNIX socket or a FIFO or device made by WSL. A cloud placeholder
+    ## is read through its filter, so its data is searched, not its stub.
+    if follow:
+      clearCrtError()
+      if open(file, path, fmRead):
+        return true
+      message = crtError("cannot open")
+      return false
+    var error: OSErrorCode
+    case openRegularFile(path, noFollow = true, file, error)
+    of openOk:
+      return true
+    of openSymlink:
+      message = "it is a symbolic link"
+    of openDirectory:
+      message = "it is a directory"
+    of openNotRegular:
+      message = "it is not a regular file"
+    of openMissing, openFailed:
+      message = osErrorMsg(error).strip(leading = false)
+      if message.len == 0:
+        message = "cannot open"
+    false
+
+  proc openSearchDirBelow*(
+      rootDir: RootDirHandle, relDir: string, message: var string
+  ): RootDirHandle =
+    ## Windows opens files by path, so a walk keeps no directory handle.
+    if relDir.contains('\0'):
+      message = "not a path below the root"
+      return noRootDirHandle
+    RootDirHandle(0)
+
+  proc closeSearchDir*(dir: RootDirHandle) =
+    discard
+
+else:
+  var O_NOFOLLOW {.importc, header: "<fcntl.h>".}: cint
+  var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
+
+  proc openAt(
+    dir: cint, path: cstring, flags: cint
+  ): cint {.importc: "openat", header: "<fcntl.h>", sideEffect.}
+
+  proc finishOpen(fd: cint, message: var string): bool =
+    ## Checks that the opened handle is a regular file. Closes `fd` on
+    ## failure.
+    var info: Stat
+    while true:
+      if fstat(fd, info) == 0:
+        break
+      let error = osLastError()
+      if error != OSErrorCode(EINTR):
+        message = osErrorMsg(error)
+        discard posix.close(fd)
+        return false
+    if not S_ISREG(info.st_mode):
+      message = "it is not a regular file"
+      discard posix.close(fd)
+      return false
+    # A regular file ignores O_NONBLOCK on reads; clear it for the reader.
+    discard fcntl(fd, F_SETFL, cint(0))
+    true
+
+  proc openSearchFile(
+      path: string, follow: bool, fd: var cint, message: var string
+  ): bool =
+    ## Opens the regular file to search. Without `follow`, a path whose last
+    ## component is a symlink is refused.
+    let flags =
+      if follow:
+        O_RDONLY or O_CLOEXEC or O_NONBLOCK
+      else:
+        O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK
+    while true:
+      # Without O_NONBLOCK, opening a FIFO waits for a writer.
+      fd = posix.open(path.cstring, flags)
+      if fd >= 0:
+        break
+      let error = osLastError()
+      if error != OSErrorCode(EINTR):
+        message = osErrorMsg(error)
+        return false
+    finishOpen(fd, message)
+
+  proc openSearchDirBelow*(
+      rootDir: RootDirHandle, relDir: string, message: var string
+  ): RootDirHandle =
+    ## Opens `relDir` below `rootDir`, refusing a link in every component.
+    ## An empty `relDir` opens the root itself.
+    if relDir.contains('\0') or (relDir.len > 0 and relDir[0] == DirSep):
+      message = "not a path below the root"
+      return noRootDirHandle
+    var at = 0
+    while at <= relDir.len:
+      var stop = at
+      while stop < relDir.len and relDir[stop] != DirSep:
+        inc stop
+      if stop == at + 2 and relDir[at] == '.' and relDir[at + 1] == '.':
+        # `..` would leave the root.
+        message = "not a path below the root"
+        return noRootDirHandle
+      at = stop + 1
+    var fd: cint
+    let error = openBeneath(rootDir, relDir, O_RDONLY or O_DIRECTORY or O_CLOEXEC, fd)
+    if error.int32 != 0:
+      message = osErrorMsg(error)
+      return noRootDirHandle
+    RootDirHandle(fd)
+
+  proc closeSearchDir*(dir: RootDirHandle) =
+    ## Closes a directory `openSearchDirBelow` opened.
+    if dir >= 0:
+      discard posix.close(dir)
+
+  proc openSearchFileAt(
+      dir: RootDirHandle, name: string, fd: var cint, message: var string
+  ): bool =
+    ## Opens one name below an already opened directory, refusing a link in
+    ## the last component.
+    if name.len == 0 or name == "." or name == ".." or name.contains(DirSep) or
+        name.contains('\0'):
+      message = "not a name below the directory"
+      return false
+    while true:
+      fd = openAt(dir, name.cstring, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+      if fd >= 0:
+        break
+      let error = osLastError()
+      if error != OSErrorCode(EINTR):
+        message = osErrorMsg(error)
+        return false
+    finishOpen(fd, message)
+
+  proc openSearchFileBelow(
+      rootDir: RootDirHandle, relPath: string, fd: var cint, message: var string
+  ): bool =
+    ## Opens `relPath` below `rootDir`, refusing a link in every component.
+    if relPath.len == 0 or relPath[0] == DirSep:
+      message = "not a path below the root"
+      return false
+    let split = rfind(relPath, DirSep)
+    let parentRel =
+      if split < 0:
+        ""
+      else:
+        relPath[0 ..< split]
+    let name =
+      if split < 0:
+        relPath
+      else:
+        relPath[split + 1 .. ^1]
+    let dir = openSearchDirBelow(rootDir, parentRel, message)
+    if dir == noRootDirHandle:
+      return false
+    defer:
+      closeSearchDir(dir)
+    openSearchFileAt(dir, name, fd, message)
+
+proc reportLongLine(path: string, diagnostics: var seq[string]) =
+  diagnostics.add "line too long in '" & path &
+    "' (over 16 MiB); the rest of the file is skipped"
+
+proc resetFileState(searcher: var Searcher) =
+  if not searcher.initialized:
+    raise newException(ValueError, "the searcher is not initialized")
+  searcher.binary = false
+  searcher.binaryOffset = -1
+  searcher.binaryStopped = false
+  searcher.hitNulOffset = -1
+  searcher.hitsProduced = 0
+  searcher.bom = false
+  searcher.gatheredBytes = 0
+
+proc searchOpened(
+    searcher: var Searcher,
+    file: File,
+    fd: FileHandle,
+    path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits: int,
+    stop: WalkSignal,
+    allowBinary: bool,
+    flush: HitFlusher,
+    flushAt, flushBytes: int,
+    stream = false,
+): SearchStatus =
+  ## Reads and searches an open file in chunks, or a `stream` one read at a
+  ## time. Windows reads a file through `file`; a stream, and every file on
+  ## POSIX, is read through `fd`.
+  let baseChunkSize =
+    when defined(shirabeTestHooks):
+      (if testChunkSize > 0: testChunkSize else: defaultChunkSize)
+    else:
+      defaultChunkSize
+
+  var source =
+    ChunkReader(file: file, fd: fd, encoding: encRaw, first: true, stream: stream)
+  var carry = ""
+  var lineBase = 1
+  var atEof = false
+  var streamPos = 0
+  # A line's terminator is not part of the limit, and under `crlf` its `\r`
+  # is not either.
+  let lineSlack = if searcher.crlf: 2 else: 1
+  while not atEof:
+    if stop != nil and stop[].load():
+      return ssStopped
+    var bytes = move(carry)
+    carry = ""
+    let chunkStart = streamPos
+    var readSize = baseChunkSize
+    var searchLen = 0
+    while true:
+      if stop != nil and stop[].load():
+        return ssStopped
+      let room = maxLineReadBytes + lineSlack - bytes.len
+      if room <= 0:
+        reportLongLine(path, diagnostics)
+        return ssDone
+      var nulFound = false
+      try:
+        readInto(source, bytes, min(readSize, room), atEof, nulFound)
+        searcher.bom = source.bom
+      except IOError as error:
+        diagnostics.add "unable to read '" & path & "': " & error.msg
+        return ssDone
+      if nulFound:
+        if not allowBinary:
+          # The chunk that holds the first NUL is binary and is not searched;
+          # what earlier chunks found stands.
+          searcher.binaryStopped = true
+          searcher.binaryOffset = chunkStart + indexOfByte(bytes, '\0', 0, bytes.len)
+          return ssDone
+        searcher.binary = true
+        if searcher.binaryOffset < 0:
+          searcher.binaryOffset = chunkStart + indexOfByte(bytes, '\0', 0, bytes.len)
+      # Only the line this read started on can pass the limit: the lines
+      # after its newline fit in one read, so each is shorter than the read.
+      let firstNl = indexOfByte(bytes, '\n', 0, bytes.len)
+      var lineLen = if firstNl >= 0: firstNl else: bytes.len
+      if searcher.crlf and lineLen > 0 and bytes[lineLen - 1] == '\r':
+        dec lineLen
+      if lineLen > maxLineReadBytes:
+        reportLongLine(path, diagnostics)
+        return ssDone
+      if atEof:
+        searchLen = bytes.len
+        break
+      if firstNl >= 0:
+        searchLen = rfind(bytes, '\n') + 1
+        break
+      # A stream may return less than it was asked for, so its read grows
+      # only once a line has outgrown it.
+      if (not stream or bytes.len >= readSize) and readSize <= high(int) div 2:
+        readSize *= 2
+    var nextLine = lineBase
+    streamPos = chunkStart + searchLen
+    # The matcher may only see complete lines: it would read the carried tail
+    # as a line that ends with the buffer, find a match there, and the same
+    # line would be searched again in the next chunk.
+    if not atEof and searchLen < bytes.len:
+      carry = bytes[searchLen .. ^1]
+    bytes.setLen(searchLen)
+    if searchLen > 0:
+      case searchBuffer(
+        searcher, bytes, searchLen, path, lineBase, hits, diagnostics, maxHits, flush,
+        flushAt, flushBytes, nextLine, chunkStart,
+      )
+      of boCut:
+        return ssCut
+      of boStopped:
+        return ssStopped
+      of boLimit:
+        return ssDone
+      of boFinished:
+        discard
+    if atEof:
+      break
+    lineBase = nextLine
+  ssDone
+
+proc searchFileBody(
+    searcher: var Searcher,
+    rootDir: RootDirHandle,
+    dir: RootDirHandle,
+    name, absPath, path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits: int,
+    stop: WalkSignal,
+    allowBinary: bool,
+    flush: HitFlusher,
+    flushAt, flushBytes: int,
+    followSymlinks: bool,
+): SearchStatus =
+  ## Opens and searches one file. A real `dir` opens `name` below that
+  ## directory; a real `rootDir` resolves `path` below it, refusing every
+  ## component that became a link; `searchFile`, `searchFileBelow` and
+  ## `searchFileAt` choose which opening policy to use.
+  resetFileState(searcher)
+  if path.contains('\0') or absPath.contains('\0') or name.contains('\0'):
+    # A C string ends at the first NUL, so opening one would resolve a
+    # different path than the one named here.
+    diagnostics.add "unable to read '" & path & "': the path contains a NUL byte"
+    return ssDone
+  if stop != nil and stop[].load():
+    return ssStopped
+  var file: File
+  var fd = FileHandle(-1)
+  var message: string
+  let opened =
+    when defined(posix):
+      if not followSymlinks and dir != noRootDirHandle:
+        openSearchFileAt(dir, name, fd, message)
+      elif not followSymlinks and rootDir != noRootDirHandle:
+        openSearchFileBelow(rootDir, path, fd, message)
+      else:
+        openSearchFile(absPath, followSymlinks, fd, message)
+    else:
+      # Windows keeps no directory handle: the open checks the reparse point
+      # of the last component and a swapped parent is still followed.
+      openSearchFile(absPath, followSymlinks, file, message)
+  if not opened:
+    diagnostics.add "unable to read '" & path & "': " & message
+    return ssDone
+  defer:
+    if file != nil:
+      close(file)
+    else:
+      when defined(posix):
+        discard posix.close(fd)
+  searchOpened(
+    searcher, file, fd, path, hits, diagnostics, maxHits, stop, allowBinary, flush,
+    flushAt, flushBytes,
+  )
+
+proc searchFile*(
+    searcher: var Searcher,
+    absPath, path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits = 0,
+    stop: WalkSignal = nil,
+    allowBinary = false,
+    flush: HitFlusher = nil,
+    flushAt = 0,
+    flushBytes = 0,
+    followSymlinks = true,
+): SearchStatus =
+  ## Searches the file at `absPath` and appends its hits to `hits`, in line
+  ## order. `path` is what each hit and each diagnostic names, so the caller
+  ## can pass a path relative to its root. `maxHits` caps the hits added by
+  ## this call; a match past it stops the file without being added and
+  ## reports `ssCut`, so a file with exactly `maxHits` hits ends as `ssDone`.
+  ## Unreadable files, a line over 16 MiB and the matcher's step limit become
+  ## entries in `diagnostics`, and the search carries on with other files.
+  ## Raises `ValueError` when `searcher` was not built by `newSearcher`.
+  ##
+  ## The file is read in chunks. A UTF-8 byte order mark is dropped, a UTF-16
+  ## one switches the decoding to UTF-8, and other encodings are searched as
+  ## raw bytes. A chunk that holds a NUL byte is binary: without
+  ## `allowBinary` it is not searched and the rest of the file is skipped.
+  ## With it, as rg does for a file named on the command line, the chunk is
+  ## searched too and `binary`/`binaryOffset` tell the caller what was seen.
+  ## Without it, `binaryStopped`/`binaryOffset` tell that the search stopped
+  ## at such a chunk, which matters when earlier chunks had hits.
+  ##
+  ## `flush`/`flushAt`/`flushBytes` hand the hits to the caller while the file
+  ## is still being searched, so a file with many matches is not held in
+  ## memory whole. Either limit works alone; `flushBytes` counts the `text` of
+  ## hits this call added. `hitsProduced` counts what the call added, flushed
+  ## hits included.
+  ##
+  ## `followSymlinks` opens `absPath` through a symlink, as a path named on
+  ## the command line is searched. A walker passes it false: its files were
+  ## typed while the directory was listed, so a symlink swapped in for one is
+  ## reported as unreadable instead of searched. A parent directory swapped in
+  ## for a link is refused as well when the walk opens the file below its root
+  ## with `searchFileBelow`. A path that holds a NUL byte is reported as
+  ## unreadable instead of being truncated.
+  ##
+  ## On POSIX only a regular file is searched: a directory, a FIFO or a
+  ## device is reported as unreadable, and `searchStream` reads one of them.
+  searchFileBody(
+    searcher, noRootDirHandle, noRootDirHandle, "", absPath, path, hits, diagnostics,
+    maxHits, stop, allowBinary, flush, flushAt, flushBytes, followSymlinks,
+  )
+
+proc searchFileBelow*(
+    searcher: var Searcher,
+    rootDir: RootDirHandle,
+    absPath, path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits = 0,
+    stop: WalkSignal = nil,
+    allowBinary = false,
+    flush: HitFlusher = nil,
+    flushAt = 0,
+    flushBytes = 0,
+): SearchStatus =
+  ## Searches `path` below `rootDir`, the root a walk opened. Every component
+  ## is opened below that handle, so a directory replaced by a link after the
+  ## walk listed it is refused instead of followed. `absPath` names the same
+  ## file; it is used on Windows, where a walk keeps no root handle, and when
+  ## `rootDir` is `noRootDirHandle`. `path` is what each hit and each
+  ## diagnostic names.
+  ##
+  ## Every directory below the root has to stay readable while the call runs,
+  ## since it is opened again.
+  ##
+  ## The rest works as in `searchFile`.
+  searchFileBody(
+    searcher,
+    rootDir,
+    noRootDirHandle,
+    "",
+    absPath,
+    path,
+    hits,
+    diagnostics,
+    maxHits,
+    stop,
+    allowBinary,
+    flush,
+    flushAt,
+    flushBytes,
+    followSymlinks = false,
+  )
+
+proc searchFileAt*(
+    searcher: var Searcher,
+    dir: RootDirHandle,
+    name, absPath, path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits = 0,
+    stop: WalkSignal = nil,
+    allowBinary = false,
+    flush: HitFlusher = nil,
+    flushAt = 0,
+    flushBytes = 0,
+): SearchStatus =
+  ## Searches `name` below `dir`, a directory a walk opened. Every file of
+  ## that directory is then opened by name, so its path is not resolved again
+  ## and a link swapped in for the last component is refused. `absPath` names
+  ## the same file and is used on Windows, where a walk keeps no directory
+  ## handle; `path` is what each hit and each diagnostic names.
+  ##
+  ## The rest works as in `searchFile`.
+  searchFileBody(
+    searcher,
+    noRootDirHandle,
+    dir,
+    name,
+    absPath,
+    path,
+    hits,
+    diagnostics,
+    maxHits,
+    stop,
+    allowBinary,
+    flush,
+    flushAt,
+    flushBytes,
+    followSymlinks = false,
+  )
+
+proc searchStream*(
+    searcher: var Searcher,
+    file: File,
+    path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits = 0,
+    stop: WalkSignal = nil,
+    allowBinary = false,
+    flush: HitFlusher = nil,
+    flushAt = 0,
+    flushBytes = 0,
+): SearchStatus =
+  ## Searches what is left to read of `file`, such as standard input, and
+  ## leaves it open. `path` is what each hit and each diagnostic names.
+  ##
+  ## The file's descriptor is read directly, one system call at a time, so a
+  ## line from a pipe is searched as soon as it arrives. Bytes that Nim's
+  ## buffered calls already took from `file` are not seen.
+  ##
+  ## The rest works as in `searchFile`.
+  resetFileState(searcher)
+  if stop != nil and stop[].load():
+    return ssStopped
+  searchOpened(
+    searcher,
+    file,
+    getFileHandle(file),
+    path,
+    hits,
+    diagnostics,
+    maxHits,
+    stop,
+    allowBinary,
+    flush,
+    flushAt,
+    flushBytes,
+    stream = true,
+  )

@@ -1,0 +1,619 @@
+## Parsing and matching of a single ignore pattern.
+
+import std/[bitops, options, strutils]
+
+type
+  IgnorePattern* = object
+    ## One parsed ignore rule. It holds no references, so walkers can share
+    ## it read-only between threads.
+    text*: string ## Pattern with escapes kept, without `!` or a trailing `/`
+    negated*: bool ## `!` prefix: the pattern re-includes matching entries
+    dirOnly*: bool ## Trailing `/`: the pattern matches directories only
+    anchored*: bool ## Has a `/`: relative to the ignore file's directory
+
+  ClassResult = object
+    valid: bool
+    matched: bool
+    next: int
+
+proc byteAt(s: string, i: int): char =
+  if i >= 0 and i < s.len:
+    s[i]
+  else:
+    '\0'
+
+proc isAlpha(ch: char): bool =
+  ch in {'a' .. 'z', 'A' .. 'Z'}
+
+proc isDigit(ch: char): bool =
+  ch in {'0' .. '9'}
+
+proc classChar(name: string, ch: char): tuple[known, matched: bool] =
+  ## Matches one byte against a POSIX character class name.
+  result.known = true
+  case name
+  of "alnum":
+    result.matched = ch.isAlpha or ch.isDigit
+  of "alpha":
+    result.matched = ch.isAlpha
+  of "blank":
+    result.matched = ch == ' ' or ch == '\t'
+  of "cntrl":
+    result.matched = ch <= '\x1F' or ch == '\x7F'
+  of "digit":
+    result.matched = ch.isDigit
+  of "graph":
+    result.matched = ch in {'\x21' .. '\x7E'}
+  of "lower":
+    result.matched = ch in {'a' .. 'z'}
+  of "print":
+    result.matched = ch in {'\x20' .. '\x7E'}
+  of "punct":
+    result.matched = ch in {'\x21' .. '\x7E'} and not ch.isAlpha and not ch.isDigit
+  of "space":
+    # git's sane_ctype isspace: no vertical tab or form feed.
+    result.matched = ch in {' ', '\t', '\n', '\r'}
+  of "upper":
+    result.matched = ch in {'A' .. 'Z'}
+  of "xdigit":
+    result.matched = ch.isDigit or ch in {'a' .. 'f', 'A' .. 'F'}
+  else:
+    result.known = false
+
+proc matchClass(pattern: string, start: int, ch: char): ClassResult =
+  ## Matches `ch` against the bracket expression at `pattern[start]`.
+  ## An unterminated or malformed expression makes the whole match fail,
+  ## as it does in git.
+  var i = start + 1
+  var pc = byteAt(pattern, i)
+  if pc == '^':
+    pc = '!'
+  let negated = pc == '!'
+  if negated:
+    inc i
+    pc = byteAt(pattern, i)
+
+  var prev = '\0'
+  var matched = false
+  while true:
+    if pc == '\0':
+      return ClassResult(valid: false)
+    case pc
+    of '\\':
+      inc i
+      pc = byteAt(pattern, i)
+      if pc == '\0':
+        return ClassResult(valid: false)
+      if ch == pc:
+        matched = true
+    of '-':
+      if prev != '\0' and byteAt(pattern, i + 1) != '\0' and
+          byteAt(pattern, i + 1) != ']':
+        inc i
+        pc = byteAt(pattern, i)
+        if pc == '\\':
+          inc i
+          pc = byteAt(pattern, i)
+          if pc == '\0':
+            return ClassResult(valid: false)
+        if prev <= ch and ch <= pc:
+          matched = true
+        pc = '\0'
+      elif ch == pc:
+        matched = true
+    of '[':
+      if byteAt(pattern, i + 1) == ':':
+        let nameStart = i + 2
+        i = nameStart
+        while true:
+          pc = byteAt(pattern, i)
+          if pc == '\0' or pc == ']':
+            break
+          inc i
+        if pc == '\0':
+          return ClassResult(valid: false)
+        if i - nameStart - 1 < 0 or byteAt(pattern, i - 1) != ':':
+          # Not a class name; the `[` is an ordinary member.
+          i = nameStart - 2
+          pc = '['
+          if ch == pc:
+            matched = true
+        else:
+          let name = pattern[nameStart ..< i - 1]
+          let cls = classChar(name, ch)
+          if not cls.known:
+            return ClassResult(valid: false)
+          if cls.matched:
+            matched = true
+          pc = '\0'
+      elif ch == pc:
+        matched = true
+    else:
+      if ch == pc:
+        matched = true
+
+    prev = pc
+    inc i
+    pc = byteAt(pattern, i)
+    if pc == ']':
+      inc i
+      break
+
+  result.valid = true
+  result.next = i
+  result.matched = (matched != negated) and ch != '/'
+
+proc classMembers*(pattern: string, start: int, members: var set[char]): int =
+  ## Reads the bracket expression at `pattern[start]` into the bytes it
+  ## matches and returns the position just past it, or -1 when it is
+  ## malformed and so makes the whole pattern fail.
+  members = {}
+  for ch in '\1' .. '\xFF':
+    let cls = matchClass(pattern, start, ch)
+    if not cls.valid:
+      return -1
+    if cls.matched:
+      members.incl ch
+    result = cls.next
+  # `\0` is left out: no path holds one.
+
+proc isStarStarAtSegmentBoundary*(pattern: string, start, after: int): bool =
+  ## `start` is the first `*` of a run and `after` the position after it.
+  if after - start < 2:
+    return false
+  if start > 0 and pattern[start - 1] != '/':
+    return false
+  after >= pattern.len or pattern[after] == '/' or
+    (pattern[after] == '\\' and byteAt(pattern, after + 1) == '/')
+
+const InlineWords = 8
+  ## A `StateSet` up to this size stays on the stack. Eight words hold 512
+  ## states, which covers patterns up to 255 bytes.
+
+type StateSet = object
+  ## A set of matcher states; entry states are pattern positions and the states
+  ## after `pattern.len + 1` belong to stars that are consuming input.
+  nwords: int
+  inline: array[InlineWords, uint64]
+  heap: seq[uint64]
+
+proc initSet(s: var StateSet, nwords: int) =
+  s.nwords = nwords
+  if nwords <= InlineWords:
+    for i in 0 ..< nwords:
+      s.inline[i] = 0
+  else:
+    s.heap = newSeq[uint64](nwords)
+
+proc clear(s: var StateSet) =
+  if s.nwords <= InlineWords:
+    for i in 0 ..< s.nwords:
+      s.inline[i] = 0
+  else:
+    for i in 0 ..< s.nwords:
+      s.heap[i] = 0
+
+proc wordAt(s: StateSet, i: int): uint64 {.inline.} =
+  if s.nwords <= InlineWords:
+    s.inline[i]
+  else:
+    s.heap[i]
+
+proc putWord(s: var StateSet, i: int, v: uint64) {.inline.} =
+  if s.nwords <= InlineWords:
+    s.inline[i] = v
+  else:
+    s.heap[i] = v
+
+proc setBit(s: var StateSet, i: int) {.inline.} =
+  let w = i shr 6
+  putWord(s, w, wordAt(s, w) or (1'u64 shl (i and 63)))
+
+proc bitSet(s: StateSet, i: int): bool {.inline.} =
+  (wordAt(s, i shr 6) and (1'u64 shl (i and 63))) != 0
+
+proc nextBit(s: StateSet, start: int): int =
+  ## The first set bit at or after `start`, or -1.
+  var w = start shr 6
+  if w >= s.nwords:
+    return -1
+  var bits = wordAt(s, w) and (high(uint64) shl (start and 63))
+  while true:
+    if bits != 0:
+      return w * 64 + countTrailingZeroBits(bits)
+    inc w
+    if w >= s.nwords:
+      return -1
+    bits = wordAt(s, w)
+
+proc clear(s: var uint64) {.inline.} =
+  s = 0
+
+proc setBit(s: var uint64, i: int) {.inline.} =
+  s = s or (1'u64 shl i)
+
+proc bitSet(s: uint64, i: int): bool {.inline.} =
+  (s and (1'u64 shl i)) != 0
+
+proc nextBit(s: uint64, start: int): int {.inline.} =
+  if start >= 64:
+    return -1
+  let bits = s and (high(uint64) shl start)
+  result =
+    if bits == 0:
+      -1
+    else:
+      countTrailingZeroBits(bits)
+
+when defined(shirabeTestHooks):
+  var starRunScans* {.threadvar.}: int
+    ## Characters read while scanning star runs, for tests.
+
+  var bytesWalked* {.threadvar.}: int ## Text bytes the matcher looked at, for tests.
+
+const StarRunLimit = 2
+  ## A run of stars this long is the widest the matcher distinguishes; longer
+  ## runs carry no extra meaning and are collapsed before matching.
+
+proc starEnd(pattern: string, start: int): int =
+  result = start + 1
+  while result < pattern.len and pattern[result] == '*':
+    inc result
+  when defined(shirabeTestHooks):
+    starRunScans += result - start
+
+proc starCrossesSlash(pattern: string, start: int): bool =
+  isStarStarAtSegmentBoundary(pattern, start, starEnd(pattern, start))
+
+type TailVerdict = enum
+  tvUnknown ## The tail is not a plain literal; leave the decision to the matcher
+  tvNo
+  tvYes
+
+proc checkTail(pattern: string, at: int, text: string, tstart: int): TailVerdict =
+  ## Whether the literal pattern tail starting at `at` ends the text.
+  var n = 0
+  var p = at
+  while p < pattern.len:
+    case pattern[p]
+    of '\\':
+      if p + 1 >= pattern.len:
+        return tvNo
+      inc n
+      p += 2
+    of '?', '*', '[':
+      return tvUnknown
+    else:
+      inc n
+      inc p
+  if text.len - n < tstart:
+    return tvNo
+  var t = text.len - n
+  p = at
+  while p < pattern.len:
+    var c = pattern[p]
+    if c == '\\':
+      inc p
+      c = pattern[p]
+    if c != text[t]:
+      return tvNo
+    inc p
+    inc t
+  tvYes
+
+proc suffixMatches(
+    pattern: string, start: int, text: string, tstart: int, longStarRun: var bool
+): bool =
+  ## False when the literal tail after the last `*` cannot end the text. A
+  ## pattern without stars, or with a wildcard in the tail, is left to the
+  ## matcher. A `**/` may also skip its slash, so that tail is tried too.
+  ## Sets `longStarRun` when some run of stars is wider than `StarRunLimit`.
+  var star = -1
+  var p = start
+  while p < pattern.len:
+    case pattern[p]
+    of '\\':
+      p += 2
+    of '[':
+      let cls = matchClass(pattern, p, '\0')
+      if not cls.valid:
+        return false
+      p = cls.next
+    of '*':
+      star = p
+      p = starEnd(pattern, p)
+      if p - star > StarRunLimit:
+        longStarRun = true
+    else:
+      inc p
+  if star < 0:
+    return true
+  let e = starEnd(pattern, star)
+  if e < pattern.len and pattern[e] == '/' and
+      isStarStarAtSegmentBoundary(pattern, star, e):
+    case checkTail(pattern, e + 1, text, tstart)
+    of tvYes:
+      return true
+    of tvNo:
+      return checkTail(pattern, e, text, tstart) != tvNo
+    of tvUnknown:
+      return true
+  checkTail(pattern, e, text, tstart) != tvNo
+
+proc closeEps[T](pattern: string, s: var T) =
+  ## Adds the states reachable without consuming input. A star enters its
+  ## consuming state explicitly, so `**/` skips a segment only before it has
+  ## consumed anything.
+  let plen = pattern.len
+  var m = nextBit(s, plen + 1)
+  while m >= 0:
+    setBit(s, starEnd(pattern, m - (plen + 1)))
+    m = nextBit(s, m + 1)
+  var p = nextBit(s, 0)
+  while p >= 0 and p < plen:
+    if pattern[p] == '*':
+      let e = starEnd(pattern, p)
+      setBit(s, e)
+      if e < plen and pattern[e] == '/' and isStarStarAtSegmentBoundary(pattern, p, e):
+        setBit(s, e + 1)
+    p = nextBit(s, p + 1)
+
+proc runNfa[T](pattern: string, text: string, tstart: int, cur, nxt: var T): bool =
+  ## Propagates the matcher states one text byte at a time. The work is bounded
+  ## by the product of the pattern and text lengths and no recursion is used, so
+  ## long `**/` chains neither exhaust the stack nor backtrack exponentially.
+  let plen = pattern.len
+  closeEps(pattern, cur)
+
+  for i in tstart ..< text.len:
+    when defined(shirabeTestHooks):
+      inc bytesWalked
+    let c = text[i]
+    clear(nxt)
+    var p = nextBit(cur, 0)
+    if p < 0:
+      # No state is left, so no later byte can bring a match back.
+      break
+    while p >= 0 and p < plen:
+      case pattern[p]
+      of '*':
+        if starCrossesSlash(pattern, p) or c != '/':
+          setBit(nxt, plen + 1 + p)
+      of '\\':
+        if p + 1 < plen and pattern[p + 1] == c:
+          setBit(nxt, p + 2)
+      of '?':
+        if c != '/':
+          setBit(nxt, p + 1)
+      of '[':
+        let cls = matchClass(pattern, p, c)
+        if cls.valid and cls.matched:
+          setBit(nxt, cls.next)
+      else:
+        if pattern[p] == c:
+          setBit(nxt, p + 1)
+      p = nextBit(cur, p + 1)
+    var m = nextBit(cur, plen + 1)
+    while m >= 0:
+      let star = m - (plen + 1)
+      if starCrossesSlash(pattern, star) or c != '/':
+        setBit(nxt, m)
+      m = nextBit(cur, m + 1)
+    swap(cur, nxt)
+    closeEps(pattern, cur)
+
+  result = bitSet(cur, plen)
+
+proc collapseStarRuns(pattern: string): string =
+  ## Copies `pattern`, replacing runs of more than two stars by `**`. A run
+  ## carries no meaning beyond `**`, and short runs keep the scans in the
+  ## matcher constant instead of proportional to the run.
+  result = newStringOfCap(pattern.len)
+  var i = 0
+  while i < pattern.len:
+    case pattern[i]
+    of '\\':
+      result.add pattern[i]
+      if i + 1 < pattern.len:
+        result.add pattern[i + 1]
+      i += 2
+    of '[':
+      let cls = matchClass(pattern, i, '\0')
+      if not cls.valid:
+        result.add '['
+        inc i
+      else:
+        result.add pattern[i ..< cls.next]
+        i = cls.next
+    of '*':
+      let e = starEnd(pattern, i)
+      if e - i > StarRunLimit:
+        result.add "**"
+      else:
+        result.add pattern[i ..< e]
+      i = e
+    else:
+      result.add pattern[i]
+      inc i
+
+proc matchNfa(pattern: string, pstart: int, text: string, tstart: int): bool =
+  if pstart >= pattern.len:
+    return tstart >= text.len
+  var longStarRun = false
+  if not suffixMatches(pattern, pstart, text, tstart, longStarRun):
+    return false
+  let pat =
+    if longStarRun:
+      collapseStarRuns(pattern)
+    else:
+      pattern
+  let plen = pat.len
+  if 2 * plen < 64:
+    # Patterns this short fit their whole state set in one machine word.
+    var cur = 1'u64 shl pstart
+    var nxt: uint64
+    result = runNfa(pat, text, tstart, cur, nxt)
+  else:
+    let nwords = ((2 * plen + 1) + 63) shr 6
+    var cur, nxt: StateSet
+    initSet(cur, nwords)
+    initSet(nxt, nwords)
+    setBit(cur, pstart)
+    result = runNfa(pat, text, tstart, cur, nxt)
+
+proc hasWildcard(pattern: string): bool =
+  for ch in pattern:
+    if ch in {'*', '?', '[', '\\'}:
+      return true
+
+proc wildmatch*(pattern, text: string): bool =
+  ## Matches an ignore pattern against a slash-separated path. `*`, `?`, and
+  ## bracket expressions do not cross `/`; `**` at a component boundary does.
+  result =
+    if not hasWildcard(pattern):
+      pattern == text
+    else:
+      matchNfa(pattern, 0, text, 0)
+
+proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
+  ## Parses `line[0 ..< stop]` as one pattern line. A glob also drops the
+  ## backslash before its trailing `/`, as rg does.
+  if line.len == 0 or line[0] == '#':
+    return none(IgnorePattern)
+
+  var stop = stop
+
+  # Trailing spaces are ignored unless escaped; other trailing whitespace is
+  # kept. A trailing backslash ends the scan without trimming anything.
+  var lastSpace = -1
+  var i = 0
+  while i < stop:
+    case line[i]
+    of ' ':
+      if lastSpace < 0:
+        lastSpace = i
+      inc i
+    of '\\':
+      inc i
+      if i >= stop:
+        lastSpace = -1
+        break
+      inc i
+      lastSpace = -1
+    else:
+      lastSpace = -1
+      inc i
+  if lastSpace >= 0:
+    stop = lastSpace
+
+  var start = 0
+  var negated = false
+  if line[start] == '!':
+    negated = true
+    inc start
+
+  var dirOnly = false
+  var escapedSlash = false
+  if start < stop and line[stop - 1] == '/':
+    dirOnly = true
+    dec stop
+    if isGlob and start < stop and line[stop - 1] == '\\':
+      escapedSlash = true
+      dec stop
+
+  if start >= stop:
+    # rg keeps the empty glob left by `\/`, and it matches every directory.
+    if escapedSlash:
+      return some(IgnorePattern(text: "**", negated: negated, dirOnly: true))
+    return none(IgnorePattern)
+
+  var anchored = false
+  for j in start ..< stop:
+    if line[j] == '/':
+      anchored = true
+      break
+
+  result = some(
+    IgnorePattern(
+      text: line[start ..< stop], negated: negated, dirOnly: dirOnly, anchored: anchored
+    )
+  )
+
+proc parseIgnoreLine*(line: string): Option[IgnorePattern] =
+  ## Parses one ignore file line without its newline. Returns none for blank
+  ## lines, comments, and lines that leave an empty pattern.
+  var stop = line.len
+  if stop > 0 and line[stop - 1] == '\r':
+    dec stop
+  # git reads the line as a C string, so a NUL ends it.
+  let nul = line.find('\0')
+  if nul >= 0 and nul < stop:
+    stop = nul
+  parseLine(line, stop)
+
+proc parseGlobLine*(glob: string): Option[IgnorePattern] =
+  ## Parses a glob given on its own, as `parseIgnoreLine` parses a line but
+  ## keeping a trailing CR and any NUL, which rg reads as part of the glob.
+  parseLine(glob, glob.len, isGlob = true)
+
+proc parseIgnoreFileAtMost*(
+    content: string, limit: int, patterns: var seq[IgnorePattern]
+): bool =
+  ## Parses the bytes of an ignore file into an empty `patterns`. A UTF-8 BOM
+  ## at the very start is skipped, and bytes that are not valid UTF-8 are
+  ## kept as they are. Returns false, with the parse stopped, once the file
+  ## holds more than `limit` patterns.
+  var start = 0
+  if content.len >= 3 and content[0] == '\xEF' and content[1] == '\xBB' and
+      content[2] == '\xBF':
+    start = 3
+
+  var i = start
+  while i <= content.len:
+    var lineEnd = i
+    while lineEnd < content.len and content[lineEnd] != '\n':
+      inc lineEnd
+    let parsed = parseIgnoreLine(content[i ..< lineEnd])
+    if parsed.isSome:
+      if patterns.len >= limit:
+        return false
+      patterns.add parsed.get
+    i = lineEnd + 1
+  true
+
+proc parseIgnoreFile*(content: string): seq[IgnorePattern] =
+  ## Parses the bytes of an ignore file, as `parseIgnoreFileAtMost` does
+  ## without a limit.
+  discard parseIgnoreFileAtMost(content, high(int), result)
+
+proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
+  ## Matches against a slash-separated path relative to the directory of the
+  ## ignore file. A pattern without `/` matches the last component only.
+  if pattern.text.len == 0:
+    return false
+  if pattern.dirOnly and not isDir:
+    return false
+
+  var pstart = 0
+  var tstart = 0
+  if pattern.anchored:
+    if pattern.text[0] == '/':
+      pstart = 1
+    if pstart >= pattern.text.len:
+      return false
+  else:
+    var i = path.len - 1
+    while i >= 0:
+      if path[i] == '/':
+        tstart = i + 1
+        break
+      dec i
+
+  if not hasWildcard(pattern.text):
+    if path.len - tstart != pattern.text.len - pstart:
+      return false
+    for i in pstart ..< pattern.text.len:
+      if path[tstart + i - pstart] != pattern.text[i]:
+        return false
+    return true
+  result = matchNfa(pattern.text, pstart, path, tstart)

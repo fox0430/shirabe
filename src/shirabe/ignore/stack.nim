@@ -1,0 +1,948 @@
+## Ignore rules layered by directory.
+##
+## Walkers must ask about a directory before entering it: a `!` rule below an
+## ignored directory never gets a chance to re-include anything, because the
+## walker prunes the directory itself.
+##
+## The rules loaded for a directory never change. A stack keeps them in an
+## arena as a chain of nodes; copying a stack copies the root path and a few
+## pointers, counts a reference to the arena, and shares the nodes, so a
+## parallel walk can give each work item the ignore state it needs.
+
+import std/[algorithm, atomics, locks, options, os, pathnorm, strutils, syncio]
+import ./globset
+import ./readlimit
+from ./gitconfig import EnvLookup, globalIgnorePath, platformWindows, systemEnv
+
+export globset
+export EnvLookup
+
+type
+  IgnoreSource* = enum
+    isGit ## `.gitignore`
+    isGitExclude ## `.git/info/exclude`
+    isGitGlobal ## `core.excludesFile` and the default global ignore file
+    isDotIgnore ## `.ignore` and `.rgignore`
+
+  PathBaseKind = enum
+    bkRoot ## The path is already relative to the walk root
+    bkUnder ## The base directory is below the walk root
+    bkAbove ## The base directory is above the walk root
+
+  PathBase = object
+    ## How to turn a walk-relative path into a path relative to the
+    ## directory that holds an ignore file.
+    kind: PathBaseKind
+    rel: string ## Directory below the walk root, slash-separated
+    prefix: string ## Walk root below the base directory, with a trailing `/`
+
+  RuleCost = object ## What ignore files count against a walk's limits.
+    bytes: int
+    rules: int
+
+  LevelNode = object ## One directory's ignore files. Immutable once filled.
+    parent: ptr LevelNode
+    base: PathBase
+    gitGeneration: int ## Repository generation the `.gitignore` belongs to
+    gitignore: IgnoreRules
+    ignore: IgnoreRules
+    rgignore: IgnoreRules
+    cost: RuleCost ## What the three files count in the arena
+    startsRepo: bool
+
+  RepoNode = object
+    parent: ptr RepoNode
+    generation: int
+    base: PathBase ## Repository root relative to the walk root
+    exclude: IgnoreRules
+    cost: RuleCost ## What `exclude` counts in the arena
+
+  RulesBox = object ## The global ignore file, shared by every stack of a walk.
+    rules: IgnoreRules
+
+  IgnoreArena* = object
+    ## Every node the stacks of a walk allocate. Stacks and the walk team
+    ## hold references so copied stacks can share its nodes safely. Until a
+    ## stack is copied, a walk that runs on one thread reuses the level and
+    ## the repository it leaves, so memory follows the tree's depth, not its
+    ## directory count.
+    lock: Lock
+    refs: Atomic[int]
+    shared: Atomic[bool]
+      ## A copy, a borrowed arena or a walk team shares the nodes, so a
+      ## level another stack may still point at cannot be reused.
+    levels: seq[ptr LevelNode]
+    freeLevels: seq[ptr LevelNode]
+      ## Levels a stack left and no one points at, ready to fill again.
+    repos: seq[ptr RepoNode]
+    freeRepos: seq[ptr RepoNode] ## Repositories a stack left, kept like `freeLevels`.
+    globals: seq[ptr RulesBox]
+    ruleBytes: Atomic[int] ## Bytes of the ignore files the stacks hold
+    rulePatterns: Atomic[int] ## Rules of those files
+    when not defined(gcDestructors):
+      keptLevels: seq[ref LevelNode]
+      keptRepos: seq[ref RepoNode]
+      keptGlobals: seq[ref RulesBox]
+
+  IgnoreStack* = object
+    ## The ignore state at one directory. A copy shares the nodes of its
+    ## source and stops the arena from reusing them; the arena frees them.
+    active: bool
+    root: string
+    ignoreFiles: set[IgnoreSource]
+    tracksRepos: bool
+    top: ptr LevelNode
+    rootLevel: ptr LevelNode
+    repoTop: ptr RepoNode
+    globalRules: ptr RulesBox
+    nextGeneration: int
+    arena: ptr IgnoreArena
+
+const allIgnoreSources* = {isGit, isGitExclude, isGitGlobal, isDotIgnore}
+
+when defined(windows):
+  proc isSep(ch: char): bool =
+    ch == '\\' or ch == '/'
+
+else:
+  proc isSep(ch: char): bool =
+    ch == '/'
+
+proc stripTrailingSeparators(path: string): string =
+  result = path
+  while result.len > 1 and isSep(result[^1]):
+    when defined(windows):
+      # Keep a drive root such as `C:\`.
+      if result.len == 3 and result[1] == ':':
+        break
+    result.setLen(result.len - 1)
+
+when defined(windows):
+  import std/winlean
+
+  proc getFinalPathNameByHandleW(
+    file: Handle, buffer: WideCString, size, flags: DWORD
+  ): DWORD {.stdcall, dynlib: "kernel32", importc: "GetFinalPathNameByHandleW".}
+
+  proc finalPathName(path: string): string =
+    ## Resolves symlinks and junctions, which `expandFilename` leaves alone
+    ## on Windows because `GetFullPathNameW` is purely lexical.
+    let handle = createFileW(
+      newWideCString(path),
+      0,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS,
+      0,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+      raiseOSError(osLastError(), path)
+    defer:
+      discard closeHandle(handle)
+    var size = DWORD(260)
+    while true:
+      let buffer = newWideCString(int(size))
+      let written = getFinalPathNameByHandleW(handle, buffer, size, 0)
+      if written == 0:
+        raiseOSError(osLastError(), path)
+      if written < size:
+        result = $buffer
+        break
+      size = written + 1
+    # Drop the `\\?\` prefix that the call always adds.
+    if result.startsWith("\\\\?\\UNC\\"):
+      result = "\\\\" & result[8 .. ^1]
+    elif result.startsWith("\\\\?\\"):
+      result = result[4 .. ^1]
+
+proc resolveRoot(path: string): string =
+  ## The real path of an existing root. Raises `OSError` when it is missing.
+  result = expandFilename(path)
+  when defined(windows):
+    result = finalPathName(result)
+
+proc canonicalRoot(path: string, diagnostics: var seq[string]): Option[string] =
+  ## Returns none when not even an absolute path can be formed, for example
+  ## when a relative root meets a deleted current directory.
+  var resolved: string
+  try:
+    resolved = resolveRoot(path)
+  except OSError:
+    # A missing root is reported by the walk; still use a stable path for
+    # reading the ignore files above it.
+    try:
+      resolved = absolutePath(path)
+    except OSError as error:
+      diagnostics.add "unable to resolve '" & path & "': " & error.msg
+      return none(string)
+  some(stripTrailingSeparators(resolved))
+
+proc existsAny(path: string): bool =
+  ## True when the path resolves to an existing entry of any kind, including
+  ## FIFOs, sockets and device files. A dangling symlink does not count.
+  try:
+    discard getFileInfo(path, followSymlink = true)
+    result = true
+  except OSError:
+    result = false
+
+proc hasRepoMarker(dir: string): bool =
+  existsAny(dir / ".git") or existsAny(dir / ".jj")
+
+proc samePrefix(path, prefix: string): bool =
+  if path.len < prefix.len:
+    return false
+  when defined(windows):
+    result = cmpPaths(path[0 ..< prefix.len], prefix) == 0
+  else:
+    result = path.startsWith(prefix)
+
+proc pathWithin(path, ancestor: string): bool =
+  ## True when `path` is `ancestor` itself or lies below it.
+  if samePrefix(path, ancestor):
+    if path.len == ancestor.len or isSep(ancestor[^1]):
+      return true
+    if path.len > ancestor.len and isSep(path[ancestor.len]):
+      return true
+  false
+
+proc relativeSuffix(ancestor, root: string): string =
+  ## Path of `root` relative to its ancestor, slash-separated.
+  var start = ancestor.len
+  while start < root.len and isSep(root[start]):
+    inc start
+  result = root[start .. ^1].replace(DirSep, '/')
+
+proc needsSlashForm(path: string): bool =
+  when defined(windows):
+    if '\\' in path:
+      return true
+  path.len > 0 and path[^1] == '/'
+
+proc slashForm(path: string): string =
+  ## Turns a walker's path into the slash-separated form used for matching:
+  ## native separators become `/` and trailing separators are dropped.
+  result = path.replace(DirSep, '/')
+  while result.len > 0 and result[^1] == '/':
+    result.setLen(result.len - 1)
+
+proc aboveBase(ancestor, root: string): PathBase =
+  let suffix = relativeSuffix(ancestor, root)
+  if suffix.len == 0:
+    PathBase(kind: bkRoot)
+  else:
+    PathBase(kind: bkAbove, prefix: suffix & "/")
+
+when defined(gcDestructors):
+  # ORC and ARC share one heap, so the nodes live outside it and any thread
+  # of a walk team may free them.
+  template newNode(T: typedesc, kept: untyped): ptr T =
+    cast[ptr T](allocShared0(sizeof(T)))
+
+  template freeNode(node: pointer) =
+    deallocShared(node)
+
+  proc allocArena(): ptr IgnoreArena =
+    cast[ptr IgnoreArena](allocShared0(sizeof(IgnoreArena)))
+
+  proc deallocArena(arena: ptr IgnoreArena) =
+    deallocShared(arena)
+
+else:
+  # The collectors of refc and markAndSweep do not trace shared memory and
+  # would free the rules a node holds, so the arena is a collected object
+  # kept as a root and it holds its nodes. It lives in the heap of the thread
+  # that created it, so it must not leave that thread.
+  template newNode(T: typedesc, kept: untyped): ptr T =
+    var node: ref T
+    new(node)
+    kept.add node
+    cast[ptr T](node)
+
+  template freeNode(node: pointer) =
+    discard
+
+  proc allocArena(): ptr IgnoreArena =
+    var arena: ref IgnoreArena
+    new(arena)
+    GC_ref(arena)
+    cast[ptr IgnoreArena](arena)
+
+  proc deallocArena(arena: ptr IgnoreArena) =
+    arena.keptLevels = @[]
+    arena.keptRepos = @[]
+    arena.keptGlobals = @[]
+    GC_unref(cast[ref IgnoreArena](arena))
+
+proc newIgnoreArena*(shared = false): ptr IgnoreArena =
+  ## Creates an arena. `shared` marks one several stacks use from the start,
+  ## as a walk team does, so no level is reused behind another stack's back.
+  ## Only ORC and ARC let the arena and the stacks using it cross threads;
+  ## under any other memory manager they stay on the thread that created
+  ## the arena.
+  result = allocArena()
+  initLock(result.lock)
+  result.refs.store(1)
+  result.shared.store(shared)
+
+proc freeIgnoreArena*(arena: ptr IgnoreArena) =
+  ## Releases one reference and frees the arena after its last stack or team
+  ## lets go of it.
+  if arena == nil or fetchSub(arena.refs, 1) != 1:
+    return
+  for node in arena.levels:
+    node.parent = nil
+    node.base = PathBase()
+    node.gitignore = IgnoreRules()
+    node.ignore = IgnoreRules()
+    node.rgignore = IgnoreRules()
+    freeNode(node)
+  for repo in arena.repos:
+    repo.parent = nil
+    repo.base = PathBase()
+    repo.exclude = IgnoreRules()
+    freeNode(repo)
+  for box in arena.globals:
+    box.rules = IgnoreRules()
+    freeNode(box)
+  arena.levels = @[]
+  arena.freeLevels = @[]
+  arena.repos = @[]
+  arena.freeRepos = @[]
+  arena.globals = @[]
+  deinitLock(arena.lock)
+  deallocArena(arena)
+
+proc retainArena(arena: ptr IgnoreArena) =
+  if arena != nil:
+    discard fetchAdd(arena.refs, 1)
+
+when defined(shirabeTestHooks):
+  proc levelCount*(arena: ptr IgnoreArena): int =
+    ## Reports how many levels an arena holds.
+    if arena == nil: 0 else: arena.levels.len
+
+  proc repoCount*(stack: IgnoreStack): int =
+    ## Reports how many repositories a stack's arena holds.
+    if stack.arena == nil: 0 else: stack.arena.repos.len
+
+proc markArenaShared(arena: ptr IgnoreArena) =
+  ## Stops the arena from reusing a level a stack leaves: another stack may
+  ## still point at it.
+  if arena != nil and not arena.shared.load():
+    # Copies on other threads only read the flag once it is set.
+    arena.shared.store(true)
+
+proc releaseStack(stack: var IgnoreStack) =
+  let arena = stack.arena
+  stack.active = false
+  stack.root = ""
+  stack.ignoreFiles = {}
+  stack.tracksRepos = false
+  stack.top = nil
+  stack.rootLevel = nil
+  stack.repoTop = nil
+  stack.globalRules = nil
+  stack.nextGeneration = 0
+  stack.arena = nil
+  if arena != nil:
+    freeIgnoreArena(arena)
+
+proc `=destroy`(stack: var IgnoreStack) =
+  releaseStack(stack)
+
+proc `=copy`(dest: var IgnoreStack, src: IgnoreStack) =
+  if addr(dest) == addr(src):
+    return
+  `=destroy`(dest)
+  dest.active = src.active
+  dest.root = src.root
+  dest.ignoreFiles = src.ignoreFiles
+  dest.tracksRepos = src.tracksRepos
+  dest.top = src.top
+  dest.rootLevel = src.rootLevel
+  dest.repoTop = src.repoTop
+  dest.globalRules = src.globalRules
+  dest.nextGeneration = src.nextGeneration
+  dest.arena = src.arena
+  retainArena(dest.arena)
+  markArenaShared(dest.arena)
+
+proc closeIgnoreStack*(stack: var IgnoreStack) =
+  ## Detaches a stack from its arena. Other copies remain valid, and an arena
+  ## supplied by the caller stays alive until that caller releases it.
+  releaseStack(stack)
+
+proc resetLevel(level: ptr LevelNode) =
+  ## Empties a level a stack left, so it can be filled for another
+  ## directory. Anything left behind would otherwise leak into the next
+  ## directory's rules.
+  level.parent = nil
+  level.base = PathBase()
+  level.gitGeneration = -1
+  level.gitignore = IgnoreRules()
+  level.ignore = IgnoreRules()
+  level.rgignore = IgnoreRules()
+  level.cost = RuleCost()
+  level.startsRepo = false
+
+proc resetRepo(repo: ptr RepoNode) =
+  ## Empties a repository a stack left, as `resetLevel` does a level.
+  repo.parent = nil
+  repo.generation = -1
+  repo.base = PathBase()
+  repo.exclude = IgnoreRules()
+  repo.cost = RuleCost()
+
+proc allocLevel(arena: ptr IgnoreArena, parent: ptr LevelNode): ptr LevelNode =
+  withLock arena.lock:
+    if not arena.shared.load() and arena.freeLevels.len > 0:
+      result = arena.freeLevels.pop()
+      result.parent = parent
+      return
+    result = newNode(LevelNode, arena.keptLevels)
+    result.parent = parent
+    arena.levels.add result
+
+proc allocRepo(arena: ptr IgnoreArena, parent: ptr RepoNode): ptr RepoNode =
+  withLock arena.lock:
+    if not arena.shared.load() and arena.freeRepos.len > 0:
+      result = arena.freeRepos.pop()
+      result.parent = parent
+      return
+    result = newNode(RepoNode, arena.keptRepos)
+    result.parent = parent
+    arena.repos.add result
+
+proc allocGlobalRules(arena: ptr IgnoreArena): ptr RulesBox =
+  withLock arena.lock:
+    result = newNode(RulesBox, arena.keptGlobals)
+    arena.globals.add result
+
+const maxIgnoreFileBytes = 8 * 1024 * 1024
+  ## Most bytes read of an ignore file or another git file.
+
+proc readTextFile(
+    path: string, diagnostics: var seq[string], what = "file", noFollow = false
+): Option[string] =
+  ## Reads a regular file. Anything else at the path, and with `noFollow` a
+  ## link, is skipped silently.
+  var file: File
+  var error: OSErrorCode
+  case openRegularFile(path, noFollow, file, error)
+  of openOk:
+    discard
+  of openMissing, openSymlink, openDirectory, openNotRegular:
+    return none(string)
+  of openFailed:
+    var reason = osErrorMsg(error).strip(leading = false)
+    if reason.len == 0:
+      reason = "cannot open"
+    diagnostics.add "unable to read '" & path & "': " & reason
+    return none(string)
+  defer:
+    close(file)
+  var content: string
+  try:
+    if not readAllAtMost(file, maxIgnoreFileBytes, content):
+      diagnostics.add what & " too large: '" & path & "' (over 8 MiB); skipped"
+      return none(string)
+  except IOError as error:
+    diagnostics.add "unable to read '" & path & "': " & error.msg
+    return none(string)
+  some(content)
+
+const
+  maxRunIgnoreBytes = 64 * 1024 * 1024
+    ## Most bytes of ignore files one walk keeps rules from, in all.
+  maxRunIgnoreRules = 1_000_000
+    ## Most ignore rules one walk keeps, in all. A rule costs more memory than
+    ## its line, so a file of short lines is held to this rather than to the
+    ## byte limit.
+
+proc charge(arena: ptr IgnoreArena, bytes, rules: int): bool =
+  ## Counts an ignore file against the walk's limits, or tells that it does
+  ## not fit. A shared arena never gives a level back, so its limits hold
+  ## the rules a walk ever loaded; a one-threaded walk gives back what it
+  ## leaves (see `refund`).
+  if arena == nil:
+    return true
+  let totalBytes = fetchAdd(arena.ruleBytes, bytes) + bytes
+  let totalRules = fetchAdd(arena.rulePatterns, rules) + rules
+  if totalBytes > maxRunIgnoreBytes or totalRules > maxRunIgnoreRules:
+    discard fetchSub(arena.ruleBytes, bytes)
+    discard fetchSub(arena.rulePatterns, rules)
+    return false
+  true
+
+proc refund(arena: ptr IgnoreArena, cost: RuleCost) =
+  ## Takes back what `charge` counted for rules no stack holds any more.
+  if arena != nil:
+    discard fetchSub(arena.ruleBytes, cost.bytes)
+    discard fetchSub(arena.rulePatterns, cost.rules)
+
+proc loadRules(
+    path: string,
+    skipSymlink: bool,
+    diagnostics: var seq[string],
+    arena: ptr IgnoreArena,
+    cost: var RuleCost,
+): Option[IgnoreRules] =
+  ## With `arena`, a file that would take the walk past its limits is
+  ## dropped like an unreadable one; what a loaded file counts is added to
+  ## `cost`.
+  let content =
+    readTextFile(path, diagnostics, what = "ignore file", noFollow = skipSymlink)
+  if content.isNone:
+    return none(IgnoreRules)
+  # The parse stops at the rules the walk has room for, so it never builds
+  # more than the limit lets through; only the rules it keeps are counted.
+  let room =
+    if arena == nil:
+      high(int)
+    else:
+      max(0, maxRunIgnoreRules - arena.rulePatterns.load())
+  let rules = parseIgnoreRulesAtMost(content.get, room)
+  if rules.isNone or not charge(arena, content.get.len, rules.get.len):
+    diagnostics.add "ignore rules over the walk's limit (64 MiB or " & $maxRunIgnoreRules &
+      " rules in all): '" & path & "'; skipped"
+    return none(IgnoreRules)
+  if arena != nil:
+    cost.bytes += content.get.len
+    cost.rules += rules.get.len
+  rules
+
+proc loadInto(
+    nodeRules: var IgnoreRules,
+    path: string,
+    skipSymlink: bool,
+    diagnostics: var seq[string],
+    arena: ptr IgnoreArena,
+    cost: var RuleCost,
+) =
+  ## Fills a node's rules from an ignore file. An absent or unreadable file
+  ## leaves the rules empty, which matches nothing.
+  let loaded = loadRules(path, skipSymlink, diagnostics, arena, cost)
+  if loaded.isSome:
+    nodeRules = loaded.get
+
+type GlobalRules* = object ## The global ignore file, located and read once.
+  rules*: Option[IgnoreRules] ## None when git names no file or it is absent
+  diagnostics*: seq[string]
+    ## Problems with the git config or the ignore file it names. The walk
+    ## goes on without the rules that could not be read.
+
+proc loadGlobalRules*(
+    env: EnvLookup = systemEnv(), windows: bool = platformWindows
+): GlobalRules =
+  ## Finds the global ignore file the way git does and reads it. `env` is
+  ## the environment git would see; one without `GIT_CONFIG_NOSYSTEM` still
+  ## reads `/etc/gitconfig` outside Windows.
+  let resolved = globalIgnorePath(env, windows)
+  result.diagnostics = resolved.diagnostics
+  if resolved.path.isSome:
+    var cost: RuleCost
+    result.rules =
+      loadRules(resolved.path.get, skipSymlink = false, result.diagnostics, nil, cost)
+
+proc trimGitPathValue(value: string): string =
+  ## Cleans a path read from a git metadata file the way git does: a NUL
+  ## ends it and only trailing CR and LF bytes are removed.
+  result = value
+  let nul = result.find('\0')
+  if nul >= 0:
+    result.setLen(nul)
+  while result.len > 0 and result[^1] in {'\r', '\n'}:
+    result.setLen(result.len - 1)
+
+proc parseGitDirFile(content: string): Option[string] =
+  ## Reads `gitdir: <path>` from a `.git` file. The path is the rest of the
+  ## file after the prefix, cleaned by `trimGitPathValue`.
+  const prefix = "gitdir: "
+  if content.len <= prefix.len or not content.startsWith(prefix):
+    return none(string)
+  let value = trimGitPathValue(content[prefix.len .. ^1])
+  if value.len == 0:
+    return none(string)
+  some(value)
+
+proc gitDirOf(worktree: string, diagnostics: var seq[string]): Option[string] =
+  ## Finds the git directory of `worktree`. A `.git` file is resolved
+  ## relative to the directory containing it.
+  let marker = worktree / ".git"
+  if dirExists(marker):
+    return some(marker)
+  let content = readTextFile(marker, diagnostics)
+  if content.isNone:
+    return none(string)
+  let target = parseGitDirFile(content.get)
+  if target.isNone:
+    return none(string)
+  var path = target.get
+  if not path.isAbsolute:
+    path = worktree / path
+  path = pathnorm.normalizePath(path)
+  if not dirExists(path):
+    return none(string)
+  some(path)
+
+proc commonGitDir(gitDir: string, diagnostics: var seq[string]): string =
+  ## Follows `commondir` for worktrees and returns the directory whose
+  ## `info/exclude` applies.
+  result = gitDir
+  let commonFile = gitDir / "commondir"
+  let content = readTextFile(commonFile, diagnostics)
+  if content.isNone:
+    return
+  var value = trimGitPathValue(content.get)
+  if value.len == 0:
+    return
+  if not value.isAbsolute:
+    value = gitDir / value
+  result = pathnorm.normalizePath(value)
+
+proc readRepoExclude(
+    worktree: string,
+    diagnostics: var seq[string],
+    arena: ptr IgnoreArena,
+    cost: var RuleCost,
+): Option[IgnoreRules] =
+  let gitDir = gitDirOf(worktree, diagnostics)
+  if gitDir.isNone:
+    return none(IgnoreRules)
+  let exclude = commonGitDir(gitDir.get, diagnostics) / "info" / "exclude"
+  loadRules(exclude, skipSymlink = false, diagnostics, arena, cost)
+
+type IgnoreWarning* = proc(message: string) {.closure, gcsafe.}
+  ## Receives a problem that only drops ignore rules. It is called while the
+  ## directory is entered, on the thread that enters it.
+
+proc reportProblems(
+    problems: seq[string], diagnostics: var seq[string], warn: IgnoreWarning
+) =
+  for message in problems:
+    if warn == nil:
+      diagnostics.add message
+    else:
+      warn(message)
+
+proc pushDir*(
+    stack: var IgnoreStack,
+    rel: string,
+    diagnostics: var seq[string],
+    skipEmpty = false,
+    warn: IgnoreWarning = nil,
+) =
+  ## Enters a directory below the root. `rel` is relative to the root and
+  ## may use native separators; the root itself is entered by the constructor.
+  ## With `skipEmpty`, a directory that adds no rules of its own is not
+  ## recorded, so a caller that never pops it keeps only the levels that
+  ## matter. An ignore file or git file that cannot be read, is over 8 MiB,
+  ## or would take the arena's walk past 64 MiB or a million rules in all,
+  ## only drops its rules; the message goes to `warn`, or to `diagnostics`
+  ## without one.
+  if not stack.active:
+    return
+  let relSlash = slashForm(rel)
+  let absPath =
+    if relSlash.len == 0:
+      stack.root
+    else:
+      stack.root / relSlash.replace('/', DirSep)
+  let base =
+    if relSlash.len == 0:
+      PathBase(kind: bkRoot)
+    else:
+      PathBase(kind: bkUnder, rel: relSlash)
+
+  var problems: seq[string]
+  var repo: ptr RepoNode
+  if stack.tracksRepos and hasRepoMarker(absPath):
+    repo = allocRepo(stack.arena, stack.repoTop)
+    repo.generation = stack.nextGeneration
+    inc stack.nextGeneration
+    repo.base = base
+    if isGitExclude in stack.ignoreFiles:
+      let exclude = readRepoExclude(absPath, problems, stack.arena, repo.cost)
+      if exclude.isSome:
+        repo.exclude = exclude.get
+
+  let gitGeneration =
+    if repo != nil:
+      repo.generation
+    elif stack.repoTop != nil:
+      stack.repoTop.generation
+    else:
+      -1
+
+  var gitignore, ignore, rgignore: IgnoreRules
+  var cost: RuleCost
+  if gitGeneration >= 0 and isGit in stack.ignoreFiles:
+    loadInto(gitignore, absPath / ".gitignore", true, problems, stack.arena, cost)
+  if isDotIgnore in stack.ignoreFiles:
+    loadInto(ignore, absPath / ".ignore", false, problems, stack.arena, cost)
+    loadInto(rgignore, absPath / ".rgignore", false, problems, stack.arena, cost)
+  reportProblems(problems, diagnostics, warn)
+  if skipEmpty and repo == nil and gitignore.len == 0 and ignore.len == 0 and
+      rgignore.len == 0:
+    # Files of comments only are not kept, so they count for nothing.
+    refund(stack.arena, cost)
+    return
+
+  let level = allocLevel(stack.arena, stack.top)
+  level.base = base
+  level.gitGeneration = gitGeneration
+  level.gitignore = gitignore
+  level.ignore = ignore
+  level.rgignore = rgignore
+  level.cost = cost
+  if repo != nil:
+    stack.repoTop = repo
+    level.startsRepo = true
+  stack.top = level
+
+proc popDir*(stack: var IgnoreStack) =
+  ## Leaves the most recently entered directory. The root stays entered.
+  ## A level or repository the stack leaves is kept for reuse unless the
+  ## arena is shared, so a one-threaded walk allocates only as deep as the
+  ## tree goes and counts only the rules it holds against the walk's limits.
+  if not stack.active or stack.top == nil or stack.top == stack.rootLevel:
+    return
+  let level = stack.top
+  var repo: ptr RepoNode
+  if level.startsRepo and stack.repoTop != nil:
+    repo = stack.repoTop
+    stack.repoTop = stack.repoTop.parent
+  stack.top = level.parent
+  let arena = stack.arena
+  if arena != nil:
+    withLock arena.lock:
+      if not arena.shared.load():
+        # No other stack can hold the rules, so they stop counting.
+        refund(arena, level.cost)
+        resetLevel(level)
+        arena.freeLevels.add level
+        if repo != nil:
+          refund(arena, repo.cost)
+          resetRepo(repo)
+          arena.freeRepos.add repo
+
+proc newIgnoreStack*(
+    root: string,
+    ignoreFiles: set[IgnoreSource],
+    diagnostics: var seq[string],
+    env: EnvLookup = systemEnv(),
+    windows: bool = platformWindows,
+    global: Option[GlobalRules] = none(GlobalRules),
+    arena: ptr IgnoreArena = nil,
+    warn: IgnoreWarning = nil,
+): IgnoreStack =
+  ## Reads the ignore files above `root` and enters `root` itself. All paths
+  ## are canonicalized first, so a symlinked root uses its real parents.
+  ## `global` carries a `loadGlobalRules` result the caller already loaded
+  ## once; its diagnostics then belong to the caller, and neither the config
+  ## nor the ignore file is read again. Problems with ignore files go to
+  ## `warn`, as in `pushDir`.
+  ##
+  ## `arena` lets a caller keep the nodes alive for longer, as a parallel
+  ## walk does. Without it the stack owns an arena reference; copies retain
+  ## it, and the last destruction or `closeIgnoreStack` releases it. Under
+  ## a memory manager other than ORC and ARC, the stack and its copies stay
+  ## on the thread that created the arena.
+  result.ignoreFiles = ignoreFiles
+  result.active = ignoreFiles != {}
+  result.arena = arena
+  if not result.active:
+    retainArena(result.arena)
+    result.root = root
+    return
+  if result.arena == nil:
+    result.arena = newIgnoreArena()
+  else:
+    markArenaShared(result.arena)
+    retainArena(result.arena)
+  var ready = false
+  defer:
+    if not ready:
+      releaseStack(result)
+  let canonical = canonicalRoot(root, diagnostics)
+  # Without an absolute root the ancestors are unknown, so only the root's
+  # own ignore files are read.
+  result.root = canonical.get(root)
+
+  result.tracksRepos =
+    isGit in ignoreFiles or isGitExclude in ignoreFiles or isGitGlobal in ignoreFiles
+
+  var ancestors: seq[string]
+  var current =
+    if canonical.isSome:
+      parentDir(result.root)
+    else:
+      ""
+  while current.len > 0 and current != result.root:
+    ancestors.add current
+    let next = parentDir(current)
+    if next == current:
+      break
+    current = next
+  ancestors.reverse()
+
+  var repoAbs = ""
+  if result.tracksRepos:
+    if hasRepoMarker(result.root):
+      repoAbs = result.root
+    else:
+      for i in countdown(ancestors.high, 0):
+        if hasRepoMarker(ancestors[i]):
+          repoAbs = ancestors[i]
+          break
+
+  var problems: seq[string]
+  result.nextGeneration = 1
+  if repoAbs.len > 0 and repoAbs != result.root:
+    let repo = allocRepo(result.arena, nil)
+    repo.generation = result.nextGeneration
+    inc result.nextGeneration
+    repo.base = aboveBase(repoAbs, result.root)
+    if isGitExclude in ignoreFiles:
+      let exclude = readRepoExclude(repoAbs, problems, result.arena, repo.cost)
+      if exclude.isSome:
+        repo.exclude = exclude.get
+    result.repoTop = repo
+
+  for ancestor in ancestors:
+    let level = allocLevel(result.arena, result.top)
+    level.base = aboveBase(ancestor, result.root)
+    level.gitGeneration = -1
+    if repoAbs.len > 0 and repoAbs != result.root and pathWithin(ancestor, repoAbs) and
+        isGit in ignoreFiles:
+      level.gitGeneration = 1
+      loadInto(
+        level.gitignore,
+        ancestor / ".gitignore",
+        true,
+        problems,
+        result.arena,
+        level.cost,
+      )
+    if isDotIgnore in ignoreFiles:
+      loadInto(
+        level.ignore, ancestor / ".ignore", false, problems, result.arena, level.cost
+      )
+      loadInto(
+        level.rgignore,
+        ancestor / ".rgignore",
+        false,
+        problems,
+        result.arena,
+        level.cost,
+      )
+    result.top = level
+
+  if isGitGlobal in ignoreFiles:
+    var rules = none(IgnoreRules)
+    if global.isSome:
+      rules = global.get.rules
+    else:
+      let loaded = loadGlobalRules(env, windows)
+      problems.add loaded.diagnostics
+      rules = loaded.rules
+    if rules.isSome:
+      let box = allocGlobalRules(result.arena)
+      box.rules = rules.get
+      result.globalRules = box
+
+  reportProblems(problems, diagnostics, warn)
+  pushDir(result, "", diagnostics, warn = warn)
+  result.rootLevel = result.top
+  ready = true
+
+proc matchRules(
+    rules: ptr IgnoreRules, base: PathBase, path: string, isDir: bool
+): IgnoreMatch =
+  ## Most directories have no ignore file, so an empty file is turned down
+  ## before the path is rewritten for it.
+  if rules == nil or rules[].patterns.len == 0:
+    return imNone
+  case base.kind
+  of bkRoot:
+    result = rules.match(path, isDir)
+  of bkAbove:
+    result = rules.match(base.prefix & path, isDir)
+  of bkUnder:
+    if base.rel.len > 0 and path.len > base.rel.len and path.startsWith(base.rel) and
+        path[base.rel.len] == '/':
+      result = rules.match(path[base.rel.len + 1 .. ^1], isDir)
+
+proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
+  ## Decides a path by source strength first and depth second: `.rgignore`,
+  ## `.ignore`, `.gitignore`, `info/exclude`, then the global file. `path`
+  ## is relative to the root and may use native separators, like `pushDir`.
+  if stack == nil or not stack.active:
+    return imNone
+  if needsSlashForm(path):
+    return matchPtr(stack, slashForm(path), isDir)
+
+  if isDotIgnore in stack.ignoreFiles:
+    var level = stack.top
+    while level != nil:
+      let verdict = matchRules(addr level.rgignore, level.base, path, isDir)
+      if verdict != imNone:
+        return verdict
+      level = level.parent
+    level = stack.top
+    while level != nil:
+      let verdict = matchRules(addr level.ignore, level.base, path, isDir)
+      if verdict != imNone:
+        return verdict
+      level = level.parent
+
+  if stack.repoTop != nil:
+    let repo = stack.repoTop
+    if isGit in stack.ignoreFiles:
+      var level = stack.top
+      while level != nil:
+        if level.gitGeneration == repo.generation:
+          let verdict = matchRules(addr level.gitignore, level.base, path, isDir)
+          if verdict != imNone:
+            return verdict
+        level = level.parent
+    if isGitExclude in stack.ignoreFiles:
+      let verdict = matchRules(addr repo.exclude, repo.base, path, isDir)
+      if verdict != imNone:
+        return verdict
+    if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil:
+      let verdict = matchRules(addr stack.globalRules.rules, repo.base, path, isDir)
+      if verdict != imNone:
+        return verdict
+
+  imNone
+
+proc hiddenName*(path: string): bool =
+  ## True when the last component begins with a dot. Native separators and
+  ## a trailing separator are accepted.
+  var stop = path.len
+  while stop > 0 and isSep(path[stop - 1]):
+    dec stop
+  var start = stop
+  while start > 0 and not isSep(path[start - 1]):
+    dec start
+  result = start < stop and path[start] == '.'
+
+proc match*(stack: IgnoreStack, path: string, isDir: bool): IgnoreMatch =
+  matchPtr(addr stack, path, isDir)
+
+proc shouldSkipPtr*(stack: ptr IgnoreStack, path: string, isDir, hidden: bool): bool =
+  ## Applies ignore rules first and the hidden flag only to paths that no
+  ## rule matched, so a `!` rule can reveal a hidden entry.
+  case matchPtr(stack, path, isDir)
+  of imIgnored:
+    result = true
+  of imWhitelisted:
+    result = false
+  of imNone:
+    result = hidden
+
+proc shouldSkip*(stack: IgnoreStack, path: string, isDir, hidden: bool): bool =
+  shouldSkipPtr(addr stack, path, isDir, hidden)
