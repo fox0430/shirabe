@@ -1161,7 +1161,9 @@ suite "walk enumeration":
     check res.diagnostics.len == 1
     if res.diagnostics.len == 1:
       check "over the walk's limit" in res.diagnostics[0]
-      check fixture.path("one/two/.ignore") in res.diagnostics[0]
+      # The walk names the canonical root, which on Windows spells out a short
+      # 8.3 temp path; the fixture's own directory name is unique enough.
+      check fixture.root.lastPathPart / "one" / "two" / ".ignore" in res.diagnostics[0]
 
   test "a one-threaded walk counts only the ignore rules it holds":
     let fixture = newFixture()
@@ -1400,9 +1402,11 @@ suite "walk order":
 
     # The full-path byte order would put `a.txt/f2` before `a/f`, so these
     # names pin the per-directory order rg uses for `--sort path`.
-    discard fixture.dir("B")
-    discard fixture.file("B/x")
-    discard fixture.file("Bz")
+    # `D` rather than `B`, which would be the same directory as `b` on a
+    # case-insensitive file system.
+    discard fixture.dir("D")
+    discard fixture.file("D/x")
+    discard fixture.file("Dz")
     discard fixture.dir("a")
     discard fixture.file("a/f")
     discard fixture.dir("a.txt")
@@ -1416,8 +1420,8 @@ suite "walk order":
     var opts = defaultWalkOptions()
     opts.sorted = true
     let expected = [
-      nativePath("B/x"),
-      "Bz",
+      nativePath("D/x"),
+      "Dz",
       nativePath("a/f"),
       nativePath("a.txt/f2"),
       nativePath("b/g"),

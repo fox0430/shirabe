@@ -66,7 +66,12 @@ proc checkAttributions(
   var index = 0
   for path in paths:
     if index + 3 >= fields.len:
-      raise newException(OSError, "git check-ignore -v output is short")
+      raise newException(
+        OSError,
+        "git check-ignore -v output is short: " & $fields.len & " fields for " &
+          $paths.len & " paths, exit code " & $res.exitCode & ", stdout " &
+          escape(res.output) & ", stderr " & escape(res.errorOutput),
+      )
     if fields[index + 3] != path:
       raise
         newException(OSError, "git check-ignore -v output is out of order at " & path)
@@ -230,6 +235,8 @@ proc randomIgnoreFile(rng: var Rand): string =
 
 proc randomTree(rng: var Rand, maxDepth, entryCount: int): seq[TreeEntry] =
   var dirs = @[""]
+  # Keyed case-insensitively so that the same tree can be created on a
+  # case-insensitive file system, where "a" and "A" are one entry.
   var occupied: HashSet[string]
   for i in 0 ..< entryCount:
     let parent = dirs[rng.rand(dirs.high)]
@@ -239,11 +246,11 @@ proc randomTree(rng: var Rand, maxDepth, entryCount: int): seq[TreeEntry] =
         name
       else:
         parent & "/" & name
-    if path in occupied:
+    if path.toLowerAscii in occupied:
       continue
     let depth = path.count('/')
     let isDir = depth < maxDepth and rng.rand(2) == 0
-    occupied.incl path
+    occupied.incl path.toLowerAscii
     result.add TreeEntry(path: path, isDir: isDir)
     if isDir:
       dirs.add path
