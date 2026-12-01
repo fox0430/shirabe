@@ -810,7 +810,9 @@ suite "parallel files run":
     var next = startFiles(workers, fixture.root, sortedOptions(), -1)
     let nextOutcome = drain(next)
     check nextOutcome.state == rsDone
-    check nextOutcome.paths == all
+    # The walk order, not `all`: a sorted walk orders by name in each
+    # directory, which differs from a string sort of `\` separated paths.
+    check nextOutcome.paths == directWalk(fixture.root, sortedOptions())
 
   test "the global ignore file and its warnings reach a parallel run":
     let fixture = newFixture()
