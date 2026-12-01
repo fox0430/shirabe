@@ -880,7 +880,8 @@ suite "global ignore":
     discard fixture.file("b.txt")
 
     checkFiles(isolated, fixture.root, ["b.txt"])
-    if hasRg():
+    # rg reads GIT_CONFIG_SYSTEM since 15.2.0.
+    if hasRg() and rgAtLeast(15, 2):
       checkAgainstRg(isolated, fixture.root)
     if hasGit():
       check checkIgnored(isolated, fixture.root, ["a.log", "b.txt"]) ==

@@ -33,6 +33,18 @@ proc writeTo(path, content: string) =
   createDir(parentDir(path))
   writeFile(path, content)
 
+proc gitSlashes(path: Option[string]): Option[string] =
+  ## git for Windows reports a path under the home with `/` separators even
+  ## when `HOME` uses `\`; both name the same file, so comparisons with git
+  ## use `/` throughout.
+  when defined(windows):
+    path.map(
+      proc(p: string): string =
+        p.replace('\\', '/')
+    )
+  else:
+    path
+
 suite "home directory":
   test "POSIX reads HOME only":
     check homeDir(lookupOf([("HOME", "/home/u")]), windows = false) == some("/home/u")
@@ -962,9 +974,9 @@ proc checkGlobalValue(isolated: IsolatedEnv, xdgContent, homeContent, label: str
     check actual.diagnostics.len == 0
   case expected.status
   of 0:
-    if actual.path != expected.value:
+    if gitSlashes(actual.path) != gitSlashes(expected.value):
       checkpoint label & ": got " & $actual.path & ", git has " & $expected.value
-      check actual.path == expected.value
+      check gitSlashes(actual.path) == gitSlashes(expected.value)
   of 1:
     let fallback = isolated.xdgConfigHome / "git" / "ignore"
     if actual.path != some(fallback):
@@ -1020,7 +1032,7 @@ suite "global ignore path versus git":
       let actual = globalIgnorePath(tableLookup(isolated.env))
       check actual.diagnostics.len == 0
       check expected.status == 0
-      check actual.path == expected.value
+      check gitSlashes(actual.path) == gitSlashes(expected.value)
       check actual.path == some(isolated.home & "/global.txt")
 
       isolated.env["GIT_CONFIG_GLOBAL"] = ""
@@ -1060,7 +1072,7 @@ suite "global ignore path versus git":
               none(string)
             else:
               expected.value
-          check actual.path == path
+          check gitSlashes(actual.path) == gitSlashes(path)
         else:
           check expected.status == 1
           check actual.path == some(isolated.xdgConfigHome / "git" / "ignore")
@@ -1082,7 +1094,7 @@ suite "global ignore path versus git":
       let expected = gitGlobalValue(isolated)
       let actual = globalIgnorePath(tableLookup(isolated.env))
       check expected.status == 0
-      check actual.path == expected.value
+      check gitSlashes(actual.path) == gitSlashes(expected.value)
       check actual.path == some(isolated.home & "/home.txt")
 
       removeFile(isolated.home / ".gitconfig")
@@ -1129,12 +1141,12 @@ suite "global ignore path versus git":
             # An empty value disables the XDG default instead of using it.
             inc empty
             check actual.path.isNone
-          elif actual.path != expected.value:
+          elif gitSlashes(actual.path) != gitSlashes(expected.value):
             checkpoint "random " & $caseIndex & ": got " & $actual.path & ", git has " &
               $expected.value
             checkpoint "xdg: " & escape(xdgContent)
             checkpoint "home: " & escape(homeContent)
-            check actual.path == expected.value
+            check gitSlashes(actual.path) == gitSlashes(expected.value)
         of 1:
           inc fallback
           if actual.path != some(isolated.xdgConfigHome / "git" / "ignore"):
@@ -1165,5 +1177,6 @@ suite "global ignore path versus git":
       writeTo(isolated.home / ".gitconfig", "")
       let expected = gitGlobalValue(isolated)
       check expected.status == 0
-      check expected.value == some(isolated.home & "/cfg.txt")
-      check globalIgnorePath(tableLookup(isolated.env)).path == expected.value
+      check gitSlashes(expected.value) == gitSlashes(some(isolated.home & "/cfg.txt"))
+      check gitSlashes(globalIgnorePath(tableLookup(isolated.env)).path) ==
+        gitSlashes(expected.value)
