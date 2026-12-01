@@ -1,0 +1,1097 @@
+## Compares the layered ignore stack with rg and fixed fixtures.
+
+import std/[algorithm, options, os, random, sets, strtabs, strutils, unittest]
+import shirabe/ignore/stack
+import support/[fixture, gitignore, oracle]
+when not defined(windows):
+  from std/posix import mkfifo
+
+proc tableLookup(env: StringTableRef): EnvLookup =
+  result = proc(key: string): Option[string] {.closure, gcsafe.} =
+    if env.hasKey(key):
+      some(env[key])
+    else:
+      none(string)
+
+proc newTestStack(
+    isolated: IsolatedEnv, root: string, sources: set[IgnoreSource] = allIgnoreSources
+): IgnoreStack =
+  var diagnostics: seq[string]
+  newIgnoreStack(root, sources, diagnostics, tableLookup(isolated.env), windows = false)
+
+proc collectFiles(
+    stack: var IgnoreStack,
+    absDir, relDir: string,
+    showHidden: bool,
+    diagnostics: var seq[string],
+    files: var seq[string],
+) =
+  ## Walks a tree with the same rules a real walk applies: an ignored
+  ## directory is not entered, and hidden entries are dropped only when no
+  ## rule matched.
+  var paths: seq[string]
+  for kind, path in walkDir(absDir):
+    case kind
+    of pcFile, pcDir:
+      paths.add path
+    of pcLinkToFile, pcLinkToDir:
+      discard
+  paths.sort()
+  for path in paths:
+    let name = path.extractFilename
+    let isDir = dirExists(path)
+    let rel =
+      if relDir.len == 0:
+        name
+      else:
+        relDir & "/" & name
+    if stack.shouldSkip(rel, isDir, not showHidden and hiddenName(name)):
+      continue
+    if isDir:
+      stack.pushDir(rel, diagnostics)
+      collectFiles(stack, path, rel, showHidden, diagnostics, files)
+      stack.popDir()
+    else:
+      files.add rel
+
+proc stackFiles(
+    isolated: IsolatedEnv,
+    root: string,
+    showHidden = false,
+    sources: set[IgnoreSource] = allIgnoreSources,
+): seq[string] =
+  var diagnostics: seq[string]
+  var stack = newTestStack(isolated, root, sources)
+  collectFiles(stack, root, "", showHidden, diagnostics, result)
+  result.sort()
+
+proc checkFiles(
+    isolated: IsolatedEnv,
+    root: string,
+    expected: openArray[string],
+    showHidden = false,
+    sources: set[IgnoreSource] = allIgnoreSources,
+) =
+  let actual = stackFiles(isolated, root, showHidden, sources)
+  var wanted = newSeq[string](expected.len)
+  for i in 0 ..< expected.len:
+    wanted[i] = expected[i]
+  wanted.sort()
+  if actual != wanted:
+    checkpoint "stack has: " & $actual
+    checkpoint "wanted: " & $wanted
+  check actual == wanted
+
+proc checkAgainstRg(
+    isolated: IsolatedEnv,
+    root: string,
+    showHidden = false,
+    sources: set[IgnoreSource] = allIgnoreSources,
+    checkAncestors = true,
+) =
+  let actual = stackFiles(isolated, root, showHidden, sources)
+  var args: seq[string]
+  if showHidden:
+    args.add "--hidden"
+  var expected = rgFiles(isolated, root, args, checkAncestors)
+  expected.sort()
+  if actual != expected:
+    checkpoint "stack has: " & $actual
+    checkpoint "rg has: " & $expected
+  check actual == expected
+
+suite "repository markers":
+  test "git directory, git files, and jj mark a repository":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    for dir in ["gitdir", "gitfile", "gitdirfile", "jj"]:
+      discard fixture.dir(dir)
+      discard fixture.file(dir / ".gitignore", "*.log\n")
+      discard fixture.file(dir / "a.log")
+    discard fixture.gitDir("gitdir/.git")
+    discard fixture.file("gitfile/.git")
+    discard fixture.gitFile("../missing", rel = "gitdirfile/.git")
+    discard fixture.jjDir("jj/.jj")
+
+    for dir in ["plain", "hg", "svn"]:
+      discard fixture.dir(dir)
+      discard fixture.file(dir / ".gitignore", "*.log\n")
+      discard fixture.file(dir / "a.log")
+    discard fixture.dir("hg/.hg")
+    discard fixture.dir("svn/.svn")
+
+    checkFiles(isolated, fixture.root, ["plain/a.log", "hg/a.log", "svn/a.log"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "dangling git and jj links are not repository markers":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "*.log\n")
+    discard fixture.dir("sub")
+    discard fixture.dir("jj")
+    var created = false
+    try:
+      discard fixture.symlink("sub/.git", "../missing-gitdir")
+      discard fixture.symlink("jj/.jj", "../missing-jj-dir")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      for path in ["sub/a.log", "sub/b.txt", "jj/a.log", "jj/b.txt"]:
+        discard fixture.file(path)
+      checkFiles(isolated, fixture.root, ["jj/b.txt", "sub/b.txt"])
+      checkFiles(isolated, fixture.path("sub"), ["b.txt"])
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root)
+        checkAgainstRg(isolated, fixture.path("sub"), checkAncestors = false)
+
+suite "source strength and depth":
+  test "stronger sources win across depth":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(
+      ".gitignore", "a.txt\n!d.txt\n!g.txt\ne.txt\n" & "!e.txt\nf.txt\n!f.txt\nf.txt\n"
+    )
+    discard fixture.file(".ignore", "!a.txt\n!b.txt\nc.txt\n")
+    discard fixture.file(".rgignore", "!c.txt\n")
+    discard fixture.file("sub/.gitignore", "b.txt\ng.txt\n")
+    discard fixture.file("sub/.ignore", "d.txt\n")
+    for path in [
+      "a.txt", "c.txt", "e.txt", "f.txt", "normal.txt", "sub/b.txt", "sub/d.txt",
+      "sub/g.txt",
+    ]:
+      discard fixture.file(path)
+
+    checkFiles(
+      isolated, fixture.root, ["a.txt", "c.txt", "e.txt", "normal.txt", "sub/b.txt"]
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "the last match in one file wins":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(
+      ".gitignore", "keep.txt\n!keep.txt\n" & "drop.txt\n!drop.txt\ndrop.txt\n"
+    )
+    discard fixture.file("keep.txt")
+    discard fixture.file("drop.txt")
+
+    checkFiles(isolated, fixture.root, ["keep.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+suite "repository scope":
+  test "gitignore needs a repository but ignore does not":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".gitignore", "*.log\n")
+    discard fixture.file(".ignore", "*.tmp\n")
+    discard fixture.file("a.log")
+    discard fixture.file("b.tmp")
+    discard fixture.file("c.txt")
+
+    discard fixture.dir("repo/.git")
+    discard fixture.file("repo/.gitignore", "*.log\n")
+    discard fixture.file("repo/a.log")
+    discard fixture.file("repo/b.txt")
+
+    checkFiles(isolated, fixture.root, ["a.log", "c.txt", "repo/b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "nested repositories cut outer gitignore and exclude":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "*.glob\n")
+
+    discard fixture.gitDir(".git", infoExclude = "*.excl\n")
+    discard fixture.file(".gitignore", "*.log\n")
+    for path in ["a.log", "b.excl", "c.glob", "d.txt"]:
+      discard fixture.file(path)
+    discard fixture.dir("sub/.git")
+    discard fixture.file("sub/.gitignore", "*.txt\n")
+    for path in [
+      "sub/inner.log", "sub/inner.excl", "sub/inner.glob", "sub/inner.txt",
+      "sub/keep.bak",
+    ]:
+      discard fixture.file(path)
+
+    checkFiles(
+      isolated,
+      fixture.root,
+      ["d.txt", "sub/inner.excl", "sub/inner.log", "sub/keep.bak"],
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  when not defined(windows):
+    test "a special file named .git marks a nested repository":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.gitDir(".git")
+      discard fixture.file(".gitignore", "*.log\n")
+      discard fixture.dir("nested")
+      if mkfifo(cstring(fixture.path("nested/.git")), 0o644) != 0:
+        raiseOSError(osLastError())
+      discard fixture.file("a.log")
+      discard fixture.file("nested/a.log")
+
+      checkFiles(isolated, fixture.root, ["nested/a.log"])
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root)
+
+    test "a FIFO as an ignore file is skipped instead of waited for":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.gitDir(".git")
+      for name in ["sub/.ignore", "sub/.gitignore", ".git/info/exclude"]:
+        discard fixture.fifo(name)
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      stack.pushDir("sub", diagnostics)
+      check diagnostics.len == 0
+      check not stack.shouldSkip("sub/a.txt", false, false)
+
+  test "leaving a nested repository restores the outer rules":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "*.log\n")
+    # The nested repository is visited before the entries below, so its
+    # boundary must be popped before they are matched.
+    discard fixture.dir("a-repo/.jj")
+    discard fixture.file("a-repo/inner.log")
+    discard fixture.file("a-repo/keep.txt")
+    discard fixture.file("z.log")
+    discard fixture.file("z.txt")
+
+    checkFiles(isolated, fixture.root, ["a-repo/inner.log", "a-repo/keep.txt", "z.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "a gitignore inside a directory anchors at that directory":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file("a/.gitignore", "b/\nc/d.txt\n")
+    for path in [
+      "a/b/x.txt", "a/keep.txt", "b/y.txt", "a/c/d.txt", "a/c/e.txt", "a/x/c/d.txt",
+      "a/other/b/z.txt",
+    ]:
+      discard fixture.file(path)
+
+    # `b/` matches every directory named b below a, while `c/d.txt` counts
+    # from a and does not reach a/x/c/d.txt.
+    checkFiles(
+      isolated, fixture.root, ["a/c/e.txt", "a/keep.txt", "a/x/c/d.txt", "b/y.txt"]
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "an ignored directory is not entered, so nothing below is re-included":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "build/\n!build/keep.txt\n")
+    discard fixture.file("build/keep.txt")
+    discard fixture.file("build/other.txt")
+
+    let stack = newTestStack(isolated, fixture.root)
+    check stack.match("build", true) == imIgnored
+    check stack.match("build", false) == imNone
+    checkFiles(isolated, fixture.root, newSeq[string]())
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+suite "hidden entries":
+  test "hidden is checked after the rules":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".git/HEAD")
+    discard fixture.file(".git/config")
+    discard fixture.file(".gitignore", "!*/\n!.hidden\n")
+    discard fixture.file(".hidden")
+    discard fixture.file(".other")
+    discard fixture.file("normal")
+
+    checkFiles(
+      isolated, fixture.root, [".git/HEAD", ".git/config", ".hidden", "normal"]
+    )
+    checkFiles(
+      isolated,
+      fixture.root,
+      [".git/HEAD", ".git/config", ".gitignore", ".hidden", ".other", "normal"],
+      showHidden = true,
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+      checkAgainstRg(isolated, fixture.root, showHidden = true)
+
+  test "hidden names":
+    check hiddenName(".hidden")
+    check hiddenName("a/.hidden")
+    check not hiddenName("hidden")
+    check not hiddenName("a/b")
+    check not hiddenName("a.b")
+    check hiddenName("a/.hidden/")
+    check not hiddenName("/")
+    when defined(windows):
+      check hiddenName("a\\.hidden")
+
+suite "walker paths":
+  test "pushDir and match accept trailing and native separators":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file("a/b/.gitignore", "*.o\nc/\n")
+    discard fixture.dir("a/b/c")
+
+    var diagnostics: seq[string]
+    var stack = newTestStack(isolated, fixture.root)
+    stack.pushDir("a/", diagnostics)
+    stack.pushDir("a/b/", diagnostics)
+    check stack.match("a/b/x.o", false) == imIgnored
+    check stack.match("a/b/c/", true) == imIgnored
+    check stack.match("a/b/x.txt", false) == imNone
+    when defined(windows):
+      stack.popDir()
+      stack.pushDir("a\\b", diagnostics)
+      check stack.match("a\\b\\x.o", false) == imIgnored
+      check stack.shouldSkip("a\\b\\x.o", false, false)
+    check diagnostics.len == 0
+
+suite "arena lifetime":
+  test "closing one copy leaves the other stack usable":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.file(".ignore", "*.log\n")
+    discard fixture.dir("sub")
+
+    var diagnostics: seq[string]
+    var original = newTestStack(isolated, fixture.root, {isDotIgnore})
+    var copied = original
+    closeIgnoreStack(original)
+    closeIgnoreStack(original)
+
+    check copied.match("a.log", false) == imIgnored
+    copied.pushDir("sub", diagnostics)
+    check copied.match("sub/a.log", false) == imIgnored
+    copied.popDir()
+    check diagnostics.len == 0
+    closeIgnoreStack(copied)
+
+  test "a borrowed arena outlives the stack that used it":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.file(".ignore", "*.log\n")
+
+    let arena = newIgnoreArena()
+    var diagnostics: seq[string]
+    var first = newIgnoreStack(
+      fixture.root, {isDotIgnore}, diagnostics, tableLookup(isolated.env), arena = arena
+    )
+    var second = newIgnoreStack(
+      fixture.root, {isDotIgnore}, diagnostics, tableLookup(isolated.env), arena = arena
+    )
+    closeIgnoreStack(first)
+    freeIgnoreArena(arena)
+
+    check second.match("a.log", false) == imIgnored
+    closeIgnoreStack(second)
+
+suite "repository reuse":
+  test "a walk on one thread keeps no repository it left":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    for i in 0 ..< 20:
+      let repo = "r" & $i
+      discard fixture.gitDir(repo & "/.git")
+      discard fixture.file(repo & "/.git/info/exclude", "only" & $i & "\n")
+    var diagnostics: seq[string]
+    var stack = newTestStack(isolated, fixture.root)
+    let before = repoCount(stack)
+    for i in 0 ..< 20:
+      let repo = "r" & $i
+      stack.pushDir(repo, diagnostics)
+      check stack.match(repo & "/only" & $i, false) == imIgnored
+      # The rules of the repository left before are gone.
+      check stack.match(repo & "/only" & $(i - 1), false) == imNone
+      stack.popDir()
+    check repoCount(stack) == before + 1
+    check diagnostics.len == 0
+
+suite "info/exclude":
+  test "a git directory supplies info/exclude":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git", infoExclude = "*.log\n")
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+
+    checkFiles(isolated, fixture.root, ["b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "a relative gitdir without commondir keeps its own info/exclude":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitFile("gitdir", rel = "work/.git")
+    discard fixture.file("work/gitdir/info/exclude", "*.log\n")
+    discard fixture.file("work/a.log")
+    discard fixture.file("work/b.txt")
+
+    # git reads the gitdir's exclude when commondir is absent.
+    checkFiles(isolated, fixture.path("work"), ["b.txt", "gitdir/info/exclude"])
+
+  test "commondir points worktrees at the main info/exclude":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitFile("gitdirs/wt", rel = "work/.git")
+    discard fixture.file("work/gitdirs/wt/commondir", "../common\n")
+    discard fixture.file("work/gitdirs/common/info/exclude", "*.log\n")
+    discard fixture.file("work/gitdirs/wt/info/exclude", "*.txt\n")
+    discard fixture.file("work/a.log")
+    discard fixture.file("work/b.txt")
+
+    # The common git directory wins over the worktree gitdir's own exclude.
+    checkFiles(
+      isolated,
+      fixture.path("work"),
+      [
+        "b.txt", "gitdirs/common/info/exclude", "gitdirs/wt/commondir",
+        "gitdirs/wt/info/exclude",
+      ],
+    )
+
+  test "commondir keeps leading and trailing spaces like git":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitFile("gitdirs/wt", rel = "work/.git")
+    discard fixture.file("work/gitdirs/wt/commondir", "../ common \r\n")
+    discard fixture.file("work/gitdirs/ common /info/exclude", "*.log\n")
+    discard fixture.file("work/gitdirs/common/info/exclude", "*.txt\n")
+    discard fixture.file("work/a.log")
+    discard fixture.file("work/b.txt")
+
+    # git strips only the trailing CR and LF, so the spaced name is used.
+    checkFiles(
+      isolated,
+      fixture.path("work"),
+      [
+        "b.txt", "gitdirs/ common /info/exclude", "gitdirs/common/info/exclude",
+        "gitdirs/wt/commondir",
+      ],
+    )
+
+  test "anchored exclude patterns count from the repository root":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git", infoExclude = "/sub/root-only.log\nsub/exact.log\n")
+    discard fixture.file("root-only.log")
+    discard fixture.file("sub/root-only.log")
+    discard fixture.file("sub/exact.log")
+    discard fixture.file("sub/deep/root-only.log")
+    discard fixture.file("sub/deep/exact.log")
+
+    checkFiles(isolated, fixture.path("sub"), ["deep/root-only.log", "deep/exact.log"])
+
+  test "a malformed gitfile does not supply info/exclude":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("tabs/.git", "gitdir: tabs-gitdir\t\n")
+    discard fixture.file("tabs/tabs-gitdir/info/exclude", "*.log\n")
+    discard fixture.file("tabs/a.log")
+    discard fixture.file("tabs/b.txt")
+
+    discard fixture.file("extra/.git", "gitdir: extra-gitdir\nextra\n")
+    discard fixture.file("extra/extra-gitdir/info/exclude", "*.log\n")
+    discard fixture.file("extra/a.log")
+    discard fixture.file("extra/b.txt")
+
+    # git rejects both gitfiles, so their info/exclude does not apply.
+    checkFiles(
+      isolated, fixture.path("tabs"), ["a.log", "b.txt", "tabs-gitdir/info/exclude"]
+    )
+    checkFiles(
+      isolated, fixture.path("extra"), ["a.log", "b.txt", "extra-gitdir/info/exclude"]
+    )
+
+suite "symlinked ignore files":
+  test ".gitignore symlinks are not read, dot ignore symlinks are":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file("gitignore-target", "*.log\n")
+    discard fixture.file("ignore-target", "*.tmp\n")
+    discard fixture.file("rgignore-target", "*.rg\n")
+    discard fixture.file("a.log")
+    discard fixture.file("c.tmp")
+    discard fixture.file("d.rg")
+    discard fixture.file("b.txt")
+
+    var created = false
+    try:
+      discard fixture.symlink(".gitignore", "gitignore-target")
+      discard fixture.symlink(".ignore", "ignore-target")
+      discard fixture.symlink(".rgignore", "rgignore-target")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      # git does not follow a symlinked .gitignore; shirabe reads the dot
+      # ignore files through symlinks.
+      checkFiles(
+        isolated,
+        fixture.root,
+        ["a.log", "b.txt", "gitignore-target", "ignore-target", "rgignore-target"],
+      )
+
+suite "ignore files above the root":
+  test "gitignore rules reach the repository root":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "*.log\nsub/x.txt\nsub/\n*.o\n")
+    discard fixture.file(".ignore", "*.up\n")
+    discard fixture.file(".rgignore", "*.rgi\n")
+    for path in [
+      "sub/a.log", "sub/x.txt", "sub/y.txt", "sub/z.o", "sub/y.up", "sub/z.rgi",
+      "sub/deep/a.log", "sub/deep/keep.txt",
+    ]:
+      discard fixture.file(path)
+
+    let root = fixture.path("sub")
+    checkFiles(isolated, root, ["y.txt", "deep/keep.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, root, checkAncestors = false)
+
+  test "dot ignore reaches above a repository, gitignore does not":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".gitignore", "*.log\n")
+    discard fixture.file(".ignore", "*.tmp\n")
+    discard fixture.dir("repo/.git")
+    discard fixture.file("repo/a.log")
+    discard fixture.file("repo/b.tmp")
+    discard fixture.file("repo/c.txt")
+
+    let root = fixture.path("repo")
+    checkFiles(isolated, root, ["a.log", "c.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, root, checkAncestors = false)
+
+  test "rules from above a repository do not apply":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".gitignore", "*.log\n")
+    discard fixture.file(".ignore", "*.tmp\n")
+    discard fixture.dir("repo")
+    discard fixture.file("repo/a.log")
+    discard fixture.file("repo/b.tmp")
+
+    checkFiles(isolated, fixture.path("repo"), ["a.log"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.path("repo"), checkAncestors = false)
+
+  test "the root is canonicalized before walking up":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.dir("real/repo")
+    discard fixture.dir("w")
+    discard fixture.file("real/.ignore", "*.o\n")
+    discard fixture.file("w/.ignore", "*.txt\n")
+    discard fixture.file("real/repo/a.o")
+    discard fixture.file("real/repo/b.txt")
+
+    var created = false
+    try:
+      discard fixture.symlink("w/link", "../real/repo")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      checkFiles(isolated, fixture.path("w/link"), ["b.txt"])
+      if hasRg():
+        checkAgainstRg(isolated, fixture.path("real/repo"), checkAncestors = false)
+
+  when not defined(windows):
+    test "a deleted current directory is a diagnostic, not an exception":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      let gone = fixture.dir("gone")
+      let saved = getCurrentDir()
+      setCurrentDir(gone)
+      defer:
+        setCurrentDir(saved)
+      removeDir(gone)
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        "sub", allIgnoreSources, diagnostics, tableLookup(isolated.env), windows = false
+      )
+      check diagnostics.len == 1
+      check diagnostics[0].startsWith("unable to resolve 'sub'")
+      check stack.match("x.o", false) == imNone
+
+  test "an ignored root directory is not matched itself":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "sub/\n*.o\n")
+    discard fixture.file("sub/x.o")
+    discard fixture.file("sub/y.txt")
+
+    let root = fixture.path("sub")
+    checkFiles(isolated, root, ["y.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, root, checkAncestors = false)
+
+suite "global ignore":
+  test "patterns mix basename matching with repository-root anchors":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(
+      isolated.xdgConfigHome / "git" / "ignore",
+      "*.glob\n/root-only.anchor\nsub/exact.anchor\n",
+    )
+
+    discard fixture.gitDir(".git")
+    for path in [
+      "top.glob", "root-only.anchor", "sub/x.glob", "sub/root-only.anchor",
+      "sub/exact.anchor", "sub/deep/exact.anchor", "sub/deep/other.glob",
+    ]:
+      discard fixture.file(path)
+
+    checkFiles(
+      isolated, fixture.root, ["sub/root-only.anchor", "sub/deep/exact.anchor"]
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+    # Anchors stay at the repository root even when the walk starts below it.
+    checkFiles(isolated, fixture.path("sub"), ["root-only.anchor", "deep/exact.anchor"])
+
+  test "core.excludesFile is used":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let ignores = isolated.home / "my-ignore"
+    writeFile(ignores, "*.log\n")
+    writeFile(
+      isolated.home / ".gitconfig", "[core]\n\texcludesFile = " & ignores & "\n"
+    )
+
+    discard fixture.gitDir(".git")
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+
+    checkFiles(isolated, fixture.root, ["b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "the system config names an excludesFile":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let ignores = isolated.home / "system-ignore"
+    writeFile(ignores, "*.log\n")
+    let system = isolated.root / "systemconfig"
+    writeFile(system, "[core]\n\texcludesFile = " & ignores & "\n")
+    isolated.env.del("GIT_CONFIG_NOSYSTEM")
+    isolated.env["GIT_CONFIG_SYSTEM"] = system
+
+    initRepository(isolated, fixture.root)
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+
+    checkFiles(isolated, fixture.root, ["b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+    if hasGit():
+      check checkIgnored(isolated, fixture.root, ["a.log", "b.txt"]) ==
+        toHashSet(["a.log"])
+
+    # GIT_CONFIG_NOSYSTEM leaves it out, as in git; rg 16.0.0 reads it anyway.
+    isolated.env["GIT_CONFIG_NOSYSTEM"] = "1"
+    checkFiles(isolated, fixture.root, ["a.log", "b.txt"])
+    if hasGit():
+      check checkIgnored(isolated, fixture.root, ["a.log", "b.txt"]).len == 0
+
+  test "the last excludesFile inside [core] wins":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    let xdgRules = isolated.xdgConfigHome / "xdg-ignore"
+    let aliasRules = isolated.home / "alias-ignore"
+    let firstRules = isolated.home / "first-ignore"
+    let lastRules = isolated.home / "last-ignore"
+    writeFile(xdgRules, "*.xdg\n")
+    writeFile(aliasRules, "*.alias\n")
+    writeFile(firstRules, "*.first\n")
+    writeFile(lastRules, "*.last\n")
+    writeFile(
+      isolated.xdgConfigHome / "git" / "config",
+      "[core]\n\texcludesFile = " & xdgRules & "\n",
+    )
+    writeFile(
+      isolated.home / ".gitconfig",
+      "[alias]\n\texcludesFile = " & aliasRules & "\n" & "[core]\n\texcludesFile = " &
+        firstRules & "\n" & "[core]\n\texcludesFile = " & lastRules & "\n",
+    )
+
+    # A real repository, so git can be asked as well.
+    initRepository(isolated, fixture.root)
+    for path in ["a.xdg", "b.alias", "c.first", "d.last", "e.txt"]:
+      discard fixture.file(path)
+
+    # git-aligned: only the last value in a [core] section of the later
+    # config file applies, so rg is not the oracle here.
+    checkFiles(isolated, fixture.root, ["a.xdg", "b.alias", "c.first", "e.txt"])
+    if hasGit():
+      check checkIgnored(
+        isolated, fixture.root, ["a.xdg", "b.alias", "c.first", "d.last", "e.txt"]
+      ) == toHashSet(["d.last"])
+
+  test "a jj repository gets the global rules too":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "*.log\n")
+
+    discard fixture.jjDir(".jj")
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+
+    checkFiles(isolated, fixture.root, ["b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+  test "global rules need a repository":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "*.log\n")
+
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+
+    checkFiles(isolated, fixture.root, ["a.log", "b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root)
+
+suite "WalkOptions.ignoreFiles":
+  test "each source can be disabled on its own":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "*.glob\n")
+
+    discard fixture.gitDir(".git", infoExclude = "*.excl\n")
+    discard fixture.file(".gitignore", "*.git\n")
+    discard fixture.file(".ignore", "*.dot\n")
+    for name in ["a.git", "b.dot", "c.excl", "d.glob", "e.txt"]:
+      discard fixture.file(name)
+
+    proc verdicts(sources: set[IgnoreSource]): seq[bool] =
+      let stack = newTestStack(isolated, fixture.root, sources)
+      for name in ["a.git", "b.dot", "c.excl", "d.glob", "e.txt"]:
+        result.add stack.match(name, false) == imIgnored
+
+    check verdicts({}) == @[false, false, false, false, false]
+    check verdicts(allIgnoreSources) == @[true, true, true, true, false]
+    check verdicts({isGit}) == @[true, false, false, false, false]
+    check verdicts({isDotIgnore}) == @[false, true, false, false, false]
+    check verdicts({isGitExclude}) == @[false, false, true, false, false]
+    check verdicts({isGitGlobal}) == @[false, false, false, true, false]
+    check verdicts({isGit, isDotIgnore}) == @[true, true, false, false, false]
+
+  test "no sources still drops hidden entries through shouldSkip":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".hidden")
+    let stack = newTestStack(isolated, fixture.root, {})
+    check stack.match(".hidden", false) == imNone
+    check stack.shouldSkip(".hidden", false, hidden = true)
+    check not stack.shouldSkip(".hidden", false, hidden = false)
+    checkFiles(isolated, fixture.root, newSeq[string](), sources = {})
+    checkFiles(isolated, fixture.root, [".hidden"], showHidden = true, sources = {})
+
+const
+  randomNames = [
+    "a", "b", "foo", "bar", "gen", "logs", "x.txt", "y.log", "z.txt", "a.txt", "deep",
+    "sub", "mid", "keep.bak",
+  ]
+  randomPatterns = [
+    "a", "b", "foo", "bar", "gen", "*.txt", "*.log", "a*", "?o", "[ab]", "[ab].txt",
+    "gen/", "/a", "/foo", "sub/a", "**/bar", "logs/**", "a/**/b.txt", "!a", "!*.txt",
+    "!foo", "!gen/", "a/*", "**/gen",
+  ]
+
+proc randomStackTrees(rng: var Rand, fixture: Fixture) =
+  var dirs = @[""]
+  for _ in 0 ..< rng.rand(10 .. 30):
+    let parent = dirs[rng.rand(dirs.high)]
+    let name = randomNames[rng.rand(randomNames.high)]
+    let path =
+      if parent.len == 0:
+        name
+      else:
+        parent & "/" & name
+    if fileExists(fixture.path(path)) or dirExists(fixture.path(path)):
+      continue
+    let isDir = path.count('/') < 3 and rng.rand(2) == 0
+    if isDir:
+      discard fixture.dir(path)
+      dirs.add path
+    else:
+      discard fixture.file(path)
+  for dir in dirs:
+    for source in [".gitignore", ".ignore", ".rgignore"]:
+      if rng.rand(2) == 0:
+        continue
+      var content: string
+      for _ in 0 ..< rng.rand(1 .. 4):
+        content.add randomPatterns[rng.rand(randomPatterns.high)]
+        content.add '\n'
+      let path =
+        if dir.len == 0:
+          source
+        else:
+          dir & "/" & source
+      discard fixture.file(path, content)
+
+suite "input limits":
+  test "an ignore file over 8 MiB only drops its rules":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.gitDir(".git")
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+    writeFile(fixture.path(".gitignore"), "*.log\n" & "#".repeat(8 * 1024 * 1024))
+
+    var diagnostics: seq[string]
+    var stack = newIgnoreStack(
+      fixture.root,
+      allIgnoreSources,
+      diagnostics,
+      tableLookup(isolated.env),
+      windows = false,
+    )
+    check diagnostics.len == 1
+    if diagnostics.len == 1:
+      check "too large" in diagnostics[0]
+      check ".gitignore" in diagnostics[0]
+    # The rules of the oversized file are dropped, so `a.log` shows up.
+    check not stack.shouldSkip("a.log", false, false)
+    check not stack.shouldSkip("b.txt", false, false)
+
+suite "random trees":
+  test "layered rules agree with rg":
+    if not hasRg():
+      skip()
+    else:
+      var rng = initRand(0x51A9)
+      for caseIndex in 0 ..< 25:
+        let fixture = newFixture()
+        let isolated = newIsolatedEnv()
+        try:
+          discard fixture.gitDir(".git")
+          randomStackTrees(rng, fixture)
+          checkpoint "case " & $caseIndex
+          checkAgainstRg(isolated, fixture.root)
+        finally:
+          fixture.remove()
+          isolated.remove()

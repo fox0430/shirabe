@@ -1,0 +1,794 @@
+## Command line front end.
+
+import std/[cpuinfo, os, strutils, terminal]
+when defined(posix):
+  import std/posix
+elif defined(windows):
+  import std/winlean
+  import ./winfile
+import ./[pool, searcher]
+import ./walk
+import ./ignore/override
+
+const
+  NimblePkgVersion {.strdefine.} = ""
+
+  shirabeVersion* = if NimblePkgVersion.len > 0: NimblePkgVersion else: "0.1.0"
+
+  exitUsage* = 2
+
+  exitError* = 2 ## Matches rg's exit code for an error that left the result incomplete.
+
+  exitNoFiles* = 1 ## Matches rg's exit code for a run that found nothing.
+
+  maxAutoThreads* = 12 ## The most threads `-j 0` picks, the same limit as rg's.
+
+  usageText* = """Usage: sb --files [OPTIONS] [PATH]
+       sb [OPTIONS] PATTERN [PATH]
+
+List files or search them, honoring git ignore files.
+
+Modes:
+      --files           List files instead of searching
+  PATTERN               Search for PATTERN
+
+Search options:
+  -F, --fixed-strings   Treat PATTERN as a literal string
+  -i, --ignore-case     Match case insensitively
+  -s, --case-sensitive  Match case sensitively (default)
+  -S, --smart-case      Match case insensitively unless PATTERN has an
+                        uppercase letter
+      --crlf            Treat CRLF as a line terminator
+  -n, --line-number     Show line numbers (default on a terminal)
+  -N, --no-line-number  Do not show line numbers
+      --column          Show 1-based column numbers (implies -n unless -N)
+  -c, --count           Show the number of matching lines per file
+
+Walk options:
+  -j, --threads <NUM>   Use NUM threads for walking and searching; 0 (the
+                        default) picks one per CPU, at most 12. The limit is
+                        1024. '--sort path' uses one thread
+  -., --hidden          Also list or search hidden files and directories
+  -g, --glob <GLOB>     Include or, with a leading '!', exclude the files and
+                        directories that match GLOB, ahead of the ignore files;
+                        repeatable, and the last match wins. GLOB is relative
+                        to PATH, not to the working directory as in rg
+      --sort <KIND>     Sort paths in traversal order: 'none' or 'path'
+  -0, --null            Terminate each path with a NUL byte
+      --no-ignore       Do not respect any ignore files
+      --no-ignore-vcs   Do not respect .gitignore, .git/info/exclude or
+                        global git ignore files
+      --no-ignore-exclude
+                        Do not respect .git/info/exclude
+      --no-ignore-global
+                        Do not respect global git ignore files
+      --no-ignore-dot   Do not respect .ignore or .rgignore
+
+  -h, --help            Print this help and exit
+      --version         Print the version and exit
+"""
+
+var
+  cErrno {.importc: "errno", header: "<errno.h>".}: cint
+  cEPIPE {.importc: "EPIPE", header: "<errno.h>".}: cint
+
+proc cStrerror(errnum: cint): cstring {.importc: "strerror", header: "<string.h>".}
+
+proc cFflush(f: File): cint {.importc: "fflush", header: "<stdio.h>".}
+
+type
+  CliMode* = enum
+    cmNone
+    cmFiles
+    cmSearch
+
+  HitFormat* = object ## What goes before a hit's line, in rg's `--no-heading` shape.
+    showPath*: bool ## A directory root prints the file of each hit
+    prefix*: string ## The root as typed, when one was given
+    lineNumber*: bool
+    column*: bool ## Follows the line number when there is one
+    nullTerminated*: bool
+    crlf*: bool ## A line the file ended takes `\r\n` instead of `\n`
+
+  CliOptions* = object
+    mode*: CliMode
+    root*: string
+    rootGiven*: bool ## PATH was on the command line, so output carries it
+    walk*: WalkOptions
+    search*: SearchOptions
+    lineNumber*: bool
+    noLineNumber*: bool ## `-N`; overrides a terminal and `--column`
+    column*: bool
+    count*: bool
+    nullTerminated*: bool
+    threads*: int ## `-j`; zero picks the count from the CPUs
+    help*: bool
+    version*: bool
+
+  CliError* = object of CatchableError
+
+  Output = ref object
+    ## Standard output with the first write error kept, so a run that loses
+    ## its reader can still report its diagnostics and exit code.
+    file: File
+    error: cint ## `errno` of the first failed write; zero while writes work
+
+proc parseSortValue(value: string): bool =
+  case value
+  of "none":
+    false
+  of "path":
+    true
+  else:
+    raise newException(
+      CliError, "invalid value for --sort: '" & value & "' (expected 'none' or 'path')"
+    )
+
+proc parseThreads(value: string): int =
+  result = -1
+  if '_' notin value: # `parseInt` skips underscores
+    try:
+      result = parseInt(value)
+    except ValueError:
+      discard # Out of range
+  if result < 0 or result > maxPoolThreads:
+    raise newException(
+      CliError,
+      "invalid value for --threads: '" & value & "' (expected a number of threads up to " &
+        $maxPoolThreads & ", or 0)",
+    )
+
+proc threadCount*(opts: CliOptions): int =
+  ## The pool size for `opts.threads`: zero means one thread per online
+  ## CPU, at most `maxAutoThreads`. Unlike rg, this does not look at the CPU
+  ## affinity or a cgroup quota.
+  if opts.threads > 0:
+    opts.threads
+  else:
+    clamp(countProcessors(), 1, maxAutoThreads)
+
+proc parseArgs*(args: openArray[string]): CliOptions =
+  result = CliOptions(mode: cmNone, root: ".", walk: defaultWalkOptions())
+  # rg prints whole lines, so lift the cap on a hit's text.
+  result.search.maxLineBytes = high(int)
+  var positional: seq[string]
+  var optionsEnded = false
+  var i = 0
+
+  while i < args.len:
+    let arg = args[i]
+    inc i
+
+    if optionsEnded or not arg.startsWith("-") or arg == "-":
+      positional.add arg
+    elif arg == "--":
+      optionsEnded = true
+    elif arg == "-h" or arg == "--help":
+      result.help = true
+    elif arg == "--version":
+      result.version = true
+    elif arg == "--files":
+      result.mode = cmFiles
+    elif arg == "-." or arg == "--hidden":
+      result.walk.hidden = true
+    elif arg == "-g" or arg == "--glob":
+      if i >= args.len:
+        raise newException(CliError, "option '" & arg & "' requires a value")
+      result.walk.globs.add args[i]
+      inc i
+    elif arg.startsWith("--glob="):
+      result.walk.globs.add arg["--glob=".len .. ^1]
+    elif arg.startsWith("-g"):
+      result.walk.globs.add(
+        if arg[2] == '=':
+          arg[3 .. ^1]
+        else:
+          arg[2 .. ^1]
+      )
+    elif arg == "-0" or arg == "--null":
+      result.nullTerminated = true
+    elif arg == "--sort":
+      if i >= args.len:
+        raise newException(CliError, "option '--sort' requires a value")
+      result.walk.sorted = parseSortValue(args[i])
+      inc i
+    elif arg.startsWith("--sort="):
+      result.walk.sorted = parseSortValue(arg["--sort=".len .. ^1])
+    elif arg == "-j" or arg == "--threads":
+      if i >= args.len:
+        raise newException(CliError, "option '" & arg & "' requires a value")
+      result.threads = parseThreads(args[i])
+      inc i
+    elif arg.startsWith("--threads="):
+      result.threads = parseThreads(arg["--threads=".len .. ^1])
+    elif arg.startsWith("-j"):
+      let value =
+        if arg[2] == '=':
+          arg[3 .. ^1]
+        else:
+          arg[2 .. ^1]
+      result.threads = parseThreads(value)
+    elif arg == "--no-ignore":
+      result.walk.ignoreFiles = {}
+    elif arg == "--no-ignore-vcs":
+      # Like rg, this also disables .git/info/exclude and the global
+      # gitignore.
+      result.walk.ignoreFiles.excl {isGit, isGitExclude, isGitGlobal}
+    elif arg == "--no-ignore-exclude":
+      result.walk.ignoreFiles.excl isGitExclude
+    elif arg == "--no-ignore-global":
+      result.walk.ignoreFiles.excl isGitGlobal
+    elif arg == "--no-ignore-dot":
+      result.walk.ignoreFiles.excl isDotIgnore
+    elif arg == "-F" or arg == "--fixed-strings":
+      result.search.fixed = true
+    elif arg == "-i" or arg == "--ignore-case":
+      result.search.caseMode = cmInsensitive
+    elif arg == "-s" or arg == "--case-sensitive":
+      result.search.caseMode = cmSensitive
+    elif arg == "-S" or arg == "--smart-case":
+      result.search.caseMode = cmSmart
+    elif arg == "-n" or arg == "--line-number":
+      result.lineNumber = true
+      result.noLineNumber = false
+    elif arg == "-N" or arg == "--no-line-number":
+      result.lineNumber = false
+      result.noLineNumber = true
+    elif arg == "--column":
+      result.column = true
+    elif arg == "-c" or arg == "--count":
+      result.count = true
+    elif arg == "--crlf":
+      result.search.crlf = true
+    else:
+      raise newException(CliError, "unknown option: '" & arg & "'")
+
+  if result.help or result.version:
+    # Both print and exit, whatever PATTERN and PATH say, as in rg.
+    return
+  if result.mode == cmFiles:
+    if positional.len > 1:
+      raise newException(CliError, "only one PATH is supported")
+    if positional.len == 1:
+      result.root = positional[0]
+      result.rootGiven = true
+  elif positional.len > 0:
+    result.mode = cmSearch
+    result.search.pattern = positional[0]
+    if positional.len > 1:
+      result.root = positional[1]
+      result.rootGiven = true
+    if positional.len > 2:
+      raise newException(
+        CliError, "too many arguments: expected PATTERN and at most one PATH"
+      )
+
+  try:
+    discard parseOverrides(result.walk.globs)
+  except GlobError as error:
+    raise newException(CliError, error.msg)
+
+proc rootPrefix*(root: string): string =
+  ## What rg puts before each path below an explicit root: the root as typed,
+  ## plus a separator unless it already ends with one (`t//` stays `t//`).
+  if root.len > 0 and root[^1] in {DirSep, AltSep}:
+    root
+  else:
+    root & DirSep
+
+proc writeFiles*(
+    outFile: File, paths: openArray[string], nullTerminated: bool, prefix = ""
+) =
+  for path in paths:
+    outFile.write prefix
+    outFile.write path
+    if nullTerminated:
+      outFile.write '\0'
+    else:
+      outFile.write '\n'
+
+proc writePath(outFile: File, format: HitFormat, path: string) =
+  if format.showPath:
+    outFile.write format.prefix
+    outFile.write path
+    if format.nullTerminated:
+      outFile.write '\0'
+    else:
+      outFile.write ':'
+
+proc writeBinaryStop(outFile: File, format: HitFormat, hit: Hit) =
+  ## rg's note on a file it stopped searching at a NUL after a match. The
+  ## path ends with a colon even under `--null`.
+  if format.showPath:
+    outFile.write format.prefix
+    outFile.write hit.path
+    outFile.write ": "
+  outFile.write "WARNING: stopped searching binary file after match " &
+    "(found \"\\0\" byte around offset " & $hit.nulOffset & ")\n"
+
+proc writeHits*(outFile: File, hits: openArray[Hit], format: HitFormat) =
+  for hit in hits:
+    if hit.kind == hkBinaryStop:
+      writeBinaryStop(outFile, format, hit)
+      continue
+    writePath(outFile, format, hit.path)
+    if format.lineNumber:
+      outFile.write $hit.line & ":"
+    if format.column:
+      outFile.write $(hit.column + 1) & ":"
+    outFile.write hit.text
+    # rg prints the line with its own terminator, and ends one at the end of
+    # the file with the terminator it searches for.
+    case hit.ending
+    of leLf:
+      outFile.write '\n'
+    of leCrLf:
+      outFile.write "\r\n"
+    of leCr:
+      outFile.write "\r\r\n"
+    of leNone:
+      outFile.write(if format.crlf: "\r\n" else: "\n")
+
+proc writeCount(outFile: File, format: HitFormat, path: string, count: int) =
+  writePath(outFile, format, path)
+  outFile.write $count & "\n"
+
+proc writeCounts*(outFile: File, hits: openArray[Hit], format: HitFormat) =
+  ## One count line per file; the hits of a file must be contiguous. As in
+  ## rg, a file that stopped at a NUL after its hits gets no count.
+  var i = 0
+  while i < hits.len:
+    let path = hits[i].path
+    var count = 0
+    var stopped = false
+    while i < hits.len and hits[i].path == path:
+      if hits[i].kind == hkBinaryStop:
+        stopped = true
+      else:
+        inc count
+      inc i
+    if not stopped:
+      writeCount(outFile, format, path, count)
+
+proc lineNumbers*(opts: CliOptions, tty: bool): bool =
+  ## As in rg, `-n` asks for line numbers, `--column` implies them unless `-N`
+  ## is given, and otherwise a terminal decides.
+  opts.lineNumber or (not opts.noLineNumber and (tty or opts.column))
+
+proc hitFormat(opts: CliOptions, showPath: bool, prefix: string): HitFormat =
+  HitFormat(
+    showPath: showPath,
+    prefix: prefix,
+    lineNumber: opts.lineNumber,
+    column: opts.column,
+    nullTerminated: opts.nullTerminated,
+    crlf: opts.search.crlf,
+  )
+
+template writing(output: Output, body: untyped) =
+  ## Runs `body`, which writes to `output.file`, unless a write already
+  ## failed, and keeps the error of a failed one.
+  if output.error == 0:
+    try:
+      body
+    except IOError:
+      # Nim raises right after the failed C call, so errno still holds its
+      # cause.
+      output.error =
+        if cErrno != 0:
+          cErrno
+        else:
+          cint(-1)
+
+proc report(errFile: File, line: string) =
+  ## Writes one line to standard error. A failure there has nowhere to be
+  ## reported, so it is dropped and the exit code stands.
+  try:
+    errFile.writeLine line
+  except IOError:
+    discard
+
+proc fileRoot(root: string): bool =
+  ## Tells that PATH exists and is not a directory. rg takes a FIFO or a
+  ## device named as PATH as it takes a regular file.
+  try:
+    getFileInfo(root).kind notin {pcDir, pcLinkToDir}
+  except OSError:
+    false
+
+proc rootError(root: string): string =
+  try:
+    discard getFileInfo(root)
+    "not a regular file or directory"
+  except OSError as error:
+    let message = osErrorMsg(OSErrorCode(error.errorCode)).strip(leading = false)
+    if message.len > 0: message else: "No such file or directory"
+
+const stopSettleMs = 2000
+  ## How long a run stopped by a failed write waits for the jobs still at
+  ## work, so a stuck file system cannot hang `| head`.
+
+proc finishRun(warnings, messages: seq[string], errFile: File, produced: int): int =
+  ## Reports what a run left in `warnings` and `diagnostics` and picks the
+  ## exit code: an incomplete result outranks an empty one.
+  for message in warnings:
+    report(errFile, "sb: warning: " & message)
+  for message in messages:
+    report(errFile, "sb: " & message)
+  if messages.len > 0:
+    exitError
+  elif produced == 0:
+    exitNoFiles
+  else:
+    QuitSuccess
+
+proc runFiles(opts: CliOptions, output: Output, errFile: File): int =
+  let root = opts.root
+  if not dirExists(root):
+    if fileRoot(root):
+      writing(output):
+        writeFiles(output.file, [root], opts.nullTerminated)
+      return QuitSuccess
+    report(errFile, "sb: " & root & ": " & rootError(root))
+    return exitError
+
+  let workers = newPool(threadCount(opts))
+  var run = startFiles(workers, root, opts.walk, maxFiles = -1)
+  # Like rg: paths are relative to the root only when no PATH was given.
+  let prefix =
+    if opts.rootGiven:
+      rootPrefix(root)
+    else:
+      ""
+  var listed = 0
+  while true:
+    let paths = run.take(4096)
+    if paths.len > 0:
+      writing(output):
+        writeFiles(output.file, paths, opts.nullTerminated, prefix)
+      inc listed, paths.len
+      if output.error != 0:
+        run.stop()
+        # Files being read when the output closed still report their
+        # errors, which keep the exit code.
+        discard run.settle(stopSettleMs)
+        break
+      continue
+    if run.state() != rsRunning:
+      break
+    sleep(1)
+  finishRun(run.warnings(), run.diagnostics(), errFile, listed)
+
+proc searchOneFile(
+    opts: CliOptions, output: Output, errFile: File, input: File = nil
+): int =
+  ## Searches a file given as PATH, or `input` when it is not nil. rg prints
+  ## no file name for one, so nothing needs a walk; a binary file reports its
+  ## matches instead of lines.
+  var searcher: Searcher
+  try:
+    searcher = newSearcher(opts.search)
+  except PatternError as error:
+    report(errFile, "sb: " & error.msg)
+    return exitError
+  let format = hitFormat(opts, showPath = false, prefix = "")
+  var hits: seq[Hit]
+  var diagnostics: seq[string]
+  var hadDiagnostic = false
+  var printed = false
+  var noteOffset = -1
+  # rg maps a regular file into memory unless it starts with a byte order
+  # mark, and then looks for a NUL only in its first 64 KiB. Other files it
+  # reads in chunks and checks each of them. On macOS it never maps a file.
+  # A FIFO, a device or a socket named as PATH is read as standard input is,
+  # so a line is searched as soon as it arrives.
+  var regular = false
+  var special = false
+  if input == nil:
+    when defined(posix):
+      var info: Stat
+      if stat(opts.root.cstring, info) == 0:
+        regular = S_ISREG(info.st_mode)
+        special = not regular and not S_ISDIR(info.st_mode)
+    else:
+      try:
+        regular = getFileInfo(opts.root).kind == pcFile
+      except OSError:
+        discard
+  let mapped = when defined(macosx): false else: regular
+  let flush: HitFlusher = proc(batch: var seq[Hit], diags: var seq[string]): bool =
+    if batch.len > 0:
+      # As in rg, a file that is binary from the start prints only a note
+      # about its matches. A mapped file is binary from the start when its
+      # first 64 KiB hold a NUL; otherwise it prints its lines until a
+      # matching line holds a NUL, and then ends with a note about that NUL.
+      # A file read in chunks is binary from the start when it printed
+      # nothing before its first NUL chunk; otherwise its first match from
+      # that chunk on ends it with a note about the first NUL.
+      let chunked = not mapped or searcher.bom
+      let fromStart =
+        searcher.binary and
+        (if chunked: not printed else: searcher.binaryOffset < defaultChunkSize)
+      if not opts.count and not fromStart:
+        if searcher.binary and chunked:
+          noteOffset = searcher.binaryOffset
+        elif searcher.binary and searcher.hitNulOffset >= 0:
+          noteOffset = searcher.hitNulOffset
+        else:
+          writing(output):
+            writeHits(output.file, batch, format)
+          printed = true
+      batch.setLen(0)
+    for message in diags:
+      report(errFile, "sb: " & message)
+      hadDiagnostic = true
+    diags.setLen(0)
+    output.error == 0 and noteOffset < 0
+  # One hit at a time, so a line from a chunk before the first NUL is
+  # already printed when the file turns out to be binary.
+  if input != nil:
+    discard searchStream(
+      searcher,
+      input,
+      "<stdin>",
+      hits,
+      diagnostics,
+      maxHits = opts.search.maxHits,
+      allowBinary = true,
+      flush = flush,
+      flushAt = 1,
+    )
+  elif special:
+    var file: File
+    if open(file, opts.root):
+      try:
+        discard searchStream(
+          searcher,
+          file,
+          opts.root,
+          hits,
+          diagnostics,
+          maxHits = opts.search.maxHits,
+          allowBinary = true,
+          flush = flush,
+          flushAt = 1,
+        )
+      finally:
+        close(file)
+    else:
+      diagnostics.add "unable to read '" & opts.root & "': " &
+        osErrorMsg(osLastError()).strip(leading = false)
+  else:
+    discard searchFile(
+      searcher,
+      opts.root,
+      opts.root,
+      hits,
+      diagnostics,
+      maxHits = opts.search.maxHits,
+      allowBinary = true,
+      flush = flush,
+      flushAt = 1,
+    )
+  discard flush(hits, diagnostics)
+  if opts.count:
+    if searcher.hitsProduced > 0:
+      writing(output):
+        writeCount(output.file, format, opts.root, searcher.hitsProduced)
+  elif searcher.binary and searcher.hitsProduced > 0 and (
+    noteOffset >= 0 or not printed
+  ):
+    let offset = if noteOffset >= 0: noteOffset else: searcher.binaryOffset
+    writing(output):
+      output.file.writeLine "binary file matches (found \"\\0\" byte " & "around offset " &
+        $offset & ")"
+  if hadDiagnostic:
+    exitError
+  elif searcher.hitsProduced == 0:
+    exitNoFiles
+  else:
+    QuitSuccess
+
+when defined(windows):
+  const
+    fileTypeDisk = 0x0001'i32
+    fileTypePipe = 0x0003'i32
+
+  proc getFileType(
+    handle: Handle
+  ): int32 {.importc: "GetFileType", stdcall, dynlib: "kernel32", sideEffect.}
+
+  type FileNameInfo = object
+    ## FILE_NAME_INFO with room for a name of MAX_PATH characters.
+    bytes: int32
+    name: array[MAX_PATH, uint16]
+
+  proc msysPty(handle: Handle): bool =
+    ## Tells a pipe that stands for an MSYS2 or Cygwin terminal, as mintty
+    ## gives Git Bash. Its name looks like `\msys-<id>-pty0-from-master`;
+    ## this is the test of Rust's `is_terminal`, which rg uses.
+    const fileNameInfoClass = 2'i32
+    var info: FileNameInfo
+    if getFileInformationByHandleEx(
+      handle, fileNameInfoClass, addr info, int32(sizeof(info))
+    ) == 0:
+      return false
+    var name = newString(min(int(info.bytes) div 2, MAX_PATH))
+    for i in 0 ..< name.len:
+      # The parts looked for are ASCII, so other characters need no decoding.
+      let unit = info.name[i]
+      name[i] =
+        if unit < 0x80:
+          char(unit)
+        else:
+          '?'
+    ("msys-" in name or "cygwin-" in name) and "-pty" in name
+
+proc readableInput(input: File): bool =
+  ## rg's test for searching standard input when no PATH is given: it is a
+  ## file, a FIFO or a socket, not a terminal or a device. On Windows it is a
+  ## file or a pipe, which covers a socket too, but not the pipe of an MSYS2
+  ## or Cygwin terminal.
+  if input == nil:
+    return false
+  when defined(posix):
+    var info: Stat
+    if fstat(getFileHandle(input), info) != 0:
+      return false
+    S_ISREG(info.st_mode) or S_ISFIFO(info.st_mode) or S_ISSOCK(info.st_mode)
+  elif defined(windows):
+    let handle = getOsFileHandle(input)
+    let kind = getFileType(handle)
+    kind == fileTypeDisk or (kind == fileTypePipe and not msysPty(handle))
+  else:
+    false
+
+proc terminalOutput(output: File): bool =
+  ## Tells whether `output` is a terminal. On Windows this also sees the pipe
+  ## of an MSYS2 or Cygwin terminal, which `isatty` alone does not.
+  when defined(windows):
+    let handle = getOsFileHandle(output)
+    isatty(output) or (getFileType(handle) == fileTypePipe and msysPty(handle))
+  else:
+    isatty(output)
+
+proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): int =
+  var opts = opts
+  let stdinOnly =
+    input != nil and (if opts.rootGiven: opts.root == "-"
+    else: readableInput(input))
+  # As in rg, a terminal turns line numbers on unless only standard input
+  # is searched.
+  opts.lineNumber = lineNumbers(opts, not stdinOnly and terminalOutput(output.file))
+  if stdinOnly:
+    return searchOneFile(opts, output, errFile, input)
+  let root = opts.root
+  if not dirExists(root):
+    if fileRoot(root):
+      return searchOneFile(opts, output, errFile)
+    report(errFile, "sb: " & root & ": " & rootError(root))
+    return exitError
+
+  let workers = newPool(threadCount(opts))
+  var run: SearchRun
+  try:
+    run = startSearch(workers, root, opts.walk, opts.search)
+  except PatternError as error:
+    report(errFile, "sb: " & error.msg)
+    return exitError
+  # Like rg: paths are relative to the root only when no PATH was given.
+  let prefix =
+    if opts.rootGiven:
+      rootPrefix(root)
+    else:
+      ""
+  let format = hitFormat(opts, showPath = true, prefix = prefix)
+  var found = 0
+  var countPath: string
+  var countTotal = 0
+  var counting = false
+  while true:
+    let hits = run.take(4096)
+    if hits.len > 0:
+      if opts.count:
+        # Counts arrive in batches, so a file's hits may span two of them.
+        for hit in hits:
+          if hit.kind == hkBinaryStop:
+            # It follows the file's last hit. rg counts nothing for a file
+            # it stopped searching at a NUL, and does not take it as a match.
+            if counting and hit.path == countPath:
+              dec found, countTotal
+              counting = false
+          elif counting and hit.path == countPath:
+            inc countTotal
+            inc found
+          else:
+            if counting:
+              writing(output):
+                writeCount(output.file, format, countPath, countTotal)
+            countPath = hit.path
+            countTotal = 1
+            counting = true
+            inc found
+      else:
+        for hit in hits:
+          if hit.kind == hkMatch:
+            inc found
+        writing(output):
+          writeHits(output.file, hits, format)
+      if output.error != 0:
+        run.stop()
+        # Files being read when the output closed still report their
+        # errors, which keep the exit code.
+        discard run.settle(stopSettleMs)
+        break
+      continue
+    if run.state() != rsRunning:
+      break
+    sleep(1)
+  if counting:
+    writing(output):
+      writeCount(output.file, format, countPath, countTotal)
+  finishRun(run.warnings(), run.diagnostics(), errFile, found)
+
+proc cliRun(argv: openArray[string], output: Output, errFile: File, input: File): int =
+  var opts: CliOptions
+  try:
+    opts = parseArgs(argv)
+  except CliError as error:
+    report(errFile, "sb: " & error.msg)
+    report(errFile, "Try 'sb --help' for more information.")
+    return exitUsage
+
+  if opts.help:
+    writing(output):
+      output.file.write usageText
+  elif opts.version:
+    writing(output):
+      output.file.writeLine "shirabe " & shirabeVersion
+  elif opts.mode == cmNone:
+    report(errFile, "sb: no mode given; use --files or a PATTERN")
+    report(errFile, "Try 'sb --help' for more information.")
+    return exitUsage
+  elif opts.mode == cmFiles:
+    return runFiles(opts, output, errFile)
+  else:
+    return runSearch(opts, output, errFile, input)
+
+proc cliMain*(
+    argv: openArray[string], outFile, errFile: File, inFile: File = nil
+): int =
+  ## Runs the command line in `argv` and returns its exit code. A write to
+  ## `outFile` that fails stops the run, which still reports its diagnostics
+  ## to `errFile`, and then raises `IOError`. A failed write to `errFile` is
+  ## dropped. `inFile` is the standard input a search reads for a PATH of
+  ## `-`, or without a PATH when it is a file, a FIFO or a socket; nil gives
+  ## the run none, and `-` is then a path like any other.
+  let output = Output(file: outFile)
+  result = cliRun(argv, output, errFile, inFile)
+  if output.error != 0:
+    raise newException(IOError, "write error: " & $cStrerror(output.error))
+
+proc runMain*(
+    argv: openArray[string], outFile, errFile: File, inFile: File = nil
+): int =
+  ## `cliMain` plus rg's write-error handling. A closed pipe (`| head`, a
+  ## pager that quit) ends the output quietly and keeps the exit code of what
+  ## was done until then, so diagnostics still exit 2. Any other write error
+  ## is reported and exits 2. Flushing here catches an error in the last
+  ## buffer.
+  let output = Output(file: outFile)
+  result = cliRun(argv, output, errFile, inFile)
+  # `flushFile` drops the error unless built with nimPreviewCheckedFlush.
+  if output.error == 0 and cFflush(outFile) != 0:
+    output.error =
+      if cErrno != 0:
+        cErrno
+      else:
+        cint(-1)
+  if output.error != 0 and output.error != cEPIPE:
+    report(errFile, "sb: write error: " & $cStrerror(output.error))
+    return exitError
+
+proc main*() =
+  quit(runMain(commandLineParams(), stdout, stderr, stdin))

@@ -1,0 +1,462 @@
+import std/[options, strutils, unittest]
+import shirabe/ignore/[glob, globset, override]
+
+proc parseOk(line: string): IgnorePattern =
+  let parsed = parseIgnoreLine(line)
+  check parsed.isSome
+  parsed.get
+
+proc matchLine(line, path: string, isDir = false): bool =
+  matches(parseOk(line), path, isDir)
+
+suite "ignore pattern parsing":
+  test "blank lines and comments":
+    check parseIgnoreLine("").isNone
+    check parseIgnoreLine("# comment").isNone
+    check parseIgnoreLine("   ").isNone
+    check parseIgnoreLine("\r").isNone
+    check parseIgnoreLine("\t").isSome
+
+  test "leading spaces are literal":
+    let pattern = parseOk("  # not a comment")
+    check pattern.text == "  # not a comment"
+    check not pattern.negated
+
+  test "negation":
+    let negated = parseOk("!foo")
+    check negated.negated
+    check negated.text == "foo"
+
+    let doubled = parseOk("!!foo")
+    check doubled.negated
+    check doubled.text == "!foo"
+
+    let escaped = parseOk("\\!foo")
+    check not escaped.negated
+    check escaped.text == "\\!foo"
+
+  test "directories only":
+    let pattern = parseOk("dir/")
+    check pattern.dirOnly
+    check not pattern.anchored
+    check pattern.text == "dir"
+
+    let nested = parseOk("/a/dir/")
+    check nested.dirOnly
+    check nested.anchored
+    check nested.text == "/a/dir"
+
+  test "anchoring":
+    check parseOk("/top.txt").anchored
+    check parseOk("mid/deep.txt").anchored
+    check parseOk("a/b/").anchored
+    check not parseOk("*.log").anchored
+    check not parseOk("dir/").anchored
+    check parseOk("**/gen").anchored
+
+  test "trailing spaces":
+    check parseOk("foo ").text == "foo"
+    check parseOk("foo   ").text == "foo"
+    check parseOk("foo\\ ").text == "foo\\ "
+    check parseOk("foo\\\\ ").text == "foo\\\\"
+    check parseOk("foo\t").text == "foo\t"
+    check parseOk("foo \t").text == "foo \t"
+    check parseOk("foo \\").text == "foo \\"
+
+  test "carriage returns":
+    check parseOk("foo\r").text == "foo"
+    check parseOk("foo \r").text == "foo"
+    check parseOk("foo\t\r").text == "foo\t"
+    check parseOk("foo\\ \r").text == "foo\\ "
+
+  test "lines without a pattern":
+    check parseIgnoreLine("!").isNone
+    check parseIgnoreLine("/").isNone
+    check parseIgnoreLine("!/").isNone
+    check parseIgnoreLine("  \r").isNone
+
+  test "a NUL ends the line":
+    check parseOk("a\0b").text == "a"
+    check parseOk("a\0b\r").text == "a"
+    check parseOk("a\r\0b").text == "a\r"
+    check parseOk("x \0b").text == "x"
+    check parseOk("d/\0b").dirOnly
+    check parseIgnoreLine("\0b").isNone
+    check parseIgnoreLine("!\0b").isNone
+    let patterns = parseIgnoreFile("a\0b\nc\n")
+    check patterns.len == 2
+    check matches(patterns[0], "a", false)
+
+  test "negated directory pattern":
+    let pattern = parseOk("!dir/")
+    check pattern.negated
+    check pattern.dirOnly
+    check pattern.text == "dir"
+
+  test "parsing a file":
+    let patterns = parseIgnoreFile("\xEF\xBB\xBFa.txt\r\nb.txt")
+    check patterns.len == 2
+    check patterns[0].text == "a.txt"
+    check patterns[1].text == "b.txt"
+
+  test "the BOM is removed only at the start":
+    let patterns = parseIgnoreFile("\xEF\xBB\xBF# comment\n\xEF\xBB\xBFb\n")
+    check patterns.len == 1
+    check patterns[0].text == "\xEF\xBB\xBFb"
+
+  test "invalid UTF-8 keeps the following lines":
+    let patterns = parseIgnoreFile("\xFF\xFE*\nok.txt\n")
+    check patterns.len == 2
+    check patterns[0].text == "\xFF\xFE*"
+    check patterns[1].text == "ok.txt"
+
+  test "empty and unreadable-looking content":
+    check parseIgnoreFile("").len == 0
+    check parseIgnoreFile("\n\n").len == 0
+    check parseIgnoreFile("\xEF\xBB\xBF").len == 0
+
+suite "ignore pattern matching":
+  test "anchored patterns":
+    check matchLine("/top.txt", "top.txt")
+    check not matchLine("/top.txt", "sub/top.txt")
+    check matchLine("mid/deep.txt", "mid/deep.txt")
+    check not matchLine("mid/deep.txt", "d/mid/deep.txt")
+    check not matchLine("mid/deep.txt", "mid/deep.txt/x")
+    check not matchLine("/foo/", "a/foo", true)
+
+  test "basename patterns":
+    check matchLine("*.log", "x.log")
+    check matchLine("*.log", "d/x.log")
+    check matchLine("*.log", "x.log", true)
+    check not matchLine("*.log", "x.log/y")
+    check matchLine("foo", "foo")
+    check matchLine("foo", "a/foo")
+    check not matchLine("foo", "a/foobar")
+
+  test "directories only":
+    check matchLine("foo/", "foo", true)
+    check matchLine("foo/", "a/foo", true)
+    check not matchLine("foo/", "foo", false)
+    check matchLine("**/", "a", true)
+    check not matchLine("**/", "a", false)
+
+  test "wildcards do not cross slashes":
+    check matchLine("a/*", "a/b")
+    check not matchLine("a/*", "a/b/c")
+    check matchLine("a/?", "a/b")
+    check not matchLine("a/?", "a/bc")
+    check not matchLine("x/a[!x]b", "x/a/b")
+    check matchLine("x/a[!x]b", "x/acb")
+    check not matchLine("*a*b", "xa/yb")
+    check matchLine("x/*a*b", "x/yayb")
+    check not matchLine("x/*a*b", "x/ya/yb")
+    check matchLine("a/*/c", "a/b/c")
+    check not matchLine("a/*/c", "a/b/d/c")
+
+  test "bracket expressions":
+    check matchLine("[[:digit:]].txt", "1.txt")
+    check not matchLine("[[:digit:]].txt", "12.txt")
+    check not matchLine("[[:digit:]].txt", "a.txt")
+    check not matchLine("[[:digit:]].txt", "d].txt")
+    check matchLine("[a-c].txt", "b.txt")
+    check not matchLine("[a-c].txt", "d.txt")
+    check matchLine("[!abc].txt", "d.txt")
+    check matchLine("[!abc].txt", "].txt")
+    check not matchLine("[!abc].txt", "a.txt")
+    check matchLine("[^abc].txt", "d.txt")
+    check matchLine("[]a].txt", "].txt")
+    check matchLine("[]a].txt", "a.txt")
+    check not matchLine("[]a].txt", "b.txt")
+    check matchLine("[-a].txt", "-.txt")
+    check matchLine("[[:alpha:]][[:digit:]].txt", "A9.txt")
+    check not matchLine("[[:bogus:]].txt", "b.txt")
+    check not matchLine("[abc.txt", "a.txt")
+    check matchLine("\\[a\\].txt", "[a].txt")
+    check matchLine("[\\]].txt", "].txt")
+
+  test "the space class is git's":
+    for ch in [' ', '\t', '\n', '\r']:
+      check matchLine("sp[[:space:]]x", "sp" & ch & "x")
+    for ch in ['\v', '\f']:
+      check not matchLine("sp[[:space:]]x", "sp" & ch & "x")
+
+  test "double star forms":
+    check matchLine("**/gen", "gen")
+    check matchLine("**/gen", "a/gen")
+    check matchLine("**/gen", "a/b/gen")
+    check not matchLine("**/gen", "genx")
+    check not matchLine("**/gen", "a/genx")
+
+    check matchLine("logs/**", "logs/x")
+    check matchLine("logs/**", "logs/a/b")
+    check not matchLine("logs/**", "logs")
+    check not matchLine("logs/**", "x/logs/y")
+
+    check matchLine("a/**/z.txt", "a/z.txt")
+    check matchLine("a/**/z.txt", "a/b/z.txt")
+    check matchLine("a/**/z.txt", "a/b/c/z.txt")
+    check not matchLine("a/**/z.txt", "b/a/z.txt")
+    check not matchLine("a/**/z.txt", "a/z.txt/x")
+
+    check matchLine("q/***/z", "q/z")
+    check matchLine("q/***/z", "q/m/z")
+    check matchLine("q/***/z", "q/m/n/z")
+    check not matchLine("q/***/z", "r/q/z")
+
+    check matchLine("a/a**b", "a/ab")
+    check matchLine("a/a**b", "a/axb")
+    check not matchLine("a/a**b", "a/x/axb")
+    check matchLine("a/**b", "a/b")
+    check matchLine("a/**b", "a/xb")
+    check not matchLine("a/**b", "a/x/b")
+
+    check matchLine("/**/x", "x")
+    check matchLine("/**/x", "a/x")
+    check not matchLine("/**/x", "a/y")
+
+  test "failing stars give up early":
+    # Without git's aborts these take exponential time.
+    let many = repeat('a', 40)
+    check not wildmatch(repeat("*a", 20) & "*b", many)
+    check not wildmatch(repeat("**/a", 20) & "/b", repeat("a/", 40) & "c")
+    check not wildmatch(repeat("*a", 20) & "*/b", many & "/c")
+    check wildmatch(repeat("*a", 20) & "*b", many & "b")
+    check wildmatch("**/*a*b", "x/y/zab")
+    check wildmatch("*/b", "a/b")
+    check not wildmatch("*b", "a/b")
+
+  test "deep **/ chains do not exhaust the stack":
+    # A chain this long overflowed the recursive matcher before it could fail.
+    let chain = repeat("**/", 3000) & "x"
+    check wildmatch(chain, "a/x")
+    check not wildmatch(chain, "a/y")
+    check wildmatch("a/" & repeat("**/", 500) & "x", "a/b/c/d/x")
+
+  test "long star runs mean the same as **":
+    let run = repeat('*', 1_000)
+    check matchLine(run & "/x", "a/b/x")
+    check not matchLine(run & "/x", "a/b/y")
+    check matchLine("a/" & run & "b", "a/xb")
+    check not matchLine("a/" & run & "b", "a/x/b")
+    check matchLine(run, "a/b/c")
+    check matchLine("a/" & run & "/b", "a/b")
+    check wildmatch(run & ".log", "x.log")
+
+  when defined(shirabeTestHooks):
+    test "a long star run is scanned once":
+      let run = repeat('*', 10_000)
+      starRunScans = 0
+      check wildmatch(run & ".log", repeat('x', 40) & ".log")
+      # One scan of the run and one for the collapsed copy, not one per byte.
+      check starRunScans < 4 * run.len
+
+    test "a match stops when no state remains":
+      bytesWalked = 0
+      check not matchLine("docs/**", "build/" & repeat('x', 400))
+      check bytesWalked < 4
+
+  test "**/ can skip its slash":
+    check wildmatch("**/", "")
+    check wildmatch("***/", "")
+    check wildmatch("**/a", "a")
+    check not wildmatch("**/a", "")
+
+  test "stars inside a class are literal":
+    check matchLine("[a\\*]", "*")
+    check matchLine("[a\\*]", "a")
+    check not matchLine("[a\\*]", "b")
+
+  test "escapes":
+    check matchLine("\\#foo", "#foo")
+    check matchLine("\\#foo", "a/#foo")
+    check matchLine("\\!foo", "!foo")
+    check not matchLine("\\!foo", "foo")
+    check matchLine("foo\\ bar", "foo bar")
+    check matchLine("foo\\ ", "foo ")
+    check not matchLine("foo\\ ", "foo")
+    check matchLine("a\\\\b", "a\\b")
+    check not matchLine("a\\\\b", "ab")
+    check matchLine("foo\\*", "foo*")
+    check not matchLine("foo\\*", "foobar")
+    check not matchLine("foo\\", "foo")
+
+  test "trailing spaces from a file":
+    check matchLine("foo ", "foo")
+    check not matchLine("foo ", "foo ")
+    check matchLine("foo\\ ", "foo ")
+    check matchLine("foo\t", "foo\t")
+    check not matchLine("foo\t", "foo")
+
+  test "crlf lines from a file":
+    let patterns = parseIgnoreFile("cr\r\nspace \r\nkeep\\ \r\n")
+    check patterns.len == 3
+    check matches(patterns[0], "cr", false)
+    check matches(patterns[1], "space", false)
+    check matches(patterns[2], "keep ", false)
+
+suite "ignore rules":
+  test "rules held by value are matched, the last pattern first":
+    let rules = parseIgnoreRules("*.log\n!keep.log\n")
+    check rules.match("a.log", false) == imIgnored
+    check rules.match("keep.log", false) == imWhitelisted
+    check rules.match("a.txt", false) == imNone
+
+suite "walk globs":
+  test "a backslash in brackets is a member, as in rg":
+    when not defined(windows):
+      let lone = parseOverrides(["[\\]"])
+      check lone.match("\\", false) == imWhitelisted
+      check lone.match("a", false) == imIgnored
+    let pair = parseOverrides(["[\\b]x"])
+    check pair.match("bx", false) == imWhitelisted
+    when not defined(windows):
+      check pair.match("\\x", false) == imWhitelisted
+    # The range runs from `\` to `c`, so it holds `a` but not `-`.
+    let span = parseOverrides(["[\\-c]"])
+    check span.match("a", false) == imWhitelisted
+    check span.match("-", false) == imIgnored
+
+  test "a dash sets the end of the range before it, as in rg":
+    # `[a-c-b]` holds `a` to `b`: the second `-` moves the end to `b`.
+    let moved = parseOverrides(["[a-c-b]"])
+    check moved.match("b", false) == imWhitelisted
+    check moved.match("c", false) == imIgnored
+    check moved.match("-", false) == imIgnored
+    let shrunk = parseOverrides(["[a-d-b]"])
+    check shrunk.match("a", false) == imWhitelisted
+    check shrunk.match("d", false) == imIgnored
+    expect GlobError:
+      discard parseOverrides(["[c-d-b]"])
+
+  test "a POSIX class is one member, as in rg":
+    let alpha = parseOverrides(["[[:alpha:],}]x"])
+    check alpha.match("qx", false) == imWhitelisted
+    check alpha.match(",x", false) == imWhitelisted
+    check alpha.match("}x", false) == imWhitelisted
+    check alpha.match("1x", false) == imIgnored
+    # The `]` of `:]` does not close the outer class.
+    expect GlobError:
+      discard parseOverrides(["[[:alpha:]"])
+    let grouped = parseOverrides(["{a,[[:alpha:],}]x}"])
+    check grouped.match("a", false) == imWhitelisted
+    check grouped.match("ax", false) == imWhitelisted
+    # A `-` after a class extends its last range: `0` to `z` here.
+    let extended = parseOverrides(["[[:digit:]-z]"])
+    check extended.match("5", false) == imWhitelisted
+    check extended.match(":", false) == imWhitelisted
+    check extended.match("q", false) == imWhitelisted
+    check extended.match("-", false) == imIgnored
+    expect GlobError:
+      discard parseOverrides(["[[:digit:]--]"])
+    # A name rg does not know adds a `[` alone.
+    let unknown = parseOverrides(["[[:word:]]"])
+    check unknown.match("[", false) == imWhitelisted
+    check unknown.match("w", false) == imIgnored
+    # A name with other than lowercase letters is no class.
+    let upper = parseOverrides(["[[:DIGIT:]]"])
+    check upper.match("[]", false) == imWhitelisted
+    check upper.match("1", false) == imIgnored
+
+  test "a group whose alternatives together pass the cap is refused":
+    let alternative = "{a,b}".repeat(16)
+    let glob = "{" & (alternative & ",").repeat(2) & "x}"
+    expect GlobError:
+      discard parseOverrides([glob])
+
+  test "groups nested deeper than rg allows are refused":
+    let ok = "{".repeat(100) & "a" & "}".repeat(100)
+    check parseOverrides([ok]).match("a", false) == imWhitelisted
+    expect GlobError:
+      discard parseOverrides(["{".repeat(101) & "a" & "}".repeat(101)])
+    # Far past the cap, the parser fails before it recurses that deep.
+    expect GlobError:
+      discard parseOverrides(["{".repeat(100_000) & "a" & "}".repeat(100_000)])
+
+  test "a glob whose patterns hold too much text is refused":
+    # Few patterns, but each one copies the long literal.
+    expect GlobError:
+      discard parseOverrides(["{a,b}".repeat(12) & "x".repeat(100_000)])
+    expect GlobError:
+      discard parseOverrides(["x".repeat(100_000) & "{a,b}".repeat(12)])
+    expect GlobError:
+      discard parseOverrides(["{" & "x".repeat(100_000) & ",y}" & "{a,b}".repeat(12)])
+    check parseOverrides(["{a,b}".repeat(4) & "x".repeat(1000)]).len == 16
+
+  test "a glob keeps a trailing CR and a NUL, as in rg":
+    let cr = parseOverrides(["tb\r"])
+    check cr.match("tb\r", false) == imWhitelisted
+    check cr.match("tb", false) == imIgnored
+    let nul = parseOverrides(["a\0b"])
+    check nul.match("a", false) == imIgnored
+    check parseOverrides(["!a\0b"]).match("a", false) == imNone
+    # A line read from an ignore file still drops both.
+    check matches(parseIgnoreLine("tb\r").get, "tb", false)
+    check matches(parseIgnoreLine("a\0b").get, "a", false)
+
+  test "a glob drops the backslash before its trailing slash, as rg does":
+    let build = parseOverrides(["build\\/"])
+    check build.match("x/build", true) == imWhitelisted
+    check build.match("build", false) == imIgnored
+    check parseOverrides(["!b*\\/"]).match("bin", true) == imIgnored
+    # Only one backslash goes, so an escaped one is left dangling.
+    expect GlobError:
+      discard parseOverrides(["build\\\\/"])
+    # With nothing before it, the glob matches every directory.
+    let every = parseOverrides(["!\\/"])
+    check every.match("a/b", true) == imIgnored
+    check every.match("a/b", false) == imNone
+    # Anchored, the glob left is empty: it includes, but matches nothing.
+    let anchored = parseOverrides(["/\\/"])
+    check anchored.len == 1
+    check anchored.match("build", true) == imNone
+    check anchored.match("a.txt", false) == imIgnored
+    check parseOverrides(["!/\\/"]).match("build", true) == imNone
+    # A bare `!` or `/` is dropped, and a tab after the slash is kept.
+    check parseOverrides(["!"]).len == 0
+    check parseOverrides(["/"]).len == 0
+    check parseOverrides(["!build\\/\t"]).match("build", true) == imNone
+    # git keeps the backslash in an ignore file, so no directory matches.
+    check not matchLine("build\\/", "build", true)
+
+  test "a glob of many alternatives matches as its patterns do one by one":
+    # Past eight patterns, the alternatives are merged into one trie.
+    let many = "{a,b,c,d,e,f,g,h,i}"
+    let plain = parseOverrides([many & "x"])
+    check plain.len == 9
+    check plain.match("dir/ix", false) == imWhitelisted
+    check plain.match("jx", false) == imIgnored
+    check plain.match("ax/b", false) == imIgnored
+    # The `/` in one alternative anchors them all, as it anchors the glob.
+    let stars = parseOverrides(["{a*,b?,[cd]e,\\*f,g/**/h,**/i,j/**,k***l,m}"])
+    for path in [
+      "a", "abc", "bq", "ce", "de", "*f", "g/h", "g/x/y/h", "i", "x/y/i", "j/x",
+      "j/x/y", "kl", "kzl",
+    ]:
+      check stars.match(path, false) == imWhitelisted
+    for path in ["x/ab", "b", "bqq", "ee", "xf", "g/xh", "x/g/h", "j", "k/l", "a/b"]:
+      check stars.match(path, false) == imIgnored
+    let dirs = parseOverrides(["!/{a,b,c,d,e,f,g,h,i}/"])
+    check dirs.match("a", true) == imIgnored
+    check dirs.match("a", false) == imNone
+    check dirs.match("x/a", true) == imNone
+    # An alternative that brings its own `/` still matches nothing.
+    let slash = parseOverrides(["{/a,b,c,d,e,f,g,h,i}"])
+    check slash.match("a", false) == imIgnored
+    check slash.match("b", false) == imWhitelisted
+
+  test "a glob of many groups matches each path in one pass":
+    let overrides = parseOverrides(["{a,b}".repeat(15) & "*"])
+    check overrides.len == 32768
+    bytesWalked = 0
+    check overrides.match("ab".repeat(8), false) == imWhitelisted
+    check overrides.match("ab".repeat(7) & "c", false) == imIgnored
+    # The trie runs outside the single-pattern matcher, which would otherwise
+    # read the path once for each of the 32768 patterns.
+    check bytesWalked == 0
+
+  test "a glob that is not valid UTF-8 is refused, as in rg":
+    expect GlobError:
+      discard parseOverrides(["f[\xff]"])
+    expect GlobError:
+      discard parseOverrides(["f[\xc3]"])
+    check parseOverrides(["f\xc3\xbf"]).match("f\xc3\xbf", false) == imWhitelisted

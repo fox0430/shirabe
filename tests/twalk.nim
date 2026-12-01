@@ -1,0 +1,2080 @@
+## Tests the recursive walk: entry types, hidden entries, order, stop, errors.
+
+import
+  std/[
+    algorithm, atomics, locks, monotimes, options, os, random, strtabs, strutils, times,
+    typedthreads, unittest,
+  ]
+when defined(posix):
+  import std/posix
+import shirabe/[walk, winfile]
+import support/[fixture, oracle, processenv]
+
+const drainTimeoutMs = 30_000
+
+type
+  WalkOutcome = object
+    paths: seq[string]
+    status: WalkStatus
+    diagnostics: seq[string]
+
+  TeamStopContext = object
+    lock: Lock
+    cond: Cond
+    entered: Atomic[bool]
+    done: Atomic[int]
+    releaseSetup: bool
+    stop: Atomic[bool]
+    team: WalkTeam
+    statuses: array[2, Atomic[int]]
+
+  TeamStopArg = object
+    context: ptr TeamStopContext
+    slot: int
+
+  TeamVisitorContext = object
+    published: Atomic[bool]
+    keepVisits: Atomic[int]
+    afterCut: Atomic[int]
+    team: WalkTeam
+    statuses: array[2, Atomic[int]]
+
+  TeamVisitorArg = object
+    context: ptr TeamVisitorContext
+    slot: int
+
+  TeamWorkStopContext = object
+    lock: Lock
+    cond: Cond
+    entered: Atomic[bool]
+    release: bool
+    stop: Atomic[bool]
+    team: WalkTeam
+    statuses: array[2, Atomic[int]]
+
+  TeamWorkStopArg = object
+    context: ptr TeamWorkStopContext
+    slot: int
+
+  TeamShareContext = object
+    ## Two jobs, the first of which to visit `blocker` (any file when empty)
+    ## is held until the test sees what it waits for.
+    team: WalkTeam
+    blocker: string
+    held: Atomic[int]
+    release: Atomic[bool]
+    visits: Atomic[int]
+    finished: Atomic[int]
+
+proc blockingTeamSetup(context: pointer): Option[GlobalRules] {.gcsafe.} =
+  let c = cast[ptr TeamStopContext](context)
+  withLock c.lock:
+    c.entered.store(true)
+    broadcast c.cond
+    while not c.releaseSetup:
+      wait(c.cond, c.lock)
+  none(GlobalRules)
+
+proc teamStopWorker(arg: TeamStopArg) {.thread.} =
+  let c = arg.context
+  var diagnostics: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    true
+  c.statuses[arg.slot].store(ord(runWalkJob(addr c.team, visit, diagnostics)))
+  discard c.done.fetchAdd(1)
+
+proc teamVisitorWorker(arg: TeamVisitorArg) {.thread.} =
+  let c = arg.context
+  var diagnostics: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    if path.startsWith("cut"):
+      return false
+    if path.startsWith("keep"):
+      let visitNumber = c.keepVisits.fetchAdd(1) + 1
+      if visitNumber == 1:
+        let deadline = getMonoTime() + initDuration(seconds = 5)
+        while not c.published.load() and getMonoTime() < deadline:
+          sleep(1)
+      elif c.published.load():
+        discard c.afterCut.fetchAdd(1)
+    true
+  let status = runWalkJob(addr c.team, visit, diagnostics)
+  c.statuses[arg.slot].store(ord(status))
+  if status == wsCut:
+    c.published.store(true)
+
+proc teamWorkStopWorker(arg: TeamWorkStopArg) {.thread.} =
+  let c = arg.context
+  var diagnostics: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    withLock c.lock:
+      c.entered.store(true)
+      broadcast c.cond
+      while not c.release:
+        wait(c.cond, c.lock)
+    true
+  c.statuses[arg.slot].store(ord(runWalkJob(addr c.team, visit, diagnostics)))
+
+proc teamShareWorker(c: ptr TeamShareContext) {.thread.} =
+  var diagnostics: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    if (c.blocker.len == 0 or path == c.blocker) and c.held.fetchAdd(1) == 0:
+      while not c.release.load():
+        sleep(1)
+    discard c.visits.fetchAdd(1)
+    true
+  discard runWalkJob(addr c.team, visit, diagnostics)
+  discard c.finished.fetchAdd(1)
+
+proc runHeldTeam(
+    root, blocker: string, wantedVisits: int, wantedFinished = 0
+): tuple[reached: bool, visits: int] =
+  ## Whether the other job gets that far while one job is held in a visit.
+  var opts = defaultWalkOptions()
+  opts.ignoreFiles = {}
+  var c: TeamShareContext
+  c.blocker = blocker
+  c.team = newWalkTeam(root, opts, 2, queueFiles = true)
+  defer:
+    destroyWalkTeam(c.team)
+  var threads: array[2, Thread[ptr TeamShareContext]]
+  for i in 0 ..< threads.len:
+    createThread(threads[i], teamShareWorker, addr c)
+  let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+  while not result.reached and getMonoTime() < deadline:
+    result.reached =
+      c.held.load() > 0 and c.visits.load() >= wantedVisits and
+      c.finished.load() >= wantedFinished
+    sleep(1)
+  c.release.store(true)
+  for i in 0 ..< threads.len:
+    joinThread(threads[i])
+  result.visits = c.visits.load()
+
+proc runTeamRaising(
+    root: string, opts: WalkOptions
+): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+  var team = newWalkTeam(root, opts, 1)
+  defer:
+    destroyWalkTeam(team)
+  var visited: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    visited.add path
+    if visited.len == 1:
+      raise newException(IOError, "visitor failed")
+    true
+  result.status = runWalkJob(addr team, visit, result.diagnostics)
+  result.visited = visited
+
+proc runTeamHandingOver(
+    root: string, queueFiles: bool
+): tuple[status: WalkStatus, visits, held, handed, left: int] =
+  ## Counts the visits that came before the diagnostics were handed over. No
+  ## wait comes before the first visit, so only the hand-over before files
+  ## are offered or visited can have moved them.
+  var team = newWalkTeam(
+    root, WalkOptions(ignoreFiles: {isDotIgnore}), 1, queueFiles = queueFiles
+  )
+  defer:
+    destroyWalkTeam(team)
+  var local, handed: seq[string]
+  var visits, held = 0
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    inc visits
+    if handed.len == 0 or local.len > 0:
+      inc held
+    true
+  let report: WalkReport = proc() {.closure, gcsafe.} =
+    handed.add local
+    local.setLen(0)
+  result.status = runWalkJob(addr team, visit, local, report = report)
+  result.visits = visits
+  result.held = held
+  result.handed = handed.len
+  result.left = local.len
+
+proc runTeamUpdatingIgnore(
+    root, ignorePath: string
+): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+  var team = newWalkTeam(root, WalkOptions(ignoreFiles: {isDotIgnore}), 1)
+  defer:
+    destroyWalkTeam(team)
+  var visited: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    visited.add path
+    if path == "trigger.txt":
+      writeFile(ignorePath, "*.txt\n")
+    true
+  result.status = runWalkJob(addr team, visit, result.diagnostics)
+  result.visited = visited
+
+proc failingSetup(context: pointer): Option[GlobalRules] {.nimcall, gcsafe.} =
+  raise newException(IOError, "setup failed")
+
+proc runTeamFailingSetup(
+    root: string
+): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+  var team = newWalkTeam(root, defaultWalkOptions(), 1, setup = failingSetup)
+  defer:
+    destroyWalkTeam(team)
+  var visited: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    visited.add path
+    true
+  result.status = runWalkJob(addr team, visit, result.diagnostics)
+  result.visited = visited
+
+proc runTeamLevels(root: string): tuple[status: WalkStatus, visited: int, levels: int] =
+  ## Counts the arena levels a team holds after walking `root`, where only
+  ## `.ignore` files are read.
+  var team = newWalkTeam(root, WalkOptions(ignoreFiles: {isDotIgnore}), 1)
+  defer:
+    destroyWalkTeam(team)
+  var visited = 0
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    inc visited
+    true
+  var diagnostics: seq[string]
+  result.status = runWalkJob(addr team, visit, diagnostics)
+  result.visited = visited
+  result.levels = arenaLevels(team)
+
+proc tableLookup(env: StringTableRef): EnvLookup =
+  result = proc(key: string): Option[string] {.closure, gcsafe.} =
+    if env.hasKey(key):
+      some(env[key])
+    else:
+      none(string)
+
+proc runWalk(
+    isolated: IsolatedEnv,
+    root: string,
+    opts = defaultWalkOptions(),
+    stop: WalkSignal = nil,
+    maxPaths = -1,
+): WalkOutcome =
+  var paths: seq[string]
+  var diagnostics: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    paths.add path
+    maxPaths < 0 or paths.len < maxPaths
+  result.status =
+    walkFiles(root, opts, visit, diagnostics, stop, tableLookup(isolated.env))
+  result.paths = paths
+  result.diagnostics = diagnostics
+
+proc checkPaths(actual, expected: openArray[string]) =
+  let a = @actual
+  let e = @expected
+  if a != e:
+    checkpoint "walked: " & $a
+    checkpoint "wanted: " & $e
+  check a == e
+
+proc runSwappingWalk(
+    root, trigger, leaf, parent, target: string, env: EnvLookup
+): tuple[status: WalkStatus, paths: seq[string], diagnostics: seq[string]] =
+  ## Walks `root` sorted and, when `trigger` is visited, replaces `leaf` (or
+  ## `parent`, when given) with a symlink to `target`.
+  var opts = defaultWalkOptions()
+  opts.sorted = true
+  var paths: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    paths.add path
+    if path == trigger:
+      removeDir(leaf)
+      if parent.len > 0:
+        removeDir(parent)
+        createSymlink(target, parent)
+      else:
+        createSymlink(target, leaf)
+    true
+  result.status = walkFiles(root, opts, visit, result.diagnostics, env = env)
+  result.paths = paths
+
+proc runBatchedWalk(
+    isolated: IsolatedEnv, root: string, opts = defaultWalkOptions()
+): tuple[visited, batched: seq[string], status: WalkStatus, stray: int] =
+  ## Walks once with a per-file visitor and once with a batch visitor, and
+  ## returns both sequences of paths in walk order.
+  var visited: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    visited.add path
+    true
+  var diagnostics: seq[string]
+  var rootDir = noRootDirHandle
+  let status = walkFilesWithRoot(
+    root, opts, visit, diagnostics, env = tableLookup(isolated.env), rootDir = rootDir
+  )
+  var stray = 0
+  let strayVisit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    inc stray
+    true
+  var batched: seq[string]
+  let visitBatch: WalkBatchVisitor = proc(
+      relDir: string, paths: seq[string]
+  ): bool {.closure, gcsafe.} =
+    batched.add paths
+    true
+  var batchDiagnostics: seq[string]
+  var batchRootDir = noRootDirHandle
+  discard walkFilesWithRoot(
+    root,
+    opts,
+    strayVisit,
+    batchDiagnostics,
+    env = tableLookup(isolated.env),
+    rootDir = batchRootDir,
+    visitBatch = visitBatch,
+  )
+  result = (visited, batched, status, stray)
+
+proc runCutBatchedWalk(
+    root: string, opts: WalkOptions
+): tuple[status: WalkStatus, seen, batches: int] =
+  ## Walks with a batch visitor that cuts at its first batch, and reports how
+  ## much of the directory the visitor saw.
+  var seen = 0
+  var batches = 0
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    true
+  let visitBatch: WalkBatchVisitor = proc(
+      relDir: string, paths: seq[string]
+  ): bool {.closure, gcsafe.} =
+    inc batches
+    seen += paths.len
+    false
+  var diagnostics: seq[string]
+  var rootDir = noRootDirHandle
+  result.status = walkFilesWithRoot(
+    root, opts, visit, diagnostics, rootDir = rootDir, visitBatch = visitBatch
+  )
+  result.seen = seen
+  result.batches = batches
+
+type Batch = tuple[relDir: string, paths: seq[string]]
+  ## One batch a team's batch visitor received.
+
+proc runTeamBatchedWalk(
+    root: string, opts: WalkOptions, cut = false, queueFiles = true, nilVisit = false
+): tuple[status: WalkStatus, visited, calls: int, batches: seq[Batch]] =
+  ## Runs one team job with a batch visitor, cutting at its first batch when
+  ## `cut` is set. With `nilVisit`, the job gets no single-file visitor.
+  var team = newWalkTeam(root, opts, 1, queueFiles = queueFiles, batchFiles = true)
+  defer:
+    destroyWalkTeam(team)
+  var visited = 0
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    inc visited
+    true
+  var calls = 0
+  var batches: seq[Batch]
+  let visitBatch: WalkBatchVisitor = proc(
+      relDir: string, paths: seq[string]
+  ): bool {.closure, gcsafe.} =
+    inc calls
+    if cut:
+      return false
+    batches.add (relDir, paths)
+    true
+  var diagnostics: seq[string]
+  result.status = runWalkJob(
+    addr team, if nilVisit: nil else: visit, diagnostics, visitBatch = visitBatch
+  )
+  result.visited = visited
+  result.calls = calls
+  result.batches = batches
+
+proc rgArgs(opts: WalkOptions): seq[string] =
+  if opts.hidden:
+    result.add "--hidden"
+  if opts.sorted:
+    result.add "--sort=path"
+  if opts.ignoreFiles == {}:
+    result.add "--no-ignore"
+  for glob in opts.globs:
+    result.add "--glob=" & glob
+
+proc checkAgainstRg(isolated: IsolatedEnv, root: string, opts = defaultWalkOptions()) =
+  let actual = runWalk(isolated, root, opts).paths
+  let expected = rgFiles(isolated, root, rgArgs(opts))
+  if opts.sorted:
+    checkPaths(actual, expected)
+  else:
+    var a = actual
+    var e = expected
+    a.sort()
+    e.sort()
+    checkPaths(a, e)
+
+suite "walk enumeration":
+  test "returns paths relative to the root with OS separators":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("top.txt")
+    discard fixture.file("sub/deep.txt")
+    discard fixture.dir("empty")
+    discard fixture.file("a/b/leaf.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = runWalk(isolated, fixture.root, opts)
+    checkPaths(
+      res.paths, [nativePath("a/b/leaf.txt"), nativePath("sub/deep.txt"), "top.txt"]
+    )
+    check res.status == wsDone
+    check res.diagnostics.len == 0
+    for path in res.paths:
+      check not path.startsWith("./")
+      when defined(windows):
+        check '/' notin path
+
+    # A trailing separator names the same root.
+    checkPaths(runWalk(isolated, fixture.root & DirSep, opts).paths, res.paths)
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "hidden entries are dropped unless asked for":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".hidden")
+    discard fixture.file(".hidden-dir/inside.txt")
+    discard fixture.file("visible.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, ["visible.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+    opts.hidden = true
+    checkPaths(
+      runWalk(isolated, fixture.root, opts).paths,
+      [".hidden", nativePath(".hidden-dir/inside.txt"), "visible.txt"],
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  when defined(windows):
+    test "the hidden attribute hides entries":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("hidden-attr.txt")
+      discard fixture.dir("hidden-dir")
+      discard fixture.file("hidden-dir/inside.txt")
+      discard fixture.file("visible.txt")
+      fixture.hide("hidden-attr.txt")
+      fixture.hide("hidden-dir")
+
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      checkPaths(runWalk(isolated, fixture.root, opts).paths, ["visible.txt"])
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root, opts)
+
+      opts.hidden = true
+      checkPaths(
+        runWalk(isolated, fixture.root, opts).paths,
+        ["hidden-attr.txt", nativePath("hidden-dir/inside.txt"), "visible.txt"],
+      )
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root, opts)
+
+    test "a junction is skipped and not descended into":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.dir("real")
+      discard fixture.file("real/inside.txt")
+      discard fixture.file("visible.txt")
+      var created = false
+      try:
+        discard fixture.junction("link", "real")
+        created = true
+      except OSError:
+        discard
+      if not created:
+        skip()
+      else:
+        defer:
+          fixture.removeJunction("link")
+
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        let res = runWalk(isolated, fixture.root, opts)
+        checkPaths(res.paths, [nativePath("real/inside.txt"), "visible.txt"])
+        check res.diagnostics.len == 0
+        if hasRg():
+          checkAgainstRg(isolated, fixture.root, opts)
+
+    test "a junction to an ancestor does not recurse":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.dir("sub")
+      discard fixture.file("sub/inner.txt")
+      discard fixture.file("top.txt")
+      var created = false
+      try:
+        discard fixture.junction("sub/up", "")
+        created = true
+      except OSError:
+        discard
+      if not created:
+        skip()
+      else:
+        defer:
+          fixture.removeJunction("sub/up")
+
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        let res = runWalk(isolated, fixture.root, opts)
+        check res.status == wsDone
+        check res.diagnostics.len == 0
+        checkPaths(res.paths, [nativePath("sub/inner.txt"), "top.txt"])
+
+    test "a directory replaced by a link after its parent is listed is refused":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("a.txt")
+      discard fixture.dir("d")
+      discard outside.file("secret.txt")
+      var canLink = false
+      try:
+        discard fixture.symlink("probe-link", outside.path("secret.txt"))
+        removeFile(fixture.path("probe-link"))
+        canLink = true
+      except OSError:
+        discard
+      if canLink:
+        # rmdir removes a directory link without touching its target, whether
+        # it is a junction or a symbolic link.
+        defer:
+          try:
+            fixture.removeJunction("d")
+          except OSError:
+            discard
+        let outcome = runSwappingWalk(
+          fixture.root,
+          "a.txt",
+          fixture.path("d"),
+          "",
+          outside.root,
+          tableLookup(isolated.env),
+        )
+        check outcome.status == wsDone
+        checkPaths(outcome.paths, ["a.txt"])
+        check outcome.diagnostics.len == 1
+        check fixture.path("d") in outcome.diagnostics[0]
+      else:
+        skip()
+
+  test "only name surrogate reparse tags count as links":
+    check isNameSurrogate(0xA000000C'i32) # symlink
+    check isNameSurrogate(0xA0000003'i32) # junction
+    check not isNameSurrogate(0x9000001A'i32) # cloud placeholder
+    check not isNameSurrogate(0x80000017'i32)
+    check not isNameSurrogate(0)
+
+  test "a reparse point is a link only with a name surrogate tag":
+    const reparsePoint = 0x400'i32
+    check isLink(reparsePoint, 0xA000000C'i32)
+    check not isLink(0, 0xA000000C'i32) # the tag counts only with the bit
+    check not isLink(reparsePoint, 0x9000001A'i32)
+    check isSpecial(reparsePoint, 0x80000023'i32) # AF_UNIX socket
+    check isSpecial(reparsePoint, 0x80000024'i32) # WSL FIFO
+    check not isSpecial(0, 0x80000023'i32)
+    check not isSpecial(reparsePoint, 0x9000001A'i32)
+
+  test "symlinks and special files are skipped":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("real.txt", "x")
+    discard fixture.dir("realdir")
+    discard fixture.file("realdir/inside.txt")
+    var linksCreated = false
+    try:
+      discard fixture.symlink("file-link", "real.txt")
+      discard fixture.symlink("dir-link", "realdir")
+      linksCreated = true
+    except OSError:
+      discard
+    when not defined(windows):
+      discard fixture.fifo("pipe")
+      discard fixture.socketFile("sock")
+
+    if linksCreated:
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      checkPaths(
+        runWalk(isolated, fixture.root, opts).paths,
+        ["real.txt", nativePath("realdir/inside.txt")],
+      )
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root, opts)
+
+  when defined(posix) and defined(shirabeTestHooks):
+    test "the lstat fallback handles every entry type":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("real.txt")
+      discard fixture.file("realdir/inside.txt")
+      discard fixture.dir("dir-empty")
+      discard fixture.symlink("file-link", "real.txt")
+      discard fixture.symlink("dir-link", "realdir")
+      discard fixture.fifo("pipe")
+      discard fixture.socketFile("sock")
+
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      let expected = ["real.txt", nativePath("realdir/inside.txt")]
+      let normal = runWalk(isolated, fixture.root, opts)
+      forceLstatTypes = true
+      defer:
+        forceLstatTypes = false
+      let fallback = runWalk(isolated, fixture.root, opts)
+      checkPaths(fallback.paths, expected)
+      check fallback.paths == normal.paths
+      check fallback.status == wsDone
+      check fallback.diagnostics.len == 0
+
+  test "a symlinked root is followed":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.dir("real/repo")
+    discard fixture.file("real/repo/a.txt")
+    discard fixture.dir("w")
+    var created = false
+    try:
+      discard fixture.symlink("w/link", "../real/repo")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      checkPaths(runWalk(isolated, fixture.path("w/link"), opts).paths, ["a.txt"])
+
+  when defined(posix):
+    test "a directory replaced by a symlink after its parent is listed is refused":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("a.txt")
+      discard fixture.dir("d")
+      discard outside.file("secret.txt")
+      let outcome = runSwappingWalk(
+        fixture.root,
+        "a.txt",
+        fixture.path("d"),
+        "",
+        outside.root,
+        tableLookup(isolated.env),
+      )
+      check outcome.status == wsDone
+      checkPaths(outcome.paths, ["a.txt"])
+      check outcome.diagnostics.len == 1
+      check fixture.path("d") in outcome.diagnostics[0]
+
+    test "a replaced ancestor of a queued directory is refused too":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("0.txt")
+      discard fixture.dir("a/b")
+      discard outside.dir("b")
+      discard outside.file("b/secret.txt")
+      let outcome = runSwappingWalk(
+        fixture.root,
+        "0.txt",
+        fixture.path("a/b"),
+        fixture.path("a"),
+        outside.root,
+        tableLookup(isolated.env),
+      )
+      check outcome.status == wsDone
+      checkPaths(outcome.paths, ["0.txt"])
+      check outcome.diagnostics.len == 1
+      check fixture.path("a") in outcome.diagnostics[0]
+
+    test "a parent replaced while its subtree is walked is refused":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("a/0.txt")
+      discard fixture.dir("a/b")
+      discard outside.dir("b")
+      discard outside.file("b/secret.txt")
+      let outcome = runSwappingWalk(
+        fixture.root,
+        "a/0.txt",
+        fixture.path("a/b"),
+        fixture.path("a"),
+        outside.root,
+        tableLookup(isolated.env),
+      )
+      check outcome.status == wsDone
+      checkPaths(outcome.paths, ["a/0.txt"])
+      check outcome.diagnostics.len == 1
+      check fixture.path("a") in outcome.diagnostics[0]
+
+    test "a grandparent replaced while its subtree is walked is refused":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("a/b/0.txt")
+      discard fixture.dir("a/b/c")
+      discard outside.file("b/c/secret.txt")
+      let outcome = runSwappingWalk(
+        fixture.root,
+        "a/b/0.txt",
+        fixture.path("a"),
+        "",
+        outside.root,
+        tableLookup(isolated.env),
+      )
+      check outcome.status == wsDone
+      checkPaths(outcome.paths, [nativePath("a/b/0.txt")])
+      check outcome.diagnostics.len == 1
+      check fixture.path("a") in outcome.diagnostics[0]
+
+    test "a refused directory's ignore file is not read":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("a.txt")
+      discard fixture.dir("d")
+      discard outside.file(".ignore", "*.log\n")
+      # Reading it through the link would add a second diagnostic.
+      doAssert chmod(outside.path(".ignore").cstring, Mode(0o000)) == 0
+      let outcome = runSwappingWalk(
+        fixture.root,
+        "a.txt",
+        fixture.path("d"),
+        "",
+        outside.root,
+        tableLookup(isolated.env),
+      )
+      check outcome.status == wsDone
+      checkPaths(outcome.paths, ["a.txt"])
+      check outcome.diagnostics.len == 1
+      check fixture.path("d") in outcome.diagnostics[0]
+
+  test "a team reports a root it cannot open and ends":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    var team = newWalkTeam(fixture.path("missing"), defaultWalkOptions(), 1)
+    defer:
+      destroyWalkTeam(team)
+    var visits: Atomic[int]
+    var diagnostics: seq[string]
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      discard visits.fetchAdd(1)
+      true
+    check runWalkJob(addr team, visit, diagnostics) == wsDone
+    check visits.load() == 0
+    check diagnostics.len == 1
+    check fixture.path("missing") in diagnostics[0]
+
+  test "a root with a NUL byte is refused":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt")
+    var visits: Atomic[int]
+    var diagnostics: seq[string]
+    var rootDir = noRootDirHandle
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      discard visits.fetchAdd(1)
+      true
+    let status = walkFilesWithRoot(
+      fixture.root & "\0suffix",
+      defaultWalkOptions(),
+      visit,
+      diagnostics,
+      rootDir = rootDir,
+    )
+    check status == wsDone
+    check visits.load() == 0
+    check rootDir == noRootDirHandle
+    check diagnostics.len == 1
+    check "NUL byte" in diagnostics[0]
+
+  test "walk options honor every ignore file by default":
+    check allIgnoreSources == {isGit, isGitExclude, isGitGlobal, isDotIgnore}
+    check defaultWalkOptions() == WalkOptions()
+    check WalkOptions().ignoreFiles == allIgnoreSources
+    check WalkOptions(hidden: true).ignoreFiles == allIgnoreSources
+    check not WalkOptions().hidden
+    check not WalkOptions().sorted
+
+  test "ignore rules are applied while walking":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "*.log\n!keep.log\nbuild/\n!build/keep.txt\n")
+    discard fixture.file(".ignore", "*.tmp\n")
+    discard fixture.file("a.log")
+    discard fixture.file("keep.log")
+    discard fixture.file("b.tmp")
+    discard fixture.file("c.txt")
+    discard fixture.file("build/keep.txt")
+    discard fixture.file("sub/.gitignore", "x.txt\n")
+    discard fixture.file("sub/x.txt")
+    discard fixture.file("sub/y.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    checkPaths(
+      runWalk(isolated, fixture.root, opts).paths,
+      ["c.txt", "keep.log", nativePath("sub/y.txt")],
+    )
+    check runWalk(isolated, fixture.root, opts).status == wsDone
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "a whitelisted hidden entry is emitted":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "!.hidden\n")
+    discard fixture.file(".hidden")
+    discard fixture.file(".other")
+    discard fixture.file("normal")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, [".hidden", "normal"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "whitelisted hidden directories are descended into":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    # `!*/` whitelists directories, so the walk enters the hidden `.git` and
+    # `.hidden-dir`; the hidden file `.hidden` stays excluded.
+    discard fixture.gitDir(".git")
+    discard fixture.file(".git/HEAD", "ref: refs/heads/main\n")
+    discard fixture.file(".gitignore", "!*/\n")
+    discard fixture.file(".hidden")
+    discard fixture.file(".hidden-dir/inside.txt")
+    discard fixture.file("normal")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    checkPaths(
+      runWalk(isolated, fixture.root, opts).paths,
+      [nativePath(".git/HEAD"), nativePath(".hidden-dir/inside.txt"), "normal"],
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "globs override the ignore files as rg's --glob does":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "build/\nign.nim\n")
+    for name in [
+      "a.nim", "b.txt", "ign.nim", ".g.nim", "src/c.nim", "src/i.txt", "src/sub/d.nim",
+      "build/e.nim", ".hid/f.nim", "vendor/h.nim",
+    ]:
+      discard fixture.file(name)
+
+    proc walked(globs: seq[string], sorted = true): seq[string] =
+      var opts = defaultWalkOptions()
+      opts.sorted = sorted
+      opts.globs = globs
+      result = runWalk(isolated, fixture.root, opts).paths
+      if not sorted:
+        result.sort()
+
+    # An include beats the ignore files and the hidden flag, and drops every
+    # file it does not match; directories are still walked.
+    checkPaths(
+      walked(@["*.nim"]),
+      [
+        ".g.nim",
+        "a.nim",
+        "ign.nim",
+        nativePath("src/c.nim"),
+        nativePath("src/sub/d.nim"),
+        nativePath("vendor/h.nim"),
+      ],
+    )
+    # An include that names an ignored directory walks it.
+    checkPaths(
+      walked(@["build", "*.nim", "!src/**"]),
+      [
+        ".g.nim",
+        "a.nim",
+        nativePath("build/e.nim"),
+        "ign.nim",
+        nativePath("vendor/h.nim"),
+      ],
+    )
+    # An exclude prunes a directory; the last match wins.
+    checkPaths(walked(@["!vendor", "!*.txt", "b.txt"]), ["b.txt"])
+    checkPaths(
+      walked(@["!vendor", "!sub"]),
+      ["a.nim", "b.txt", nativePath("src/c.nim"), nativePath("src/i.txt")],
+    )
+    # Blank globs and comments are dropped, as rg drops them.
+    checkPaths(walked(@["", "#a.nim"]), walked(@[]))
+    # A `{a,b}` group matches each alternative.
+    checkPaths(walked(@["*.{txt,x}", "!src/**"]), ["b.txt"])
+    # A glob rg refuses raises before the walk opens anything.
+    for glob in [
+      "a[", "a\\", "[]", "a{b", "a}", "{a,[}", "[z-a]", "[a--]", "[c-d-b]", "[[:alpha:]"
+    ]:
+      checkpoint "glob: " & glob
+      expect GlobError:
+        discard walked(@["*.nim", glob])
+      var teamOpts = defaultWalkOptions()
+      teamOpts.globs = @[glob]
+      expect GlobError:
+        discard runTeamBatchedWalk(fixture.root, teamOpts)
+
+    let cases = [
+      @["*.nim"],
+      @["!*.nim"],
+      @["*.nim", "!src/**"],
+      @["build"],
+      @["build", "*.nim"],
+      @[".hid", "*.nim"],
+      @["!vendor"],
+      @["src/*.nim"],
+      @["/a.nim"],
+      @["*.nim", "!sub"],
+      @["sub/"],
+      @["**/sub/*.nim"],
+      @["#x", ""],
+      @["!*.txt", "b.txt"],
+      @["*.{nim,txt}"],
+      @["!*.{nim,txt}"],
+      @["{src,vendor}/*.nim"],
+      @["[ab].{nim,t{x,y}t}"],
+      @["a{.nim,}"],
+      @["{,}"],
+      @["*.nim", "!{src,vendor}"],
+      # An unknown class name is no error and adds a `[` alone.
+      @["[[:foo:]]"],
+      @["[a-c].nim"],
+      # A `-` moves the end of the range before it.
+      @["[a-c-b].*"],
+      # A POSIX class is one member, and a `-` extends its last range.
+      @["[[:alpha:]].nim"],
+      @["{a,[[:alpha:],}]x}.nim"],
+      @["[[:digit:]-b].*"],
+      # A backslash in brackets is a member, not an escape.
+      @["[\\]"],
+      @["[\\b].txt"],
+      @["[\\-c].nim"],
+      # A `/` that starts an alternative is literal, not an anchor.
+      @["{/a.nim,b.txt}"],
+      @["!{/vendor,x}"],
+      # An alternative that expands to nothing is dropped.
+      @["*.nim", "!src{{},x}"],
+      @["a{.nim,{}}"],
+      # Thirteen two-way groups, more alternatives than 4096.
+      @["{a,b}{.,x}{n,y}{i,z}{m,w}" & "{*,q}".repeat(8)],
+    ]
+    for globs in cases:
+      checkpoint "globs: " & $globs
+      check walked(globs, sorted = false) == walked(globs)
+      var team: seq[string]
+      var teamOpts = defaultWalkOptions()
+      teamOpts.globs = globs
+      for batch in runTeamBatchedWalk(fixture.root, teamOpts).batches:
+        team.add batch.paths
+      team.sort()
+      check team == walked(globs, sorted = false)
+      if hasRg():
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        opts.globs = globs
+        checkAgainstRg(isolated, fixture.root, opts)
+
+  test "an unsorted walk emits every file":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "*.log\n")
+    discard fixture.file(".hidden")
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+    discard fixture.file("sub/c.log")
+    discard fixture.file("sub/d.txt")
+
+    let opts = defaultWalkOptions()
+    let res = runWalk(isolated, fixture.root, opts)
+    var paths = res.paths
+    paths.sort()
+    check res.status == wsDone
+    checkPaths(paths, ["b.txt", nativePath("sub/d.txt")])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "the visitor can cut an unsorted walk":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("a.txt")
+    discard fixture.file("sub/x.txt")
+
+    let res = runWalk(isolated, fixture.root, maxPaths = 1)
+    check res.status == wsCut
+    checkPaths(res.paths, ["a.txt"])
+
+  test "ignore rules past the walk's limit are dropped with a message":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    # Each file stays far under 8 MiB, but the two together hold more rules
+    # than a walk keeps, so the inner one is dropped.
+    let filler = repeat("a\n", 600_000)
+    discard fixture.file("one/.ignore", "f1\n" & filler)
+    discard fixture.file("one/f1")
+    discard fixture.file("one/two/.ignore", "f2\n" & filler)
+    discard fixture.file("one/two/f2")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = runWalk(isolated, fixture.root, opts)
+    checkPaths(res.paths, [nativePath("one/two/f2")])
+    check res.status == wsDone
+    check res.diagnostics.len == 1
+    if res.diagnostics.len == 1:
+      check "over the walk's limit" in res.diagnostics[0]
+      check fixture.path("one/two/.ignore") in res.diagnostics[0]
+
+  test "a one-threaded walk counts only the ignore rules it holds":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    # Together the files pass the limit, but a sorted walk leaves each
+    # directory before it enters the next.
+    let filler = repeat("a\n", 600_000)
+    discard fixture.file("one/.ignore", "f1\n" & filler)
+    discard fixture.file("one/f1")
+    discard fixture.file("two/.ignore", "f2\n" & filler)
+    discard fixture.file("two/f2")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = runWalk(isolated, fixture.root, opts)
+    checkPaths(res.paths, [])
+    check res.status == wsDone
+    check res.diagnostics.len == 0
+
+  test "comment lines do not count against the walk's rule limit":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("one/.ignore", "f1\n" & repeat("a\n", 600_000))
+    discard fixture.file("one/f1")
+    discard fixture.file("one/two/.ignore", "f2\n" & repeat("#\n", 600_000))
+    discard fixture.file("one/two/f2")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = runWalk(isolated, fixture.root, opts)
+    checkPaths(res.paths, [])
+    check res.status == wsDone
+    check res.diagnostics.len == 0
+
+  test "dot ignore files work outside a repository":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".ignore", "*.tmp\n")
+    discard fixture.file("a.tmp")
+    discard fixture.file("b.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, ["b.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "no ignore sources still drops hidden entries":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file(".hidden")
+    discard fixture.file(".gitignore", "*.txt\n")
+    discard fixture.file("a.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    opts.ignoreFiles = {}
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, ["a.txt"])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "a missing root is a diagnostic":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    let res = runWalk(isolated, fixture.path("missing"))
+    check res.paths.len == 0
+    check res.status == wsDone
+    check res.diagnostics.len == 1
+    check fixture.path("missing") in res.diagnostics[0]
+
+  test "a file root is a diagnostic":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("root.txt")
+    let res = runWalk(isolated, fixture.path("root.txt"))
+    check res.paths.len == 0
+    check res.status == wsDone
+    check res.diagnostics.len == 1
+    check fixture.path("root.txt") in res.diagnostics[0]
+
+  when not defined(windows):
+    test "diagnostics are handed over before a directory's files are shared":
+      if geteuid() == 0:
+        skip()
+      else:
+        let fixture = newFixture()
+        defer:
+          fixture.remove()
+        let ignorePath = fixture.file("d/.ignore", "*.log\n")
+        for i in 0 ..< 40:
+          discard fixture.file("d/f" & $i)
+        discard chmod(ignorePath.cstring, Mode(0))
+        defer:
+          discard chmod(ignorePath.cstring, Mode(0o600))
+        for queueFiles in [true, false]:
+          let outcome = runTeamHandingOver(fixture.root, queueFiles)
+          check outcome.status == wsDone
+          check outcome.visits == 40
+          check outcome.held == 0
+          check outcome.handed == 1
+
+    test "diagnostics of a directory without files are handed over":
+      if geteuid() == 0:
+        skip()
+      else:
+        let fixture = newFixture()
+        defer:
+          fixture.remove()
+        discard fixture.file("denied/f")
+        let denied = fixture.path("denied")
+        discard chmod(denied.cstring, Mode(0))
+        defer:
+          discard chmod(denied.cstring, Mode(0o700))
+        for queueFiles in [true, false]:
+          let outcome = runTeamHandingOver(fixture.root, queueFiles)
+          check outcome.status == wsDone
+          check outcome.handed == 1
+          check outcome.left == 0
+
+    test "unreadable directories are reported and the walk continues":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      if geteuid() == 0:
+        skip()
+      else:
+        discard fixture.dir("a-locked")
+        discard fixture.file("a-locked/hidden.txt")
+        discard fixture.file("secret.txt")
+        discard fixture.file("z.txt")
+        let locked = fixture.path("a-locked")
+        let secret = fixture.path("secret.txt")
+        defer:
+          discard chmod(locked.cstring, 0o755)
+          discard chmod(secret.cstring, 0o644)
+        if chmod(locked.cstring, 0) != 0 or chmod(secret.cstring, 0) != 0:
+          raiseOSError(osLastError())
+
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        let res = runWalk(isolated, fixture.root, opts)
+        # The unreadable file is listed; only the directory is reported.
+        checkPaths(res.paths, ["secret.txt", "z.txt"])
+        check res.status == wsDone
+        check res.diagnostics.len == 1
+        check locked in res.diagnostics[0]
+
+    test "report takes diagnostics as each directory ends":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      if geteuid() == 0:
+        skip()
+      else:
+        # No file is visited, so only `report` can take the messages.
+        var locked: seq[string]
+        for d in 0 ..< 4:
+          discard fixture.dir("d" & $d & "/locked")
+          locked.add fixture.path("d" & $d & "/locked")
+        defer:
+          for path in locked:
+            discard chmod(path.cstring, 0o755)
+        for path in locked:
+          if chmod(path.cstring, 0) != 0:
+            raiseOSError(osLastError())
+
+        proc walkReporting(root: string, env: EnvLookup): (WalkStatus, int, int, int) =
+          var opts = defaultWalkOptions()
+          opts.sorted = true
+          var diagnostics: seq[string]
+          var taken = 0
+          var most = 0
+          let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+            true
+          let report: WalkReport = proc() {.closure, gcsafe.} =
+            most = max(most, diagnostics.len)
+            taken += diagnostics.len
+            diagnostics.setLen(0)
+          let status =
+            walkFiles(root, opts, visit, diagnostics, env = env, report = report)
+          (status, diagnostics.len, taken, most)
+
+        let (status, left, taken, most) =
+          walkReporting(fixture.root, tableLookup(isolated.env))
+        check status == wsDone
+        check left == 0
+        check taken == 4
+        check most == 1
+
+suite "walk order":
+  test "sorted walks each directory by name, depth first":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    # The full-path byte order would put `a.txt/f2` before `a/f`, so these
+    # names pin the per-directory order rg uses for `--sort path`.
+    discard fixture.dir("B")
+    discard fixture.file("B/x")
+    discard fixture.file("Bz")
+    discard fixture.dir("a")
+    discard fixture.file("a/f")
+    discard fixture.dir("a.txt")
+    discard fixture.file("a.txt/f2")
+    discard fixture.dir("b")
+    discard fixture.file("b/g")
+    discard fixture.dir("c/d")
+    discard fixture.file("c/d/i")
+    discard fixture.file("c/h")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let expected = [
+      nativePath("B/x"),
+      "Bz",
+      nativePath("a/f"),
+      nativePath("a.txt/f2"),
+      nativePath("b/g"),
+      nativePath("c/d/i"),
+      nativePath("c/h"),
+    ]
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, expected)
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+
+  test "a deep tree is walked without growing the call stack":
+    # macOS and Windows cap a path well below this depth.
+    when defined(linux):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      const depth = 1500
+      var rel = "a"
+      for _ in 1 ..< depth:
+        rel.add "/a"
+      discard fixture.file(rel & "/leaf.txt")
+      discard fixture.file("z.txt")
+      for sorted in [false, true]:
+        var opts = defaultWalkOptions()
+        opts.sorted = sorted
+        let res = runWalk(isolated, fixture.root, opts)
+        check res.status == wsDone
+        check res.diagnostics.len == 0
+        check sorted(res.paths) == @[nativePath(rel & "/leaf.txt"), "z.txt"]
+    else:
+      skip()
+
+  test "sorted order for non-ASCII names agrees with rg":
+    if not hasRg():
+      skip()
+    else:
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("e.txt")
+      discard fixture.file("é.txt")
+      discard fixture.file("😀.txt")
+
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      checkAgainstRg(isolated, fixture.root, opts)
+
+proc walkRaisingStop(
+    isolated: IsolatedEnv, root: string, opts: WalkOptions, stopAfter: int
+): WalkOutcome =
+  ## Stops the walk once `stopAfter` files have been seen, as a pool would
+  ## when the result queue has enough.
+  var paths: seq[string]
+  var diagnostics: seq[string]
+  var stop: Atomic[bool]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    paths.add path
+    if paths.len == stopAfter:
+      stop.store(true)
+    true
+  result.status =
+    walkFiles(root, opts, visit, diagnostics, addr stop, tableLookup(isolated.env))
+  result.paths = paths
+  result.diagnostics = diagnostics
+
+suite "walk stop":
+  test "the stop flag is read between directories":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.dir("a")
+    discard fixture.file("a/x")
+    discard fixture.file("a/y")
+    discard fixture.dir("b")
+    discard fixture.file("b/z")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = walkRaisingStop(isolated, fixture.root, opts, stopAfter = 1)
+
+    # The directory already entered is finished; the next one is not started.
+    check res.status == wsStopped
+    checkPaths(res.paths, [nativePath("a/x"), nativePath("a/y")])
+
+  test "a stop flag raised before the walk yields nothing":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("a.txt")
+    var stop: Atomic[bool]
+    stop.store(true)
+    let res = runWalk(isolated, fixture.root, stop = addr stop)
+    check res.status == wsStopped
+    check res.paths.len == 0
+
+  test "a stopped walk does not open the root":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    # Opening a missing root would report it; a stopped walk must not.
+    var stop: Atomic[bool]
+    stop.store(true)
+    let res = runWalk(isolated, fixture.path("missing"), stop = addr stop)
+    check res.status == wsStopped
+    check res.paths.len == 0
+    check res.diagnostics.len == 0
+
+  test "a stopped walk does not build the ignore stack":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+
+    # Building the stack reads the environment for the global git config,
+    # and resolves and opens paths that can block. A stopped walk must not.
+    discard fixture.file("a.txt")
+    var lookups = 0
+    let env: EnvLookup = proc(key: string): Option[string] {.closure, gcsafe.} =
+      inc lookups
+      none(string)
+    var stop: Atomic[bool]
+    stop.store(true)
+    var diagnostics: seq[string]
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      true
+    let status =
+      walkFiles(fixture.root, defaultWalkOptions(), visit, diagnostics, addr stop, env)
+    check status == wsStopped
+    check lookups == 0
+    check diagnostics.len == 0
+
+  test "the visitor can cut the walk":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.dir("a")
+    discard fixture.file("a/x")
+    discard fixture.file("a/y")
+    discard fixture.file("b.txt")
+
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    let res = runWalk(isolated, fixture.root, opts, maxPaths = 1)
+    check res.status == wsCut
+    checkPaths(res.paths, [nativePath("a/x")])
+
+suite "walk team":
+  test "sorted options are refused with ValueError":
+    var opts = defaultWalkOptions()
+    opts.sorted = true
+    expect ValueError:
+      discard newWalkTeam(".", opts, 1)
+
+  test "an optional job fails a team that queues files":
+    var team = newWalkTeam(".", defaultWalkOptions(), 2, queueFiles = true)
+    defer:
+      destroyWalkTeam(team)
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      true
+    var diagnostics: seq[string]
+    expect ValueError:
+      discard runWalkJob(addr team, visit, diagnostics, optional = true)
+    # The team failed instead of staying pending for the other jobs.
+    check runWalkJob(addr team, visit, diagnostics) == wsFailed
+
+  test "stop releases jobs waiting for setup":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt")
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    var c: TeamStopContext
+    initLock(c.lock)
+    initCond(c.cond)
+    c.team = newWalkTeam(fixture.root, opts, 2, addr c.stop, blockingTeamSetup, addr c)
+    defer:
+      destroyWalkTeam(c.team)
+      deinitCond(c.cond)
+      deinitLock(c.lock)
+
+    var threads: array[2, Thread[TeamStopArg]]
+    for i in 0 ..< threads.len:
+      createThread(threads[i], teamStopWorker, TeamStopArg(context: addr c, slot: i))
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while not c.entered.load() and getMonoTime() < deadline:
+      sleep(1)
+    check c.entered.load()
+
+    c.stop.store(true)
+    wakeWalkTeam(addr c.team)
+    while c.done.load() == 0 and getMonoTime() < deadline:
+      sleep(1)
+    check c.done.load() == 1
+
+    withLock c.lock:
+      c.releaseSetup = true
+      broadcast c.cond
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsStopped)
+
+  test "a failed setup does not load the global rules again":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file(".git/HEAD")
+    discard fixture.file("a.txt")
+    let env = newFixture("shirabe-walk-env-")
+    defer:
+      env.remove()
+    discard env.file("xdg/git/ignore", "*.txt\n")
+    let snapshot = saveProcessEnv()
+    isolateProcessEnv(env)
+    defer:
+      restoreProcessEnv(snapshot)
+
+    let res = runTeamFailingSetup(fixture.root)
+    check res.status == wsDone
+    checkPaths(res.visited, ["a.txt"])
+    check res.diagnostics.len == 1
+
+  test "a stopping job leaves stopped status for waiters":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("d/f")
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    var c: TeamWorkStopContext
+    initLock(c.lock)
+    initCond(c.cond)
+    c.team = newWalkTeam(fixture.root, opts, 2, addr c.stop)
+    defer:
+      destroyWalkTeam(c.team)
+      deinitCond(c.cond)
+      deinitLock(c.lock)
+
+    var threads: array[2, Thread[TeamWorkStopArg]]
+    for i in 0 ..< threads.len:
+      createThread(
+        threads[i], teamWorkStopWorker, TeamWorkStopArg(context: addr c, slot: i)
+      )
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while not c.entered.load() and getMonoTime() < deadline:
+      sleep(1)
+    check c.entered.load()
+
+    c.stop.store(true)
+    # Let the finishing job broadcast after it observes the stop flag.
+    withLock c.lock:
+      c.release = true
+      broadcast c.cond
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsStopped)
+
+  test "a visitor cut stops every job":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("cut/f0")
+    for i in 0 ..< 100:
+      discard fixture.file("keep/f" & $i)
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    var c: TeamVisitorContext
+    c.team = newWalkTeam(fixture.root, opts, 2)
+    defer:
+      destroyWalkTeam(c.team)
+    var threads: array[2, Thread[TeamVisitorArg]]
+    for i in 0 ..< threads.len:
+      createThread(
+        threads[i], teamVisitorWorker, TeamVisitorArg(context: addr c, slot: i)
+      )
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsCut)
+    check c.afterCut.load() == 0
+
+  test "queued files of a flat directory are shared between jobs":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for i in 0 ..< 200:
+      discard fixture.file("f" & $i)
+    # The held job keeps only the file it visits.
+    let res = runHeldTeam(fixture.root, "", 199)
+    check res.reached
+    check res.visits == 200
+
+  test "a job ends while another visits the last file":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for name in ["big", "f0", "f1"]:
+      discard fixture.file(name)
+    let res = runHeldTeam(fixture.root, "big", 2, wantedFinished = 1)
+    check res.reached
+    check res.visits == 3
+
+  test "a subdirectory is read while a file of its parent is visited":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("big")
+    for i in 0 ..< 50:
+      discard fixture.file("sub/f" & $i)
+    let res = runHeldTeam(fixture.root, "big", 50)
+    check res.reached
+    check res.visits == 51
+
+  test "a visitor exception fails the team and discards queued work":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a/inside.txt")
+    discard fixture.file("b/inside.txt")
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let res = runTeamRaising(fixture.root, opts)
+    check res.status == wsFailed
+    check res.diagnostics.len == 1
+    if res.diagnostics.len == 1:
+      check "visitor failed" in res.diagnostics[0]
+    check res.visited.len == 1
+
+  test "child ignore files are loaded when the child is visited":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("trigger.txt")
+    discard fixture.file("child/.ignore", "*.log\n")
+    discard fixture.file("child/a.log")
+    discard fixture.file("child/b.txt")
+    let res = runTeamUpdatingIgnore(fixture.root, fixture.path("child/.ignore"))
+    check res.status == wsDone
+    check res.diagnostics.len == 0
+    checkPaths(res.visited, ["trigger.txt", nativePath("child/a.log")])
+
+  test "a team keeps levels only for the directories with rules":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for i in 0 ..< 100:
+      discard fixture.file("d" & $i & "/f.txt")
+    for i in 0 ..< 3:
+      discard fixture.file("r" & $i & "/.ignore", "*.log\n")
+      discard fixture.file("r" & $i & "/drop.log")
+    let res = runTeamLevels(fixture.root)
+    check res.status == wsDone
+    check res.visited == 100
+    # The root and its ancestors have levels. The 100 directories without an
+    # ignore file add none; the three with one add three.
+    check res.levels >= 4
+    check res.levels < 20
+
+const
+  treeNames = [
+    "a", "b", "foo", "bar", "gen", "logs", "sub", "deep", "x.txt", "y.log", "z.txt",
+    "a.txt", "keep.bak", ".hidden",
+  ]
+  treePatterns = [
+    "a", "b", "foo", "bar", "gen", "*.txt", "*.log", "a*", "?o", "[ab]", "[ab].txt",
+    "gen/", "/a", "/foo", "sub/a", "**/bar", "logs/**", "a/**/b.txt", "!a", "!*.txt",
+    "!foo", "!gen/", "a/*", "**/gen", "!.hidden",
+  ]
+
+proc randomTree(rng: var Rand, fixture: Fixture) =
+  var dirs = @[""]
+  for _ in 0 ..< rng.rand(8 .. 20):
+    let parent = dirs[rng.rand(dirs.high)]
+    let name = treeNames[rng.rand(treeNames.high)]
+    let path =
+      if parent.len == 0:
+        name
+      else:
+        parent & "/" & name
+    if fileExists(fixture.path(path)) or dirExists(fixture.path(path)):
+      continue
+    let isDir = path.count('/') < 3 and rng.rand(2) == 0
+    if isDir:
+      discard fixture.dir(path)
+      dirs.add path
+    else:
+      discard fixture.file(path)
+  for dir in dirs:
+    for source in [".gitignore", ".ignore", ".rgignore"]:
+      if rng.rand(3) == 0:
+        continue
+      var content: string
+      for _ in 0 ..< rng.rand(1 .. 4):
+        content.add treePatterns[rng.rand(treePatterns.high)]
+        content.add '\n'
+      let path =
+        if dir.len == 0:
+          source
+        else:
+          dir & "/" & source
+      discard fixture.file(path, content)
+
+suite "walk batch":
+  test "the batch visitor sees the files of the walk in order":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("a.txt")
+    discard fixture.file("b/one.txt")
+    discard fixture.file("b/two.txt")
+    discard fixture.file("c.txt")
+    discard fixture.file("d/e/deep.txt")
+
+    for sorted in [false, true]:
+      var opts = defaultWalkOptions()
+      opts.sorted = sorted
+      let outcome = runBatchedWalk(isolated, fixture.root, opts)
+      check outcome.status == wsDone
+      check outcome.stray == 0
+      check outcome.batched == outcome.visited
+
+  test "a cut from a batch ends a walk before the rest of a directory is visited":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for i in 0 ..< 100:
+      discard fixture.file("d/f" & $i & ".txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    # A cut from the first batch leaves the rest of the directory unvisited.
+    for sorted in [false, true]:
+      var walkOpts = opts
+      walkOpts.sorted = sorted
+      let outcome = runCutBatchedWalk(fixture.root, walkOpts)
+      check outcome.status == wsCut
+      check outcome.batches == 1
+      check outcome.seen < 100
+
+  test "a team hands the files of one directory over in one batch":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("top.txt")
+    for i in 0 ..< 3:
+      discard fixture.file("d/f" & $i & ".txt")
+    discard fixture.file("e/only.txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome = runTeamBatchedWalk(fixture.root, opts)
+    check outcome.status == wsDone
+    check outcome.visited == 0
+    check outcome.batches.len == 3
+    for batch in outcome.batches:
+      check batch.paths.len > 0
+      for path in batch.paths:
+        check parentDir(path) == batch.relDir
+
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let expected = runWalk(isolated, fixture.root, opts).paths
+    var batched: seq[string]
+    for batch in outcome.batches:
+      batched.add batch.paths
+      var wanted: seq[string]
+      for path in expected:
+        if parentDir(path) == batch.relDir:
+          wanted.add path
+      var at = 0
+      for path in batch.paths:
+        while at < wanted.len and wanted[at] != path:
+          inc at
+        check at < wanted.len
+        inc at
+    var got = batched
+    var want = expected
+    got.sort()
+    want.sort()
+    check got == want
+
+  test "a team stops when its batch visitor returns false":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt")
+    discard fixture.file("b/one.txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome = runTeamBatchedWalk(fixture.root, opts, cut = true)
+    check outcome.status == wsCut
+    check outcome.calls == 1
+    check outcome.visited == 0
+
+  test "a team without queued files needs only a batch visitor":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("top.txt")
+    for i in 0 ..< 20:
+      discard fixture.file("d/f" & $i & ".txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome =
+      runTeamBatchedWalk(fixture.root, opts, queueFiles = false, nilVisit = true)
+    check outcome.status == wsDone
+    var all: seq[string]
+    for batch in outcome.batches:
+      check batch.paths.len in 1 .. 16
+      for path in batch.paths:
+        # The root's files come with an empty `relDir`, as in a lone walk.
+        check (if batch.relDir.len == 0: "." else: batch.relDir) == parentDir(path)
+      all.add batch.paths
+    all.sort()
+    var want = @["top.txt"]
+    for i in 0 ..< 20:
+      want.add nativePath("d/f" & $i & ".txt")
+    want.sort()
+    check all == want
+
+  test "files a full queue leaves to the job go to the batch visitor":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # One job reads the directory alone, so the queue fills and the job
+    # visits the rest itself.
+    let dir = fixture.dir("many")
+    const count = 32 * 1024 + 100
+    for i in 0 ..< count:
+      writeFile(dir / ("f" & $i), "")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome = runTeamBatchedWalk(fixture.root, opts, nilVisit = true)
+    check outcome.status == wsDone
+    var total = 0
+    for batch in outcome.batches:
+      check batch.paths.len in 1 .. 16
+      check batch.relDir == "many"
+      total += batch.paths.len
+    check total == count
+
+  test "a team splits a directory's files into bounded batches":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for i in 0 ..< 40:
+      discard fixture.file("a/f" & $i & ".txt")
+    for i in 0 ..< 17:
+      discard fixture.file("b/g" & $i & ".txt")
+    discard fixture.file("top.txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome = runTeamBatchedWalk(fixture.root, opts)
+    check outcome.status == wsDone
+    check outcome.visited == 0
+
+    var all: seq[string]
+    var perDir: seq[tuple[relDir: string, batches: int]]
+    for batch in outcome.batches:
+      check batch.paths.len in 1 .. 16
+      for path in batch.paths:
+        check parentDir(path) == batch.relDir
+      all.add batch.paths
+      var known = false
+      for item in perDir.mitems:
+        if item.relDir == batch.relDir:
+          inc item.batches
+          known = true
+      if not known:
+        perDir.add (batch.relDir, 1)
+
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let expected = runWalk(isolated, fixture.root, opts).paths
+    var got = all
+    var want = expected
+    got.sort()
+    want.sort()
+    check got == want
+    check perDir.len == 3
+    for item in perDir:
+      case item.relDir
+      of "a":
+        check item.batches == 3 # 40 files, at most 16 in a batch
+      of "b":
+        check item.batches == 2 # 17 files
+      of ".":
+        check item.batches == 1 # the file at the root
+      else:
+        check false
+
+suite "walk against rg":
+  test "random trees agree with rg":
+    if not hasRg():
+      skip()
+    else:
+      var rng = initRand(0x5A1B)
+      for caseIndex in 0 ..< 15:
+        let fixture = newFixture()
+        let isolated = newIsolatedEnv()
+        try:
+          discard fixture.gitDir(".git")
+          randomTree(rng, fixture)
+          var opts = defaultWalkOptions()
+          opts.sorted = true
+          checkpoint "case " & $caseIndex
+          checkAgainstRg(isolated, fixture.root, opts)
+          opts.hidden = true
+          checkAgainstRg(isolated, fixture.root, opts)
+          opts.hidden = false
+          opts.ignoreFiles = {}
+          checkAgainstRg(isolated, fixture.root, opts)
+        finally:
+          fixture.remove()
+          isolated.remove()
