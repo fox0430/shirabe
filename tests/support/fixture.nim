@@ -39,7 +39,26 @@ proc dir*(fixture: Fixture, rel = ""): string =
 proc symlink*(fixture: Fixture, rel, target: string): string =
   result = fixture.path(rel)
   prepareParent(result)
-  createSymlink(target, result)
+  when defined(windows):
+    # createSymlink picks a file or directory link by looking `target` up
+    # from the current directory, so a relative target to a directory got a
+    # file link. Resolve it from the link's own directory instead.
+    const
+      symbolicLinkFlagDirectory = 1'i32
+      symbolicLinkFlagAllowUnprivilegedCreate = 2'i32
+    let native = target.nativePath
+    let resolved =
+      if isAbsolute(native):
+        native
+      else:
+        parentDir(result) / native
+    var flags = symbolicLinkFlagAllowUnprivilegedCreate
+    if dirExists(resolved):
+      flags = flags or symbolicLinkFlagDirectory
+    if createSymbolicLinkW(newWideCString(result), newWideCString(native), flags) == 0:
+      raiseOSError(osLastError(), result)
+  else:
+    createSymlink(target, result)
 
 proc fifo*(fixture: Fixture, rel: string): string =
   result = fixture.path(rel)

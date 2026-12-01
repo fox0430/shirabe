@@ -40,6 +40,28 @@ proc gitPath*(): string =
 proc hasRg*(): bool =
   rgPath().len > 0
 
+proc rgAtLeast*(major, minor: int): bool =
+  ## Whether the oracle rg is at least `major.minor`, read from the first
+  ## line of `rg --version` ("ripgrep 15.1.0 ..."). Unknown versions count
+  ## as older.
+  let path = rgPath()
+  if path.len == 0:
+    return false
+  let (output, exitCode) = execCmdEx(quoteShell(path) & " --version")
+  if exitCode != 0:
+    return false
+  let words = output.splitLines()[0].splitWhitespace()
+  if words.len < 2 or words[0] != "ripgrep":
+    return false
+  let parts = words[1].split('.')
+  if parts.len < 2:
+    return false
+  try:
+    let found = (parseInt(parts[0]), parseInt(parts[1]))
+    found >= (major, minor)
+  except ValueError:
+    false
+
 proc hasGit*(): bool =
   gitPath().len > 0
 
