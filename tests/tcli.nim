@@ -443,7 +443,7 @@ when defined(posix):
       check res.output == "1:hit\n3:hit\n"
       check res.error.len == 0
 
-    test "no PATH searches standard input that is a file or a FIFO":
+    test "no PATH searches standard input that is a file, a FIFO, or a socket":
       let fixture = newFixture()
       defer:
         fixture.remove()
@@ -457,6 +457,36 @@ when defined(posix):
       defer:
         inFile.close()
       check capture(fixture, ["-c", "hit"], inFile).output == "2\n"
+
+      # A FIFO is read as standard input too.
+      let fifo = fixture.fifo("pipe")
+      let writer =
+        startProcess("/bin/sh", args = ["-c", "printf 'hit\\n' > \"$1\"", "sh", fifo])
+      defer:
+        writer.close()
+      var fifoInput = open(fifo)
+      defer:
+        fifoInput.close()
+      let fifoResult = capture(fixture, ["-n", "hit"], fifoInput)
+      check fifoResult.code == QuitSuccess
+      check fifoResult.output == "1:hit\n"
+      check fifoResult.error.len == 0
+      check writer.waitForExit() == 0
+
+      # A socket is read as standard input too.
+      var pair: array[0 .. 1, cint]
+      doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+      let payload = "hit\n"
+      doAssert write(pair[1], payload.cstring, payload.len) == payload.len
+      doAssert close(pair[1]) == 0
+      var socketInput: File
+      doAssert open(socketInput, FileHandle(pair[0]), fmRead)
+      defer:
+        socketInput.close()
+      let socketResult = capture(fixture, ["-n", "hit"], socketInput)
+      check socketResult.code == QuitSuccess
+      check socketResult.output == "1:hit\n"
+      check socketResult.error.len == 0
 
       # A device is not read: the current directory is searched.
       var device = open("/dev/null")

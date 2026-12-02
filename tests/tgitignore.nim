@@ -108,67 +108,66 @@ proc attribution(
   else:
     (false, match)
 
-proc compareWithGit(
-    isolated: IsolatedEnv,
-    fixture: Fixture,
-    content: string,
-    entries: seq[TreeEntry],
-    label: string,
-    ignoredTotal, pathTotal: var int,
+template compareWithGit(
+    isolated, fixture, content, entries, label: untyped,
+    ignoredTotal, pathTotal: untyped,
 ) =
-  discard fixture.file(".gitignore", content)
-  initRepository(isolated, fixture.root)
-  makeTree(fixture, entries)
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    discard fixture.file(".gitignore", content)
+    initRepository(isolated, fixture.root)
+    makeTree(fixture, entries)
 
-  var paths: seq[string]
-  for entry in entries:
-    paths.add entry.path
+    var paths: seq[string]
+    for entry in entries:
+      paths.add entry.path
 
-  let actual = checkIgnored(isolated, fixture.root, paths)
-  let gitAttributes = checkAttributions(isolated, fixture.root, paths)
-  let rules = numberedRules(content)
+    let actual = checkIgnored(isolated, fixture.root, paths)
+    let gitAttributes = checkAttributions(isolated, fixture.root, paths)
+    let rules = numberedRules(content)
 
-  let parsed = parseIgnoreFile(content)
-  if parsed.len != rules.len:
-    checkpoint label & ": parseIgnoreFile lost rules"
-    check parsed.len == rules.len
-  else:
-    for i in 0 ..< rules.len:
-      if parsed[i] != rules[i].pattern:
-        checkpoint label & ": parseIgnoreFile disagrees at line " & $rules[i].lineNo
-        check parsed[i] == rules[i].pattern
+    let parsed = parseIgnoreFile(content)
+    if parsed.len != rules.len:
+      checkpoint label & ": parseIgnoreFile lost rules"
+      check parsed.len == rules.len
+    else:
+      for i in 0 ..< rules.len:
+        if parsed[i] != rules[i].pattern:
+          checkpoint label & ": parseIgnoreFile disagrees at line " & $rules[i].lineNo
+          check parsed[i] == rules[i].pattern
 
-  var expected: HashSet[string]
-  for i in 0 ..< entries.len:
-    let outcome = attribution(rules, entries[i].path, entries[i].isDir)
-    if outcome.ignored:
-      expected.incl entries[i].path
+    var expected: HashSet[string]
+    for i in 0 ..< entries.len:
+      let outcome = attribution(rules, entries[i].path, entries[i].isDir)
+      if outcome.ignored:
+        expected.incl entries[i].path
 
-    let wantedSource = if outcome.rule >= 0: ".gitignore" else: ""
-    let wantedLine =
-      if outcome.rule >= 0:
-        rules[outcome.rule].lineNo
-      else:
-        0
-    if gitAttributes[i].source != wantedSource or gitAttributes[i].lineNo != wantedLine:
+      let wantedSource = if outcome.rule >= 0: ".gitignore" else: ""
+      let wantedLine =
+        if outcome.rule >= 0:
+          rules[outcome.rule].lineNo
+        else:
+          0
+      if gitAttributes[i].source != wantedSource or gitAttributes[i].lineNo != wantedLine:
+        checkpoint label
+        checkpoint "ignore file: " & escape(content)
+        checkpoint "path: " & entries[i].path & " isDir=" & $entries[i].isDir
+        checkpoint "attribution: wanted " & wantedSource & ":" & $wantedLine &
+          ", git has " & gitAttributes[i].source & ":" & $gitAttributes[i].lineNo
+        check gitAttributes[i].source == wantedSource
+        check gitAttributes[i].lineNo == wantedLine
+
+    ignoredTotal += expected.len
+    pathTotal += paths.len
+    if expected != actual:
       checkpoint label
       checkpoint "ignore file: " & escape(content)
-      checkpoint "path: " & entries[i].path & " isDir=" & $entries[i].isDir
-      checkpoint "attribution: wanted " & wantedSource & ":" & $wantedLine & ", git has " &
-        gitAttributes[i].source & ":" & $gitAttributes[i].lineNo
-      check gitAttributes[i].source == wantedSource
-      check gitAttributes[i].lineNo == wantedLine
-
-  ignoredTotal += expected.len
-  pathTotal += paths.len
-  if expected != actual:
-    checkpoint label
-    checkpoint "ignore file: " & escape(content)
-    for path in paths:
-      if (path in expected) != (path in actual):
-        checkpoint "differs: " & path & " expected=" & $(path in expected) & " actual=" &
-          $(path in actual)
-  check expected == actual
+      for path in paths:
+        if (path in expected) != (path in actual):
+          checkpoint "differs: " & path & " expected=" & $(path in expected) & " actual=" &
+            $(path in actual)
+    check expected == actual
 
 const
   namePool = [

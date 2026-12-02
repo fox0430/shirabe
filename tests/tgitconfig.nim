@@ -221,41 +221,41 @@ proc gitConfigFileValue(isolated: IsolatedEnv, path: string): OracleValue =
   else:
     discard
 
-proc compareWithGit(
-    isolated: IsolatedEnv,
-    fixture: Fixture,
-    content, label: string,
-    definedCount: var int,
+template compareWithGit(
+    isolated, fixture, content, label: untyped, definedCount: untyped
 ) =
-  let path = fixture.file("cfg", content)
-  let expected = gitConfigFileValue(isolated, path)
-  let actual = parseGitConfig(content)
-  case expected.status
-  of 0:
-    inc definedCount
-    if actual.errorLine != 0 or actual.excludesFile != expected.value:
-      checkpoint label
-      checkpoint "config: " & escape(content)
-      check actual.errorLine == 0
-      check actual.excludesFile == expected.value
-  of 1:
-    if actual.errorLine != 0 or actual.excludesFile.isSome:
-      checkpoint label
-      checkpoint "config: " & escape(content)
-      check actual.errorLine == 0
-      check actual.excludesFile.isNone
-  of 128:
-    if actual.errorLine == 0:
-      checkpoint label & ": git rejected a config that we accepted"
-      checkpoint "config: " & escape(content)
-      check actual.errorLine > 0
-    elif expected.line > 0 and actual.errorLine != expected.line:
-      checkpoint label & ": line differs from git"
-      checkpoint "config: " & escape(content)
-      check actual.errorLine == expected.line
-  else:
-    checkpoint label & ": unexpected git exit " & $expected.status
-    check false
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    let path = fixture.file("cfg", content)
+    let expected = gitConfigFileValue(isolated, path)
+    let actual = parseGitConfig(content)
+    case expected.status
+    of 0:
+      inc definedCount
+      if actual.errorLine != 0 or actual.excludesFile != expected.value:
+        checkpoint label
+        checkpoint "config: " & escape(content)
+        check actual.errorLine == 0
+        check actual.excludesFile == expected.value
+    of 1:
+      if actual.errorLine != 0 or actual.excludesFile.isSome:
+        checkpoint label
+        checkpoint "config: " & escape(content)
+        check actual.errorLine == 0
+        check actual.excludesFile.isNone
+    of 128:
+      if actual.errorLine == 0:
+        checkpoint label & ": git rejected a config that we accepted"
+        checkpoint "config: " & escape(content)
+        check actual.errorLine > 0
+      elif expected.line > 0 and actual.errorLine != expected.line:
+        checkpoint label & ": line differs from git"
+        checkpoint "config: " & escape(content)
+        check actual.errorLine == expected.line
+    else:
+      checkpoint label & ": unexpected git exit " & $expected.status
+      check false
 
 const
   sectionPool = [
@@ -964,27 +964,30 @@ proc gitGlobalValue(isolated: IsolatedEnv): GitGlobalValue =
     doAssert res.output.endsWith('\0'), escape(res.output)
     result.value = some(res.output[0 ..< res.output.len - 1])
 
-proc checkGlobalValue(isolated: IsolatedEnv, xdgContent, homeContent, label: string) =
-  writeTo(isolated.xdgConfigHome / "git" / "config", xdgContent)
-  writeTo(isolated.home / ".gitconfig", homeContent)
-  let expected = gitGlobalValue(isolated)
-  let actual = globalIgnorePath(tableLookup(isolated.env))
-  if actual.diagnostics.len > 0:
-    checkpoint label & ": " & actual.diagnostics.join(" | ")
-    check actual.diagnostics.len == 0
-  case expected.status
-  of 0:
-    if gitSlashes(actual.path) != gitSlashes(expected.value):
-      checkpoint label & ": got " & $actual.path & ", git has " & $expected.value
-      check gitSlashes(actual.path) == gitSlashes(expected.value)
-  of 1:
-    let fallback = isolated.xdgConfigHome / "git" / "ignore"
-    if actual.path != some(fallback):
-      checkpoint label & ": got " & $actual.path
-      check actual.path == some(fallback)
-  else:
-    checkpoint label & ": unexpected git exit " & $expected.status
-    check false
+template checkGlobalValue(isolated, xdgContent, homeContent, label: untyped) =
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    writeTo(isolated.xdgConfigHome / "git" / "config", xdgContent)
+    writeTo(isolated.home / ".gitconfig", homeContent)
+    let expected = gitGlobalValue(isolated)
+    let actual = globalIgnorePath(tableLookup(isolated.env))
+    if actual.diagnostics.len > 0:
+      checkpoint label & ": " & actual.diagnostics.join(" | ")
+      check actual.diagnostics.len == 0
+    case expected.status
+    of 0:
+      if gitSlashes(actual.path) != gitSlashes(expected.value):
+        checkpoint label & ": got " & $actual.path & ", git has " & $expected.value
+        check gitSlashes(actual.path) == gitSlashes(expected.value)
+    of 1:
+      let fallback = isolated.xdgConfigHome / "git" / "ignore"
+      if actual.path != some(fallback):
+        checkpoint label & ": got " & $actual.path
+        check actual.path == some(fallback)
+    else:
+      checkpoint label & ": unexpected git exit " & $expected.status
+      check false
 
 suite "global ignore path versus git":
   test "fixed configs":

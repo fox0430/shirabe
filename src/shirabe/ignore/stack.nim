@@ -508,6 +508,25 @@ const
     ## its line, so a file of short lines is held to this rather than to the
     ## byte limit.
 
+when defined(shirabeTestHooks):
+  var runIgnoreBytesLimit* = 0
+    ## Test hook: lowers the walk's byte limit so a small tree reaches it.
+    ## Zero keeps the built-in limit.
+  var runIgnoreRulesLimit* = 0
+    ## Test hook: lowers the walk's rule limit, as `runIgnoreBytesLimit` does.
+
+proc ignoreBytesLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if runIgnoreBytesLimit > 0: runIgnoreBytesLimit else: maxRunIgnoreBytes
+  else:
+    maxRunIgnoreBytes
+
+proc ignoreRulesLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if runIgnoreRulesLimit > 0: runIgnoreRulesLimit else: maxRunIgnoreRules
+  else:
+    maxRunIgnoreRules
+
 proc charge(arena: ptr IgnoreArena, bytes, rules: int): bool =
   ## Counts an ignore file against the walk's limits, or tells that it does
   ## not fit. A shared arena never gives a level back, so its limits hold
@@ -517,7 +536,7 @@ proc charge(arena: ptr IgnoreArena, bytes, rules: int): bool =
     return true
   let totalBytes = fetchAdd(arena.ruleBytes, bytes) + bytes
   let totalRules = fetchAdd(arena.rulePatterns, rules) + rules
-  if totalBytes > maxRunIgnoreBytes or totalRules > maxRunIgnoreRules:
+  if totalBytes > ignoreBytesLimit() or totalRules > ignoreRulesLimit():
     discard fetchSub(arena.ruleBytes, bytes)
     discard fetchSub(arena.rulePatterns, rules)
     return false
@@ -549,7 +568,7 @@ proc loadRules(
     if arena == nil:
       high(int)
     else:
-      max(0, maxRunIgnoreRules - arena.rulePatterns.load())
+      max(0, ignoreRulesLimit() - arena.rulePatterns.load())
   var tooLongLines = 0
   let rules =
     parseIgnoreRulesAtMost(content.get, room, maxIgnoreLineBytes, tooLongLines)
@@ -557,8 +576,14 @@ proc loadRules(
     diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
       path & "'; " & $tooLongLines & " line(s) skipped"
   if rules.isNone or not charge(arena, content.get.len, rules.get.len):
-    diagnostics.add "ignore rules over the walk's limit (64 MiB or " & $maxRunIgnoreRules &
-      " rules in all): '" & path & "'; skipped"
+    let bytesLimit = ignoreBytesLimit()
+    let limitText =
+      if bytesLimit mod (1024 * 1024) == 0:
+        $(bytesLimit div (1024 * 1024)) & " MiB"
+      else:
+        $bytesLimit & " bytes"
+    diagnostics.add "ignore rules over the walk's limit (" & limitText & " or " &
+      $ignoreRulesLimit() & " rules in all): '" & path & "'; skipped"
     return none(IgnoreRules)
   if arena != nil:
     cost.bytes += content.get.len

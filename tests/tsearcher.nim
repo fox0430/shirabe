@@ -995,6 +995,27 @@ when defined(posix):
       check res.hits[0].text == "hit"
       check res.hits[1].line == 2
 
+    test "a stream line grows the read past its first chunk":
+      when defined(shirabeTestHooks):
+        # With four-byte reads, the first full read leaves the line open, so
+        # the stream doubles the read instead of asking for four bytes again.
+        let previous = testChunkSize
+        testChunkSize = 4
+        testReadCount = 0
+        testRecordReads = true
+        defer:
+          testChunkSize = previous
+          testRecordReads = false
+        let res = searchPipe(@["xxxx", "xxxx", "hit\n"], pause = 0)
+        check res.status == ssDone
+        check res.hits.len == 1
+        check res.hits[0].text == "xxxxxxxxhit"
+        check testReadCount >= 2
+        check testReadSizes[0] == 4
+        check testReadSizes[1] > testReadSizes[0]
+      else:
+        skip()
+
     test "a byte order mark cut across reads is still found":
       var res = searchPipe(@["\xEF", "\xBB", "\xBFhit\n"], pause = 50)
       check res.bom
