@@ -133,6 +133,8 @@ type
     state: WalkTeamState
     initializing: bool
     cancelled, failed: Atomic[bool] ## Read between entries without taking the team lock
+    undecidedReported: Atomic[bool]
+      ## A path the matchers ran out of work on was reported
     workers: int
     slotTaken: ptr UncheckedArray[bool] ## Deques that belong to a job
     deques: ptr UncheckedArray[Deque[WalkTask]]
@@ -484,18 +486,58 @@ proc entryPath(relDir: string, entry: Entry): string =
 proc entryHidden(opts: WalkOptions, entry: Entry): bool =
   not opts.hidden and (entry.hidden or hiddenName(entry.name))
 
+proc reportUndecided(
+    reported: ptr Atomic[bool],
+    path: string,
+    globs: bool,
+    diagnostics: var seq[string],
+    warn: IgnoreWarning,
+) =
+  ## Tells of the first path of a walk that its globs or ignore rules ran out
+  ## of matcher work on; the message goes to `warn`, or to `diagnostics`
+  ## without one.
+  if reported[].exchange(true):
+    return
+  let outcome =
+    if globs:
+      "glob matching ran out of work for '" & path &
+        "'; it is left to the ignore files and the hidden flag"
+    else:
+      "ignore rule matching ran out of work for '" & path &
+        "'; it is treated as matching no ignore rule"
+  let message = outcome & " (later such paths are not reported)"
+  if warn == nil:
+    diagnostics.add message
+  else:
+    warn(message)
+
 proc skipEntry(
-    stack: ptr IgnoreStack, overrides: Overrides, relPath: string, isDir, hidden: bool
+    stack: ptr IgnoreStack,
+    overrides: Overrides,
+    root, relPath: string,
+    isDir, hidden: bool,
+    reported: ptr Atomic[bool],
+    diagnostics: var seq[string],
+    warn: IgnoreWarning,
 ): bool =
   ## Applies the walk's globs first, then the ignore files and the hidden
-  ## flag, as rg applies `--glob`.
+  ## flag, as rg applies `--glob`. A path the globs run out of matcher work
+  ## on is left to the ignore files, and one those run out of work on to the
+  ## hidden flag, so such a directory is entered; the first such path of the
+  ## walk is reported.
   case overrides.match(relPath, isDir)
   of imIgnored:
-    true
+    return true
   of imWhitelisted:
-    false
+    return false
+  of imUndecided:
+    reportUndecided(reported, root / relPath, true, diagnostics, warn)
   of imNone:
-    shouldSkipPtr(stack, relPath, isDir, hidden)
+    discard
+  var undecided = false
+  result = shouldSkipPtr(stack, relPath, isDir, hidden, undecided)
+  if undecided:
+    reportUndecided(reported, root / relPath, false, diagnostics, warn)
 
 proc visitFile(
     stack: var IgnoreStack,
@@ -503,12 +545,25 @@ proc visitFile(
     overrides: Overrides,
     visit: WalkVisitor,
     visitBatch: WalkBatchVisitor,
-    relDir: string,
+    root, relDir: string,
     entry: Entry,
     batch: var seq[string],
+    reported: ptr Atomic[bool],
+    diagnostics: var seq[string],
+    warn: IgnoreWarning,
 ): WalkStatus {.gcsafe.} =
   let relPath = entryPath(relDir, entry)
-  if skipEntry(addr stack, overrides, relPath, false, entryHidden(opts, entry)):
+  if skipEntry(
+    addr stack,
+    overrides,
+    root,
+    relPath,
+    false,
+    entryHidden(opts, entry),
+    reported,
+    diagnostics,
+    warn,
+  ):
     return wsDone
   if visitBatch != nil:
     batch.add relPath
@@ -536,8 +591,9 @@ proc enterDirectory(
     stop: WalkSignal,
     diagnostics: var seq[string],
     warn: IgnoreWarning,
+    reported: ptr Atomic[bool],
     root: RootDirHandle,
-    absDir, relDir: string,
+    rootPath, absDir, relDir: string,
     frames: var seq[DirFrame],
 ): WalkStatus {.gcsafe.} =
   ## Opens a directory, pushes its ignore files and adds its frame to
@@ -577,8 +633,10 @@ proc enterDirectory(
         let status = flushBatch(visitBatch, relDir, batch)
         if status != wsDone:
           return status
-      let status =
-        visitFile(stack, opts, overrides, visit, visitBatch, relDir, entry, batch)
+      let status = visitFile(
+        stack, opts, overrides, visit, visitBatch, rootPath, relDir, entry, batch,
+        reported, diagnostics, warn,
+      )
       if status != wsDone:
         return status
   closeEntries(opened)
@@ -600,6 +658,8 @@ proc walkDirectory(
 ): WalkStatus {.gcsafe.} =
   ## Walks `absDir` depth-first with an explicit stack of directories.
   var frames: seq[DirFrame]
+  var reported: Atomic[bool]
+  let rootPath = absDir
 
   template reportGathered() =
     # A tree of unreadable directories visits no file, so what it gathered
@@ -615,8 +675,20 @@ proc walkDirectory(
       reportGathered()
 
   result = enterDirectory(
-    stack, opts, overrides, visit, visitBatch, stop, diagnostics, warn, root, absDir,
-    relDir, frames,
+    stack,
+    opts,
+    overrides,
+    visit,
+    visitBatch,
+    stop,
+    diagnostics,
+    warn,
+    addr reported,
+    root,
+    rootPath,
+    absDir,
+    relDir,
+    frames,
   )
   while result == wsDone and frames.len > 0:
     let top = frames.high
@@ -634,7 +706,17 @@ proc walkDirectory(
       if result != wsDone:
         break
       let relPath = entryPath(frames[top].relDir, entry)
-      if skipEntry(addr stack, overrides, relPath, true, entryHidden(opts, entry)):
+      if skipEntry(
+        addr stack,
+        overrides,
+        rootPath,
+        relPath,
+        true,
+        entryHidden(opts, entry),
+        addr reported,
+        diagnostics,
+        warn,
+      ):
         continue
       result = enterDirectory(
         stack,
@@ -645,7 +727,9 @@ proc walkDirectory(
         stop,
         diagnostics,
         warn,
+        addr reported,
         root,
+        rootPath,
         frames[top].absDir / entry.name,
         relPath,
         frames,
@@ -666,9 +750,13 @@ proc walkDirectory(
         overrides,
         visit,
         visitBatch,
+        rootPath,
         frames[top].relDir,
         entry,
         frames[top].batch,
+        addr reported,
+        diagnostics,
+        warn,
       )
   while frames.len > 0:
     leave()
@@ -1122,11 +1210,31 @@ proc processWalkTask(
     let hidden = not s.opts.hidden and (entry.hidden or hiddenName(entry.name))
     case entry.kind
     of ekDirectory:
-      if skipEntry(addr stack, s.overrides, relPath, true, hidden):
+      if skipEntry(
+        addr stack,
+        s.overrides,
+        s.root,
+        relPath,
+        true,
+        hidden,
+        addr s.undecidedReported,
+        diagnostics,
+        warn,
+      ):
         continue
       children.add WalkTask(relDir: relPath, stack: stack)
     of ekFile:
-      if skipEntry(addr stack, s.overrides, relPath, false, hidden):
+      if skipEntry(
+        addr stack,
+        s.overrides,
+        s.root,
+        relPath,
+        false,
+        hidden,
+        addr s.undecidedReported,
+        diagnostics,
+        warn,
+      ):
         continue
       if s.queueFiles:
         files.add relPath

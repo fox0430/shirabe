@@ -1,4 +1,4 @@
-import std/[options, strutils, unittest]
+import std/[options, strutils, unicode, unittest]
 import shirabe/ignore/[glob, globset, override]
 
 proc parseOk(line: string): IgnorePattern =
@@ -103,6 +103,50 @@ suite "ignore pattern parsing":
     let patterns = parseIgnoreFile("\xEF\xBB\xBF# comment\n\xEF\xBB\xBFb\n")
     check patterns.len == 1
     check patterns[0].text == "\xEF\xBB\xBFb"
+
+  test "a line cap counts the line as the parser reads it":
+    var tooLong = 0
+    let crlf =
+      parseIgnoreRulesAtMost("x".repeat(4096) & "\r\n", high(int), 4096, tooLong)
+    check crlf.isSome
+    check crlf.get.len == 1
+    check tooLong == 0
+    tooLong = 0
+    let nul = parseIgnoreRulesAtMost(
+      "*.log\0" & "x".repeat(5000) & "\n", high(int), 4096, tooLong
+    )
+    check nul.isSome
+    check nul.get.len == 1
+    check tooLong == 0
+    tooLong = 0
+    discard parseIgnoreRulesAtMost("x".repeat(4097) & "\r\n", high(int), 4096, tooLong)
+    check tooLong == 1
+
+  test "a line cap leaves out comments and the trailing spaces git drops":
+    var tooLong = 0
+    let comment = parseIgnoreRulesAtMost(
+      "#" & "x".repeat(5000) & "\n*.log\n", high(int), 4096, tooLong
+    )
+    check comment.isSome
+    check comment.get.len == 1
+    check tooLong == 0
+    let spaces =
+      parseIgnoreRulesAtMost("foo" & " ".repeat(5000) & "\n", high(int), 4096, tooLong)
+    check spaces.isSome
+    check spaces.get.len == 1
+    check spaces.get.patterns[0].text == "foo"
+    check tooLong == 0
+    # An escaped space stays in the pattern, so it counts.
+    discard parseIgnoreRulesAtMost(
+      "x".repeat(4095) & "\\" & " ".repeat(10) & "\n", high(int), 4096, tooLong
+    )
+    check tooLong == 1
+    let escapedSlash = parseIgnoreRulesAtMost(
+      "x".repeat(4094) & "\\\\" & " ".repeat(10) & "\n", high(int), 4096, tooLong
+    )
+    check escapedSlash.isSome
+    check escapedSlash.get.len == 1
+    check tooLong == 0
 
   test "invalid UTF-8 keeps the following lines":
     let patterns = parseIgnoreFile("\xFF\xFE*\nok.txt\n")
@@ -255,6 +299,71 @@ suite "ignore pattern matching":
       check not matchLine("docs/**", "build/" & repeat('x', 400))
       check bytesWalked < 4
 
+    test "a match past the work limit does not run":
+      let pattern = parseOk("*" & repeat('a', 100))
+      let path = repeat('a', 100)
+      check matches(pattern, path, false)
+      matchWorkLimit = 1_000
+      try:
+        check not matches(pattern, path, false)
+        check not wildmatch("*" & path, path)
+      finally:
+        matchWorkLimit = 0
+
+    test "a path past the work budget is left undecided":
+      # `x*` matches, but the rules after it, which are tried first, use up
+      # the budget, so its verdict is not taken as the last match.
+      let rules = parseIgnoreRules("x*\n" & "!x*y\n".repeat(100))
+      check rules.match("xxx", false) == imIgnored
+      pathWorkLimit = 50
+      try:
+        check rules.match("xxx", false) == imUndecided
+      finally:
+        pathWorkLimit = 0
+
+    test "the last matching rule decides a path within a small budget":
+      let rules = parseIgnoreRules("x*\n".repeat(100) & "!xxx\n")
+      pathWorkLimit = 10
+      try:
+        check rules.match("xxx", false) == imWhitelisted
+      finally:
+        pathWorkLimit = 0
+
+  test "a match may use the whole of its budget":
+    let pattern = parseOk("abc")
+    var work = 3
+    check matchWithin(pattern, "abc", false, work) == mvYes
+    check work == 0
+    work = 2
+    check matchWithin(pattern, "abc", false, work) == mvOutOfWork
+
+  test "a literal of another length costs one step":
+    let rules = parseIgnoreRules("abcdefgh\n".repeat(1000))
+    var work = 1001
+    check rules.match("x", false, work) == imNone
+    check work == 1
+
+  test "a literal is compared whatever the path length":
+    # Past the matcher's pattern x path limit, which a compare does not need.
+    let path = repeat("d/", 4500) & "f"
+    let pattern = parseOk("/" & path)
+    check pattern.literal
+    check matches(pattern, path, false)
+    check wildmatch(path, path)
+
+  test "a wildcard pattern is charged for the work it does":
+    # The tail check turns the pattern down before the matcher runs.
+    let pattern = parseOk("/**/" & repeat('x', 30) & "/*.o")
+    let path = repeat("d/", 500) & "f.c"
+    var work = 1000
+    check matchWithin(pattern, path, false, work) == mvNo
+    check work > 1000 - 100
+
+  test "a pattern over the matcher length cap never matches":
+    let pattern = parseOk('x'.repeat(31) & '*'.repeat((1 shl 20) + 1 - 31))
+    check pattern.text.len == (1 shl 20) + 1
+    check not matches(pattern, 'x'.repeat(31), false)
+
   test "**/ can skip its slash":
     check wildmatch("**/", "")
     check wildmatch("***/", "")
@@ -381,6 +490,69 @@ suite "walk globs":
     expect GlobError:
       discard parseOverrides(["{" & "x".repeat(100_000) & ",y}" & "{a,b}".repeat(12)])
     check parseOverrides(["{a,b}".repeat(4) & "x".repeat(1000)]).len == 16
+
+  test "a glob pattern over the length cap is refused":
+    expect GlobError:
+      discard parseOverrides([repeat('x', 4 * 1024 + 1)])
+    check parseOverrides([repeat('x', 4 * 1024)]).len == 1
+
+  test "globs whose texts together pass the cap are refused":
+    var globs: seq[string]
+    for _ in 0 .. 1024:
+      globs.add repeat('x', 4 * 1024)
+    expect GlobError:
+      discard parseOverrides(globs)
+
+  test "globs whose patterns together pass the count cap are refused":
+    expect GlobError:
+      discard parseOverrides(["{a,b}".repeat(16), "x"])
+    check parseOverrides(["{a,b}".repeat(16)]).len == 65536
+
+  when defined(shirabeTestHooks):
+    test "a trie over the node cap is refused":
+      globTrieNodeLimit = 1_000
+      try:
+        expect GlobError:
+          discard parseOverrides(["{a,b}".repeat(10) & "x"])
+      finally:
+        globTrieNodeLimit = 0
+      check parseOverrides(["{a,b}".repeat(10) & "x"]).len == 1024
+
+    test "a glob path past the work budget is left undecided":
+      let overrides = parseOverrides(["{a,b}".repeat(10)])
+      check overrides.match("ababababab", false) == imWhitelisted
+      globWorkLimit = 10
+      try:
+        # Not ignored as matching no include glob: the ignore files decide.
+        check overrides.match("ababababab", false) == imUndecided
+      finally:
+        globWorkLimit = 0
+
+    test "a glob match may use the whole of its budget":
+      # The trie has nine children at its root. Matching `i` takes ten steps
+      # to close the root (its state and each child), ten more on the byte,
+      # and one to close the node reached: twenty-one in all.
+      let trie = parseOverrides(["{a,b,c,d,e,f,g,h,i}"])
+      let listed = parseOverrides(["abc"])
+      try:
+        globWorkLimit = 21
+        check trie.match("i", false) == imWhitelisted
+        globWorkLimit = 20
+        check trie.match("i", false) == imUndecided
+        globWorkLimit = 3
+        check listed.match("abc", false) == imWhitelisted
+        globWorkLimit = 2
+        check listed.match("abc", false) == imUndecided
+      finally:
+        globWorkLimit = 0
+
+  test "a long glob in an error is cut between characters":
+    try:
+      discard parseOverrides(["\u3042".repeat(100) & "["])
+      check false
+    except GlobError as error:
+      check "..." in error.msg
+      check validateUtf8(error.msg) == -1
 
   test "a glob keeps a trailing CR and a NUL, as in rg":
     let cr = parseOverrides(["tb\r"])

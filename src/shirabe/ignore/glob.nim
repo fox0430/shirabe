@@ -10,6 +10,15 @@ type
     negated*: bool ## `!` prefix: the pattern re-includes matching entries
     dirOnly*: bool ## Trailing `/`: the pattern matches directories only
     anchored*: bool ## Has a `/`: relative to the ignore file's directory
+    literal*: bool
+      ## `text` holds no wildcard or escape, so a match is a plain compare.
+      ## The parser and `withText` keep it in step with `text`; left false,
+      ## the pattern goes through the matcher, which gives the same verdict.
+
+  MatchVerdict* = enum
+    mvNo ## The pattern does not match
+    mvYes ## The pattern matches
+    mvOutOfWork ## The path's matcher work ran out before the pattern was decided
 
   ClassResult = object
     valid: bool
@@ -340,17 +349,19 @@ proc suffixMatches(
       return true
   checkTail(pattern, e, text, tstart) != tvNo
 
-proc closeEps[T](pattern: string, s: var T) =
+proc closeEps[T](pattern: string, s: var T, work: var int) =
   ## Adds the states reachable without consuming input. A star enters its
   ## consuming state explicitly, so `**/` skips a segment only before it has
-  ## consumed anything.
+  ## consumed anything. Each state visited takes a step of `work`.
   let plen = pattern.len
   var m = nextBit(s, plen + 1)
   while m >= 0:
+    dec work
     setBit(s, starEnd(pattern, m - (plen + 1)))
     m = nextBit(s, m + 1)
   var p = nextBit(s, 0)
   while p >= 0 and p < plen:
+    dec work
     if pattern[p] == '*':
       let e = starEnd(pattern, p)
       setBit(s, e)
@@ -358,16 +369,25 @@ proc closeEps[T](pattern: string, s: var T) =
         setBit(s, e + 1)
     p = nextBit(s, p + 1)
 
-proc runNfa[T](pattern: string, text: string, tstart: int, cur, nxt: var T): bool =
+proc runNfa[T](
+    pattern: string, text: string, tstart: int, cur, nxt: var T, work: var int
+): MatchVerdict =
   ## Propagates the matcher states one text byte at a time. The work is bounded
   ## by the product of the pattern and text lengths and no recursion is used, so
   ## long `**/` chains neither exhaust the stack nor backtrack exponentially.
+  ## Each byte is charged to `work` for the words of the state set, each state
+  ## it advances or closes over and the bracket expressions those states
+  ## read. Once `work` runs out before a byte, the match is left undecided.
   let plen = pattern.len
-  closeEps(pattern, cur)
+  let words = (2 * plen + 1 + 63) shr 6
+  closeEps(pattern, cur, work)
 
   for i in tstart ..< text.len:
     when defined(shirabeTestHooks):
       inc bytesWalked
+    if work <= 0:
+      return mvOutOfWork
+    work -= words
     let c = text[i]
     clear(nxt)
     var p = nextBit(cur, 0)
@@ -375,6 +395,7 @@ proc runNfa[T](pattern: string, text: string, tstart: int, cur, nxt: var T): boo
       # No state is left, so no later byte can bring a match back.
       break
     while p >= 0 and p < plen:
+      dec work
       case pattern[p]
       of '*':
         if starCrossesSlash(pattern, p) or c != '/':
@@ -387,6 +408,7 @@ proc runNfa[T](pattern: string, text: string, tstart: int, cur, nxt: var T): boo
           setBit(nxt, p + 1)
       of '[':
         let cls = matchClass(pattern, p, c)
+        work -= (if cls.valid: cls.next else: plen) - p
         if cls.valid and cls.matched:
           setBit(nxt, cls.next)
       else:
@@ -395,14 +417,15 @@ proc runNfa[T](pattern: string, text: string, tstart: int, cur, nxt: var T): boo
       p = nextBit(cur, p + 1)
     var m = nextBit(cur, plen + 1)
     while m >= 0:
+      dec work
       let star = m - (plen + 1)
       if starCrossesSlash(pattern, star) or c != '/':
         setBit(nxt, m)
       m = nextBit(cur, m + 1)
     swap(cur, nxt)
-    closeEps(pattern, cur)
+    closeEps(pattern, cur, work)
 
-  result = bitSet(cur, plen)
+  if bitSet(cur, plen): mvYes else: mvNo
 
 proc collapseStarRuns(pattern: string): string =
   ## Copies `pattern`, replacing runs of more than two stars by `**`. A run
@@ -436,12 +459,43 @@ proc collapseStarRuns(pattern: string): string =
       result.add pattern[i]
       inc i
 
-proc matchNfa(pattern: string, pstart: int, text: string, tstart: int): bool =
+const
+  maxMatchPatternBytes = 1 shl 20
+    ## Longest wildcard pattern the matcher reads. A longer one never
+    ## matches; an ignore line this long is dropped before it is parsed.
+  maxMatchWork = 32 * 1024 * 1024
+    ## Most pattern-byte x text-byte steps one wildcard match may take. A
+    ## pair past this never matches, so a hostile pattern cannot hold a
+    ## walker. A literal pattern is a plain compare and has no such limit.
+
+when defined(shirabeTestHooks):
+  var matchWorkLimit* {.threadvar.}: int
+    ## Lowers `maxMatchWork` for tests; zero keeps the built-in limit.
+
+proc matchLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if matchWorkLimit > 0: matchWorkLimit else: maxMatchWork
+  else:
+    maxMatchWork
+
+proc overMatchBudget(patternLen, textLen: int): bool {.inline.} =
+  ## True when matching a pattern of `patternLen` bytes against `textLen`
+  ## bytes would read more than the matcher allows.
+  if patternLen > maxMatchPatternBytes:
+    return true
+  let text = if textLen > 0: textLen else: 1
+  patternLen > matchLimit() div text
+
+proc matchNfa(
+    pattern: string, pstart: int, text: string, tstart: int, work: var int
+): MatchVerdict =
   if pstart >= pattern.len:
-    return tstart >= text.len
+    return if tstart >= text.len: mvYes else: mvNo
+  if overMatchBudget(pattern.len - pstart, text.len - tstart):
+    return mvNo
   var longStarRun = false
   if not suffixMatches(pattern, pstart, text, tstart, longStarRun):
-    return false
+    return mvNo
   let pat =
     if longStarRun:
       collapseStarRuns(pattern)
@@ -452,14 +506,14 @@ proc matchNfa(pattern: string, pstart: int, text: string, tstart: int): bool =
     # Patterns this short fit their whole state set in one machine word.
     var cur = 1'u64 shl pstart
     var nxt: uint64
-    result = runNfa(pat, text, tstart, cur, nxt)
+    result = runNfa(pat, text, tstart, cur, nxt, work)
   else:
     let nwords = ((2 * plen + 1) + 63) shr 6
     var cur, nxt: StateSet
     initSet(cur, nwords)
     initSet(nxt, nwords)
     setBit(cur, pstart)
-    result = runNfa(pat, text, tstart, cur, nxt)
+    result = runNfa(pat, text, tstart, cur, nxt, work)
 
 proc hasWildcard(pattern: string): bool =
   for ch in pattern:
@@ -469,11 +523,11 @@ proc hasWildcard(pattern: string): bool =
 proc wildmatch*(pattern, text: string): bool =
   ## Matches an ignore pattern against a slash-separated path. `*`, `?`, and
   ## bracket expressions do not cross `/`; `**` at a component boundary does.
-  result =
-    if not hasWildcard(pattern):
-      pattern == text
-    else:
-      matchNfa(pattern, 0, text, 0)
+  ## A wildcard pattern past the matcher's work limit does not match.
+  if not hasWildcard(pattern):
+    return pattern == text
+  var work = high(int)
+  matchNfa(pattern, 0, text, 0, work) == mvYes
 
 proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   ## Parses `line[0 ..< stop]` as one pattern line. A glob also drops the
@@ -533,11 +587,23 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
       anchored = true
       break
 
+  let text = line[start ..< stop]
   result = some(
     IgnorePattern(
-      text: line[start ..< stop], negated: negated, dirOnly: dirOnly, anchored: anchored
+      text: text,
+      negated: negated,
+      dirOnly: dirOnly,
+      anchored: anchored,
+      literal: not hasWildcard(text),
     )
   )
+
+proc withText*(pattern: IgnorePattern, text: string): IgnorePattern =
+  ## A copy of `pattern` that matches `text` instead, with the same `!`,
+  ## trailing `/` and anchoring.
+  result = pattern
+  result.text = text
+  result.literal = not hasWildcard(text)
 
 proc parseIgnoreLine*(line: string): Option[IgnorePattern] =
   ## Parses one ignore file line without its newline. Returns none for blank
@@ -556,13 +622,38 @@ proc parseGlobLine*(glob: string): Option[IgnorePattern] =
   ## keeping a trailing CR and any NUL, which rg reads as part of the glob.
   parseLine(glob, glob.len, isGlob = true)
 
+proc cappedBytes(content: string, start, len: int): int =
+  ## Bytes of the line `content[start ..< start + len]` that count against
+  ## the line cap: none for a comment, and not the trailing spaces the
+  ## parser drops.
+  if len == 0 or content[start] == '#':
+    return 0
+  result = len
+  while result > 0 and content[start + result - 1] == ' ':
+    dec result
+  if result < len:
+    var slashes = 0
+    while slashes < result and content[start + result - 1 - slashes] == '\\':
+      inc slashes
+    if slashes mod 2 == 1:
+      # The last backslash escapes the first trailing space.
+      inc result
+
 proc parseIgnoreFileAtMost*(
-    content: string, limit: int, patterns: var seq[IgnorePattern]
+    content: string,
+    limit: int,
+    patterns: var seq[IgnorePattern],
+    maxLineBytes: int,
+    tooLongLines: var int,
 ): bool =
   ## Parses the bytes of an ignore file into an empty `patterns`. A UTF-8 BOM
   ## at the very start is skipped, and bytes that are not valid UTF-8 are
   ## kept as they are. Returns false, with the parse stopped, once the file
-  ## holds more than `limit` patterns.
+  ## holds more than `limit` patterns. A line longer than `maxLineBytes`,
+  ## counted up to a NUL and without a trailing CR or the trailing spaces the
+  ## parser drops, is skipped and counted in `tooLongLines`. A comment is
+  ## never counted as too long.
+  tooLongLines = 0
   var start = 0
   if content.len >= 3 and content[0] == '\xEF' and content[1] == '\xBB' and
       content[2] == '\xBF':
@@ -573,26 +664,56 @@ proc parseIgnoreFileAtMost*(
     var lineEnd = i
     while lineEnd < content.len and content[lineEnd] != '\n':
       inc lineEnd
-    let parsed = parseIgnoreLine(content[i ..< lineEnd])
-    if parsed.isSome:
-      if patterns.len >= limit:
-        return false
-      patterns.add parsed.get
+    # A trailing CR and the bytes after a NUL are not part of the line
+    # `parseIgnoreLine` reads, and a comment or the trailing spaces it drops
+    # make no pattern, so the cap does not count them.
+    var lineLen = lineEnd - i
+    if lineLen > 0 and content[lineEnd - 1] == '\r':
+      dec lineLen
+    if lineEnd > i:
+      let nul = content.find('\0', i, lineEnd - 1)
+      if nul >= 0 and nul - i < lineLen:
+        lineLen = nul - i
+    if lineLen > maxLineBytes and cappedBytes(content, i, lineLen) > maxLineBytes:
+      inc tooLongLines
+    else:
+      let parsed = parseIgnoreLine(content[i ..< lineEnd])
+      if parsed.isSome:
+        if patterns.len >= limit:
+          return false
+        patterns.add parsed.get
     i = lineEnd + 1
   true
+
+proc parseIgnoreFileAtMost*(
+    content: string, limit: int, patterns: var seq[IgnorePattern]
+): bool =
+  ## Parses the bytes of an ignore file into an empty `patterns`, as the
+  ## line-limited overload does without a line limit.
+  var tooLongLines = 0
+  parseIgnoreFileAtMost(content, limit, patterns, high(int), tooLongLines)
 
 proc parseIgnoreFile*(content: string): seq[IgnorePattern] =
   ## Parses the bytes of an ignore file, as `parseIgnoreFileAtMost` does
   ## without a limit.
   discard parseIgnoreFileAtMost(content, high(int), result)
 
-proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
+proc matchWithin*(
+    pattern: IgnorePattern, path: string, isDir: bool, work: var int
+): MatchVerdict =
   ## Matches against a slash-separated path relative to the directory of the
-  ## ignore file. A pattern without `/` matches the last component only.
+  ## ignore file. A pattern without `/` matches the last component only. A
+  ## wildcard pattern and path beyond the matcher's work limit do not match.
+  ## The steps the match takes are charged to `work`, the path's remaining
+  ## matcher work: one to turn down a literal of another length, the pattern
+  ## once for a compare or for the checks before the matcher, and then the
+  ## matcher's steps. Once `work` runs out before the pattern is decided, the
+  ## verdict is `mvOutOfWork`. A decided match may leave `work` below zero by
+  ## the last byte it read.
   if pattern.text.len == 0:
-    return false
+    return mvNo
   if pattern.dirOnly and not isDir:
-    return false
+    return mvNo
 
   var pstart = 0
   var tstart = 0
@@ -600,7 +721,7 @@ proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
     if pattern.text[0] == '/':
       pstart = 1
     if pstart >= pattern.text.len:
-      return false
+      return mvNo
   else:
     var i = path.len - 1
     while i >= 0:
@@ -609,11 +730,36 @@ proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
         break
       dec i
 
-  if not hasWildcard(pattern.text):
-    if path.len - tstart != pattern.text.len - pstart:
-      return false
+  if work <= 0:
+    return mvOutOfWork
+  let plen = pattern.text.len - pstart
+  if pattern.literal:
+    # A plain compare reads no more than the pattern, so the matcher's
+    # pattern x path limit does not apply.
+    if path.len - tstart != plen:
+      dec work
+      return mvNo
+    if plen > work:
+      work = 0
+      return mvOutOfWork
+    work -= plen
     for i in pstart ..< pattern.text.len:
       if path[tstart + i - pstart] != pattern.text[i]:
-        return false
-    return true
-  result = matchNfa(pattern.text, pstart, path, tstart)
+        return mvNo
+    return mvYes
+
+  if overMatchBudget(plen, path.len - tstart):
+    dec work
+    return mvNo
+  # The checks before the matcher read the pattern once.
+  if plen > work:
+    work = 0
+    return mvOutOfWork
+  work -= plen
+  matchNfa(pattern.text, pstart, path, tstart, work)
+
+proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
+  ## As `matchWithin`, without a path budget; the per-pattern limit still
+  ## applies.
+  var work = high(int)
+  matchWithin(pattern, path, isDir, work) == mvYes
