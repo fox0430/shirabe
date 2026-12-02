@@ -3,6 +3,27 @@
 import std/[bitops, options, strutils]
 
 type
+  TailCheck = object ## A literal tail of a pattern, which must end any text it matches.
+    at: int ## Where the tail starts; -1 when it holds a wildcard and proves nothing
+    bytes: int ## Its length once its escapes are read
+    never: bool ## It ends in a lone backslash, so it ends no text
+
+  Prefilter = object
+    ## What the checks before the matcher need to know of a pattern, found
+    ## once when it is parsed instead of for every path.
+    ready: bool ## Filled in; a pattern built by hand finds it per match
+    never: bool ## An invalid bracket expression: the pattern matches nothing
+    longStarRun: bool ## Some run of stars is wider than the matcher reads
+    hasStar: bool
+    tail: TailCheck ## The tail after the last run of stars
+    slashTail: bool ## That run is a `**/`, which may also skip its slash
+    skipTail: TailCheck ## The tail after that slash
+
+  PatternShape = enum
+    psMatcher ## Goes through the matcher
+    psSuffix ## `*` and then a plain tail, matched against the last component
+    psPrefix ## A plain head and then `*`, matched against the last component
+
   IgnorePattern* = object
     ## One parsed ignore rule. It holds no references, so walkers can share
     ## it read-only between threads.
@@ -14,6 +35,11 @@ type
       ## `text` holds no wildcard or escape, so a match is a plain compare.
       ## The parser and `withText` keep it in step with `text`; left false,
       ## the pattern goes through the matcher, which gives the same verdict.
+    shape: PatternShape
+      ## Set with `literal`. A `*.o` or `build*` without `/` matches one
+      ## component, which a compare decides; left `psMatcher`, the matcher
+      ## gives the same verdict.
+    prefilter: Prefilter ## Set with `literal`
 
   MatchVerdict* = enum
     mvNo ## The pattern does not match
@@ -279,26 +305,35 @@ type TailVerdict = enum
   tvNo
   tvYes
 
-proc checkTail(pattern: string, at: int, text: string, tstart: int): TailVerdict =
-  ## Whether the literal pattern tail starting at `at` ends the text.
-  var n = 0
+proc tailAt(pattern: string, at: int): TailCheck =
+  ## Reads the pattern tail starting at `at`.
+  result.at = at
   var p = at
   while p < pattern.len:
     case pattern[p]
     of '\\':
       if p + 1 >= pattern.len:
-        return tvNo
-      inc n
+        return TailCheck(at: -1, never: true)
+      inc result.bytes
       p += 2
     of '?', '*', '[':
-      return tvUnknown
+      return TailCheck(at: -1)
     else:
-      inc n
+      inc result.bytes
       inc p
-  if text.len - n < tstart:
+
+proc endsText(
+    pattern: string, tail: TailCheck, text: string, tstart: int
+): TailVerdict =
+  ## Whether a literal pattern tail ends the text.
+  if tail.never:
     return tvNo
-  var t = text.len - n
-  p = at
+  if tail.at < 0:
+    return tvUnknown
+  if text.len - tail.bytes < tstart:
+    return tvNo
+  var t = text.len - tail.bytes
+  var p = tail.at
   while p < pattern.len:
     var c = pattern[p]
     if c == '\\':
@@ -310,13 +345,10 @@ proc checkTail(pattern: string, at: int, text: string, tstart: int): TailVerdict
     inc t
   tvYes
 
-proc suffixMatches(
-    pattern: string, start: int, text: string, tstart: int, longStarRun: var bool
-): bool =
-  ## False when the literal tail after the last `*` cannot end the text. A
-  ## pattern without stars, or with a wildcard in the tail, is left to the
-  ## matcher. A `**/` may also skip its slash, so that tail is tried too.
-  ## Sets `longStarRun` when some run of stars is wider than `StarRunLimit`.
+proc prefilterOf(pattern: string, start: int): Prefilter =
+  ## Finds the last run of stars and the tails after it, and whether a
+  ## bracket expression is invalid, scanning from `start`.
+  result.ready = true
   var star = -1
   var p = start
   while p < pattern.len:
@@ -326,28 +358,71 @@ proc suffixMatches(
     of '[':
       let cls = matchClass(pattern, p, '\0')
       if not cls.valid:
-        return false
+        result.never = true
+        return
       p = cls.next
     of '*':
       star = p
       p = starEnd(pattern, p)
       if p - star > StarRunLimit:
-        longStarRun = true
+        result.longStarRun = true
     else:
       inc p
   if star < 0:
-    return true
+    return
+  result.hasStar = true
   let e = starEnd(pattern, star)
+  result.tail = tailAt(pattern, e)
   if e < pattern.len and pattern[e] == '/' and
       isStarStarAtSegmentBoundary(pattern, star, e):
-    case checkTail(pattern, e + 1, text, tstart)
+    result.slashTail = true
+    result.skipTail = tailAt(pattern, e + 1)
+
+proc suffixMatches(
+    pattern: string, filter: Prefilter, text: string, tstart: int
+): bool =
+  ## False when the literal tail after the last `*` cannot end the text. A
+  ## pattern without stars, or with a wildcard in the tail, is left to the
+  ## matcher. A `**/` may also skip its slash, so that tail is tried too.
+  if filter.never:
+    return false
+  if not filter.hasStar:
+    return true
+  if filter.slashTail:
+    case endsText(pattern, filter.skipTail, text, tstart)
     of tvYes:
       return true
     of tvNo:
-      return checkTail(pattern, e, text, tstart) != tvNo
+      return endsText(pattern, filter.tail, text, tstart) != tvNo
     of tvUnknown:
       return true
-  checkTail(pattern, e, text, tstart) != tvNo
+  endsText(pattern, filter.tail, text, tstart) != tvNo
+
+proc headStarts(pattern: string, start: int, text: string, tstart: int): TailVerdict =
+  ## Compares the plain bytes before the first wildcard with the start of the
+  ## text. Most anchored patterns name a directory first, so most paths are
+  ## turned down here without the matcher. A pattern with no wildcard at all
+  ## is decided: `tvYes` when it is the whole text.
+  var p = start
+  var t = tstart
+  while p < pattern.len:
+    var c = pattern[p]
+    case c
+    of '*', '?', '[':
+      return tvUnknown
+    of '\\':
+      if p + 1 >= pattern.len:
+        # A lone backslash at the end matches nothing.
+        return tvNo
+      inc p
+      c = pattern[p]
+    else:
+      discard
+    if t >= text.len or text[t] != c:
+      return tvNo
+    inc p
+    inc t
+  if t == text.len: tvYes else: tvNo
 
 proc closeEps[T](pattern: string, s: var T, work: var int) =
   ## Adds the states reachable without consuming input. A star enters its
@@ -487,17 +562,29 @@ proc overMatchBudget(patternLen, textLen: int): bool {.inline.} =
   patternLen > matchLimit() div text
 
 proc matchNfa(
-    pattern: string, pstart: int, text: string, tstart: int, work: var int
+    pattern: string,
+    pstart: int,
+    text: string,
+    tstart: int,
+    work: var int,
+    filter: Prefilter,
 ): MatchVerdict =
+  ## `filter` is `prefilterOf(pattern, pstart)`.
   if pstart >= pattern.len:
     return if tstart >= text.len: mvYes else: mvNo
   if overMatchBudget(pattern.len - pstart, text.len - tstart):
     return mvNo
-  var longStarRun = false
-  if not suffixMatches(pattern, pstart, text, tstart, longStarRun):
+  case headStarts(pattern, pstart, text, tstart)
+  of tvNo:
+    return mvNo
+  of tvYes:
+    return mvYes
+  of tvUnknown:
+    discard
+  if not suffixMatches(pattern, filter, text, tstart):
     return mvNo
   let pat =
-    if longStarRun:
+    if filter.longStarRun:
       collapseStarRuns(pattern)
     else:
       pattern
@@ -515,6 +602,11 @@ proc matchNfa(
     setBit(cur, pstart)
     result = runNfa(pat, text, tstart, cur, nxt, work)
 
+proc matchNfa(
+    pattern: string, pstart: int, text: string, tstart: int, work: var int
+): MatchVerdict =
+  matchNfa(pattern, pstart, text, tstart, work, prefilterOf(pattern, pstart))
+
 proc hasWildcard(pattern: string): bool =
   for ch in pattern:
     if ch in {'*', '?', '[', '\\'}:
@@ -528,6 +620,29 @@ proc wildmatch*(pattern, text: string): bool =
     return pattern == text
   var work = high(int)
   matchNfa(pattern, 0, text, 0, work) == mvYes
+
+proc patternStart(text: string): int =
+  ## Where `matchWithin` starts reading a pattern: past a leading `/`.
+  if text.len > 0 and text[0] == '/': 1 else: 0
+
+proc isPlain(text: string, first, last: int): bool =
+  ## True when `text[first .. last]` holds no wildcard, escape or `/`.
+  for i in first .. last:
+    if text[i] in {'*', '?', '[', '\\', '/'}:
+      return false
+  true
+
+proc shapeOf(text: string): PatternShape =
+  ## A pattern of one star at either end and plain bytes otherwise matches the
+  ## last component, where the star cannot meet a `/`, so a compare decides it.
+  if text.len == 0:
+    psMatcher
+  elif text[0] == '*' and isPlain(text, 1, text.high):
+    psSuffix
+  elif text[^1] == '*' and isPlain(text, 0, text.high - 1):
+    psPrefix
+  else:
+    psMatcher
 
 proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   ## Parses `line[0 ..< stop]` as one pattern line. A glob also drops the
@@ -578,7 +693,15 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   if start >= stop:
     # rg keeps the empty glob left by `\/`, and it matches every directory.
     if escapedSlash:
-      return some(IgnorePattern(text: "**", negated: negated, dirOnly: true))
+      return some(
+        IgnorePattern(
+          text: "**",
+          negated: negated,
+          dirOnly: true,
+          shape: shapeOf("**"),
+          prefilter: prefilterOf("**", 0),
+        )
+      )
     return none(IgnorePattern)
 
   var anchored = false
@@ -595,6 +718,8 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
       dirOnly: dirOnly,
       anchored: anchored,
       literal: not hasWildcard(text),
+      shape: shapeOf(text),
+      prefilter: prefilterOf(text, patternStart(text)),
     )
   )
 
@@ -604,6 +729,8 @@ proc withText*(pattern: IgnorePattern, text: string): IgnorePattern =
   result = pattern
   result.text = text
   result.literal = not hasWildcard(text)
+  result.shape = shapeOf(text)
+  result.prefilter = prefilterOf(text, patternStart(text))
 
 proc parseIgnoreLine*(line: string): Option[IgnorePattern] =
   ## Parses one ignore file line without its newline. Returns none for blank
@@ -720,7 +847,8 @@ proc matchWithin*(
   ## matcher's work limit do not match. The steps the match takes are charged
   ## to `work`, the path's remaining matcher work: one to turn down a pattern
   ## without reading the path (an empty one, one for directories against a
-  ## file, or a literal of another length), the pattern once for a compare or
+  ## file, a literal of another length, or a `*.o` or `build*` whose plain
+  ## part is longer than the last component), the pattern once for a compare or
   ## for the checks before the matcher, and then the matcher's steps. Once
   ## `work` runs out before the pattern is decided, the verdict is
   ## `mvOutOfWork`. A decided match may leave `work` below zero by the last
@@ -760,12 +888,43 @@ proc matchWithin*(
   if overMatchBudget(plen, path.len - tstart):
     dec work
     return mvNo
+  if pattern.shape != psMatcher and not pattern.anchored:
+    # The star takes what the plain part leaves of the component, so the
+    # part is compared at its end and charged as a literal is. An anchored
+    # pattern, such as one `withText` made from a glob with `/`, matches from
+    # the start of the path, where the star could not cross a `/`.
+    let fixed = plen - 1
+    let nameLen = path.len - tstart
+    if nameLen < fixed:
+      dec work
+      return mvNo
+    if plen > work:
+      work = 0
+      return mvOutOfWork
+    work -= plen
+    let at =
+      if pattern.shape == psSuffix:
+        path.len - fixed
+      else:
+        tstart
+    let src =
+      if pattern.shape == psSuffix:
+        pstart + 1
+      else:
+        pstart
+    for i in 0 ..< fixed:
+      if path[at + i] != pattern.text[src + i]:
+        return mvNo
+    return mvYes
   # The checks before the matcher read the pattern once.
   if plen > work:
     work = 0
     return mvOutOfWork
   work -= plen
-  matchNfa(pattern.text, pstart, path, tstart, work)
+  if pattern.prefilter.ready:
+    matchNfa(pattern.text, pstart, path, tstart, work, pattern.prefilter)
+  else:
+    matchNfa(pattern.text, pstart, path, tstart, work)
 
 proc matchWithin*(
     pattern: IgnorePattern, path: string, isDir: bool, work: var int
