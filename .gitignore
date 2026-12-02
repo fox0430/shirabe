@@ -1,3 +1,8 @@
 nimcache/
 nimblecache/
 htmldocs/
+# Compiled test binaries
+/tests/*
+!/tests/*.nim
+!/tests/*.nims
+!/tests/*/

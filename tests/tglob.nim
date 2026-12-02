@@ -406,6 +406,60 @@ suite "ignore pattern matching":
     check rules.match("x", false, work) == imNone
     check work == 1
 
+  test "a star at one end is compared, with the matcher's verdict":
+    let lines = [
+      "*.o", "*", "*o", "build*", "a*", "*.tar.gz", ".*", "*~", "!*.o", "*.o/",
+      "tests/*", "src/**/*.o", "**/d/a.o", "d/\\n", "d/a\\.o", "a.o\\", "/d/*", "**/",
+      "d/**", "[a].o", "[.o", "*.[", "d/***/a.o",
+    ]
+    let paths = [
+      "a.o", "d/a.o", "a.o/b", ".o", "o", "", "build", "builder", "d/builder", "a",
+      "x.tar.gz", ".tar.gz", "tar.gz", ".hidden", "f~", "d.o/", "abuild", "tests/x",
+      "tests", "src/a/b.o", "src/b.o", "d/n", "d/\\n", "d/a.o/x", "x/d/a.o", "d/x/y/a.o",
+    ]
+    for line in lines:
+      let fast = parseOk(line)
+      # Built without a shape, the same pattern goes through the matcher.
+      let slow = IgnorePattern(
+        text: fast.text,
+        negated: fast.negated,
+        dirOnly: fast.dirOnly,
+        anchored: fast.anchored,
+      )
+      for path in paths:
+        for isDir in [false, true]:
+          check matches(fast, path, isDir) == matches(slow, path, isDir)
+
+  test "an anchored pattern with a star at one end goes to the matcher":
+    let base = parseOk("a/b")
+    for text in ["*.o", "build*", "*"]:
+      let fast = base.withText(text)
+      let slow = IgnorePattern(text: text, anchored: true)
+      for path in ["x.o", "d/x.o", "build", "build/x", "d/build"]:
+        for isDir in [false, true]:
+          check matches(fast, path, isDir) == matches(slow, path, isDir)
+    let overrides = parseOverrides(["{a/b,*.o}", "{a/b,build*}"])
+    check overrides.match("x.o", false) == imWhitelisted
+    check overrides.match("d/x.o", false) != imWhitelisted
+    check overrides.match("build/x", false) != imWhitelisted
+
+  test "an escaped pattern is decided before the matcher":
+    check matchLine("d/\\n", "d/n")
+    check not matchLine("d/\\n", "d/\\n")
+    check not matchLine("d/a\\", "d/a")
+    check matchLine("tests/\\*", "tests/*")
+    check not matchLine("tests/\\*", "tests/x")
+
+  test "a star at one end is charged as a literal":
+    var work = high(int)
+    check matchWithin(parseOk("*.o"), "d/x.o", false, work) == mvYes
+    check high(int) - work == 3
+    work = high(int)
+    check matchWithin(parseOk("*.tar.gz"), "d/x.o", false, work) == mvNo
+    check high(int) - work == 1
+    work = 2
+    check matchWithin(parseOk("build*"), "builder", false, work) == mvOutOfWork
+
   test "a literal is compared whatever the path length":
     # Past the matcher's pattern x path limit, which a compare does not need.
     let path = repeat("d/", 4500) & "f"
