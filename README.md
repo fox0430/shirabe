@@ -180,10 +180,11 @@ leave the result complete, such as an unreadable ignore file, though files its
 rules would drop may then appear.
 
 An ignore file over 8 MiB or a git config over 1 MiB is a warning: it is
-skipped and the run carries on. So is an ignore file that would take the run
-past 64 MiB of ignore files or a million rules in all. A line over 16 MiB is a
-diagnostic, and the rest of that file is skipped. A run keeps at most 1000
-warnings and 1000 diagnostics.
+skipped and the run carries on. So is an ignore file that would take the rules
+in effect on a path past 64 MiB of ignore files or a million rules; the limit
+is per path, so a walk lists the same files on any number of threads. A line
+over 16 MiB is a diagnostic, and the rest of that file is skipped. A run keeps
+at most 1000 warnings and 1000 diagnostics.
 
 ### Options
 
