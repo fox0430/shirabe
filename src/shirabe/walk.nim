@@ -185,9 +185,24 @@ const
     ## Files of one directory handed over at a time, so a search opens the
     ## directory once per batch instead of resolving its path for each file.
 
+  defaultListingHead = 4096
+
   maxQueuedFiles = 32 * 1024
     ## A job that lists a directory while this many files are queued visits
     ## its files itself, so one huge directory is not held in memory whole.
+
+when defined(shirabeTestHooks):
+  var listingHead* = defaultListingHead
+    ## Test hook: entries read before the ignore files, lowered so a small
+    ## directory takes the path of a long one whatever order it lists in.
+    ## Windows reads the listing whole and does not use it.
+else:
+  const listingHead = defaultListingHead
+    ## Entries of a directory read before its ignore files. A directory that
+    ## ends within them, or that a sorted walk reads whole, has only the
+    ## ignore files its listing shows opened. On POSIX, an unsorted walk of a
+    ## longer one looks for every name; Windows always reads the listing
+    ## whole. A listing that fails looks for every name.
 
 proc defaultWalkOptions*(): WalkOptions =
   ## Honors every ignore file, skips hidden entries and walks unsorted.
@@ -260,13 +275,17 @@ when defined(windows):
     discard
 
   proc readEntries(
-      opened: OpenedDir, dir: string, diagnostics: var seq[string]
+      opened: OpenedDir,
+      dir: string,
+      diagnostics: var seq[string],
+      found: var set[DirMarker],
   ): seq[Entry] =
     ## Reads one directory through FindFirstFileW so that the hidden
     ## attribute and the reparse tag are available. Name-surrogate reparse
     ## points are skipped and not descended into, and so are AF_UNIX sockets
     ## and WSL's FIFOs and devices, as the POSIX walk skips special files;
     ## other reparse points take the type their attributes give, as rg does.
+    ## Every name is noted in `found`, and a listing that fails notes all.
     if not opened.ok:
       return
     var data: FindDataW
@@ -279,6 +298,7 @@ when defined(windows):
         # FormatMessageW ends its text in CRLF, and the CLI adds its own.
         diagnostics.add "unable to read '" & dir & "': " &
           osErrorMsg(OSErrorCode(error)).strip(leading = false)
+        found = allDirMarkers
       return
     defer:
       findClose(handle)
@@ -286,6 +306,7 @@ when defined(windows):
     while true:
       let name = fileName(data)
       if name != "." and name != "..":
+        noteDirMarker(name, found)
         let attributes = data.dwFileAttributes
         if not isLink(attributes, data.dwReserved0) and
             not isSpecial(attributes, data.dwReserved0):
@@ -300,6 +321,8 @@ when defined(windows):
         if error != ERROR_NO_MORE_FILES:
           diagnostics.add "unable to read '" & dir & "': " &
             osErrorMsg(OSErrorCode(error)).strip(leading = false)
+          # Names after the failure are unseen, so any may be there.
+          found = allDirMarkers
         break
 
 else:
@@ -414,13 +437,18 @@ else:
       opened.fd = -1
 
   iterator readEntries(
-      opened: OpenedDir, dir: string, diagnostics: var seq[string]
+      opened: OpenedDir,
+      dir: string,
+      diagnostics: var seq[string],
+      found: var set[DirMarker],
   ): Entry =
     ## Reads one opened directory. Only the entry type is inspected, and a stat
     ## is done only when the file system does not report it, or when the
     ## platform's dirent has no `d_type` at all (Solaris, illumos, Haiku).
     ## Anything that is not a plain file or directory is skipped: symlinks,
-    ## FIFOs, sockets, devices, and whiteouts.
+    ## FIFOs, sockets, devices, and whiteouts. Every name is noted in `found`
+    ## first, and a listing that fails notes all. Leaving the loop early
+    ## leaves the rest for the next one.
     if opened.handle != nil:
       while true:
         errno = 0
@@ -432,10 +460,13 @@ else:
           if error != 0:
             diagnostics.add "unable to read '" & dir & "': " &
               osErrorMsg(OSErrorCode(error))
+            # Names after the failure are unseen, so any may be there.
+            found = allDirMarkers
           break
         let name = $cast[cstring](unsafeAddr dirent.d_name[0])
         if name == "." or name == "..":
           continue
+        noteDirMarker(name, found)
         var kind: EntryKind
         when compiles(dirent.d_type):
           # d_type is int8 on most targets but uint8 on some (DragonFly), so
@@ -463,6 +494,26 @@ else:
 
 proc compareEntries(a, b: Entry): int =
   cmp(a.name, b.name)
+
+proc readHead(
+    opened: OpenedDir,
+    dir: string,
+    diagnostics: var seq[string],
+    found: var set[DirMarker],
+    entries: var seq[Entry],
+): bool =
+  ## Reads up to `listingHead` entries into `entries`, noting the names
+  ## `pushDir` looks for. Returns true when that was the whole directory, so
+  ## `found` tells which ignore files and repository markers it holds.
+  when defined(windows):
+    entries = readEntries(opened, dir, diagnostics, found)
+    true
+  else:
+    for entry in readEntries(opened, dir, diagnostics, found):
+      entries.add entry
+      if entries.len >= listingHead:
+        return false
+    true
 
 proc flushBatch(
     visitBatch: WalkBatchVisitor, relDir: string, batch: var seq[string]
@@ -609,15 +660,25 @@ proc enterDirectory(
     return wsDone
   defer:
     closeEntries(opened)
+  # The ignore files are read once the listing shows which there are, so
+  # most directories need no lookup for them.
+  var found: set[DirMarker]
+  var entries: seq[Entry]
+  var whole = readHead(opened, absDir, diagnostics, found, entries)
+  if opts.sorted:
+    when not defined(windows):
+      if not whole:
+        for entry in readEntries(opened, absDir, diagnostics, found):
+          entries.add entry
+        whole = true
+    closeEntries(opened)
   if relDir.len > 0:
-    stack.pushDir(relDir, diagnostics, warn = warn)
+    stack.pushDir(
+      relDir, diagnostics, warn = warn, present = (if whole: found else: allDirMarkers)
+    )
   frames.add DirFrame(absDir: absDir, relDir: relDir)
   let top = frames.high
   if opts.sorted:
-    var entries: seq[Entry]
-    for entry in readEntries(opened, absDir, diagnostics):
-      entries.add entry
-    closeEntries(opened)
     entries.sort(compareEntries)
     frames[top].pending = move entries
     return wsDone
@@ -625,20 +686,27 @@ proc enterDirectory(
   # walker holds one directory handle at a time.
   var dirs: seq[Entry]
   var batch: seq[string]
-  for entry in readEntries(opened, absDir, diagnostics):
-    if entry.kind == ekDirectory:
-      dirs.add entry
+  template take(e: Entry) =
+    if e.kind == ekDirectory:
+      dirs.add e
     else:
       if batch.len >= maxBatchFiles:
         let status = flushBatch(visitBatch, relDir, batch)
         if status != wsDone:
           return status
       let status = visitFile(
-        stack, opts, overrides, visit, visitBatch, rootPath, relDir, entry, batch,
-        reported, diagnostics, warn,
+        stack, opts, overrides, visit, visitBatch, rootPath, relDir, e, batch, reported,
+        diagnostics, warn,
       )
       if status != wsDone:
         return status
+
+  for entry in entries:
+    take(entry)
+  when not defined(windows):
+    if not whole:
+      for entry in readEntries(opened, absDir, diagnostics, found):
+        take(entry)
   closeEntries(opened)
   frames[top].pending = move dirs
   flushBatch(visitBatch, relDir, batch)
@@ -1191,24 +1259,34 @@ proc processWalkTask(
     return true
   defer:
     closeEntries(opened)
+  # As in `enterDirectory`, the listing shows which ignore files to read.
+  var found: set[DirMarker]
+  var entries: seq[Entry]
+  let whole = readHead(opened, absDir, diagnostics, found, entries)
   if task.relDir.len > 0:
-    stack.pushDir(task.relDir, diagnostics, skipEmpty = true, warn = warn)
+    stack.pushDir(
+      task.relDir,
+      diagnostics,
+      skipEmpty = true,
+      warn = warn,
+      present = (if whole: found else: allDirMarkers),
+    )
     if halting(s):
       return false
   when defined(shirabeTestHooks):
     while walkHold.load() and extractFilename(task.relDir) == "stuck":
       sleep(1)
   var batch: seq[string]
-  for entry in readEntries(opened, absDir, diagnostics):
+  template take(e: Entry) =
     if halting(s):
       return false
     let relPath =
       if task.relDir.len == 0:
-        entry.name
+        e.name
       else:
-        task.relDir & DirSep & entry.name
-    let hidden = not s.opts.hidden and (entry.hidden or hiddenName(entry.name))
-    case entry.kind
+        task.relDir & DirSep & e.name
+    let hidden = not s.opts.hidden and (e.hidden or hiddenName(e.name))
+    case e.kind
     of ekDirectory:
       if skipEntry(
         addr stack,
@@ -1253,6 +1331,13 @@ proc processWalkTask(
             return false
         elif not visit(relPath):
           return false
+
+  for entry in entries:
+    take(entry)
+  when not defined(windows):
+    if not whole:
+      for entry in readEntries(opened, absDir, diagnostics, found):
+        take(entry)
   if flushBatch(visitBatch, task.relDir, batch) != wsDone:
     return false
   if diagnostics.len > 0 and report != nil:

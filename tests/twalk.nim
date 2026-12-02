@@ -1139,6 +1139,50 @@ suite "walk enumeration":
     if hasRg():
       checkAgainstRg(isolated, fixture.root, opts)
 
+  when defined(shirabeTestHooks):
+    test "ignore files are found by the listing, in long directories too":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      # With the head lowered to one entry, every directory of more than one
+      # takes the long path on POSIX, and its ignore file or marker comes after the
+      # head in whatever order the file system lists it.
+      discard fixture.gitDir("big/.git")
+      discard fixture.file("big/.gitignore", "*.txt\n!f7.txt\n")
+      for i in 0 ..< 20:
+        discard fixture.file("big/f" & $i & ".txt")
+      discard fixture.jjDir("jj/.jj")
+      discard fixture.file("jj/.gitignore", "w\n")
+      discard fixture.file("jj/v")
+      discard fixture.file("jj/w")
+      discard fixture.file("small/.rgignore", "x\n")
+      discard fixture.file("small/x")
+      discard fixture.file("small/y")
+
+      let expected =
+        [nativePath("big/f7.txt"), nativePath("jj/v"), nativePath("small/y")]
+      let head = listingHead
+      defer:
+        listingHead = head
+      for lowered in [false, true]:
+        listingHead = (if lowered: 1 else: head)
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        checkPaths(runWalk(isolated, fixture.root, opts).paths, expected)
+        opts.sorted = false
+        var paths = runWalk(isolated, fixture.root, opts).paths
+        paths.sort()
+        checkPaths(paths, expected)
+        paths = runTeamWalk(fixture.root, opts).paths
+        paths.sort()
+        checkPaths(paths, expected)
+      if hasRg():
+        checkAgainstRg(isolated, fixture.root, defaultWalkOptions())
+
   test "the visitor can cut an unsorted walk":
     let fixture = newFixture()
     defer:
