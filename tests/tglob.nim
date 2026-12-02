@@ -321,6 +321,69 @@ suite "ignore pattern matching":
       finally:
         pathWorkLimit = 0
 
+    test "the last component is found once per path, not per rule":
+      # Each literal of another length costs one step; the search for the
+      # name must not be repeated, uncounted, for each of them.
+      let name = repeat('n', 255)
+      let path = "d/" & name
+      let rules = parseIgnoreRules("a\n".repeat(10_000))
+      nameScanBytes = 0
+      var work = high(int)
+      check rules.match(path, false, work) == imNone
+      check high(int) - work == 10_000
+      check nameScanBytes <= path.len
+
+    test "a directory rule is charged against a file":
+      let rules = parseIgnoreRules("x/\n".repeat(10_000))
+      var work = 100
+      check rules.match("f", false, work) == imUndecided
+      check work <= 0
+      work = high(int)
+      check rules.match("f", false, work) == imNone
+      check high(int) - work == 10_000
+
+    test "an empty pattern is charged":
+      let pattern = IgnorePattern(text: "", anchored: true)
+      var work = 5
+      check matchWithin(pattern, "a", false, work) == mvNo
+      check work == 4
+      work = 0
+      check matchWithin(pattern, "a", false, work) == mvOutOfWork
+
+    test "a glob finds the last component once per path":
+      var globs: seq[string]
+      for i in 0 ..< 1000:
+        globs.add "a" & $i
+      let overrides = parseOverrides(globs)
+      nameScanBytes = 0
+      let path = "d/" & repeat('n', 255)
+      check overrides.match(path, false) == imIgnored
+      check nameScanBytes <= path.len
+
+    test "a trie glob matches the last component it is given":
+      # Sixteen alternatives, past the listed limit, so the glob is a trie.
+      var globs: seq[string]
+      for i in 0 ..< 100:
+        globs.add "{a,b}{a,b}{a,b}{a,b}x" & $i
+      globs.add "{a,b}{a,b}{a,b}{a,b}name"
+      let overrides = parseOverrides(globs)
+      nameScanBytes = 0
+      check overrides.match("abab/abba/baabname", false) == imWhitelisted
+      check overrides.match("abab/baab/name", false) == imIgnored
+      check nameScanBytes <= 2 * "abab/abba/baabname".len
+
+    test "a trie directory glob is charged against a file":
+      var globs: seq[string]
+      for i in 0 ..< 100:
+        globs.add "!{a,b}{a,b}{a,b}{a,b}d" & $i & "/"
+      let overrides = parseOverrides(globs)
+      check overrides.match("f", false) == imNone
+      globWorkLimit = 50
+      try:
+        check overrides.match("f", false) == imUndecided
+      finally:
+        globWorkLimit = 0
+
     test "the last matching rule decides a path within a small budget":
       let rules = parseIgnoreRules("x*\n".repeat(100) & "!xxx\n")
       pathWorkLimit = 10
@@ -517,6 +580,18 @@ suite "walk globs":
       finally:
         globTrieNodeLimit = 0
       check parseOverrides(["{a,b}".repeat(10) & "x"]).len == 1024
+
+    test "directory globs are charged against a file":
+      var globs: seq[string]
+      for i in 0 ..< 100:
+        globs.add "!d" & $i & "/"
+      let overrides = parseOverrides(globs)
+      check overrides.match("f", false) == imNone
+      globWorkLimit = 50
+      try:
+        check overrides.match("f", false) == imUndecided
+      finally:
+        globWorkLimit = 0
 
     test "a glob path past the work budget is left undecided":
       let overrides = parseOverrides(["{a,b}".repeat(10)])
