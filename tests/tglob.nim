@@ -443,6 +443,27 @@ suite "ignore pattern matching":
     check overrides.match("d/x.o", false) != imWhitelisted
     check overrides.match("build/x", false) != imWhitelisted
 
+  test "a path matched from an offset has the verdict of its copy":
+    let rules =
+      parseIgnoreRules(
+        "*.o\n/top\nd/*.c\n**/e/f\nname\n!keep.o\nx*\n/d/\\n\ndir/\n" &
+          "a?c\n[ab].p\nd/**/x\n"
+      )
+    let tails = [
+      "a.o", "keep.o", "top", "d/top", "d/x.c", "d/y/x.c", "e/f", "q/e/f", "name",
+      "q/name", "xyz", "d/n", "dir", "q/dir", "abc", "q/axc", "ab", "a.p", "q/b.p",
+      "c.p", "d/x", "d/y/z/x", "q/d/x", "d/y/xx",
+    ]
+    const prefix = "base/sub/"
+    for tail in tails:
+      for isDir in [false, true]:
+        var whole = high(int)
+        var offset = high(int)
+        let expected = rules.match(tail, isDir, whole)
+        check rules.match(prefix & tail, isDir, offset, start = prefix.len) ==
+          expected
+        check offset == whole
+
   test "an escaped pattern is decided before the matcher":
     check matchLine("d/\\n", "d/n")
     check not matchLine("d/\\n", "d/\\n")
