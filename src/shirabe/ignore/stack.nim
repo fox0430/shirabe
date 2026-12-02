@@ -18,6 +18,14 @@ export globset
 export EnvLookup
 
 type
+  DirMarker* = enum
+    ## A name `pushDir` looks for in a directory it enters.
+    dmGit ## `.git`
+    dmJj ## `.jj`
+    dmGitignore ## `.gitignore`
+    dmIgnore ## `.ignore`
+    dmRgignore ## `.rgignore`
+
   IgnoreSource* = enum
     isGit ## `.gitignore`
     isGitExclude ## `.git/info/exclude`
@@ -189,6 +197,40 @@ proc existsAny(path: string): bool =
 
 proc hasRepoMarker(dir: string): bool =
   existsAny(dir / ".git") or existsAny(dir / ".jj")
+
+const allDirMarkers* = {low(DirMarker) .. high(DirMarker)}
+  ## Every name, for a directory whose listing was not read whole.
+
+proc noteDirMarker*(name: string, found: var set[DirMarker]) =
+  ## Adds to `found` the marker `name` may be, whatever kind of entry it is.
+  ## Letters are compared without case, so a file system that would open
+  ## `.GitIgnore` for `.gitignore` still has it read. A dot name with
+  ## anything past ASCII may be any of them on a file system that folds more
+  ## than ASCII, as NTFS may, so it notes them all.
+  if name.len < 3 or name[0] != '.':
+    return
+  for c in name:
+    if ord(c) >= 0x80:
+      found = allDirMarkers
+      return
+  case name.len
+  of 3:
+    if cmpIgnoreCase(name, ".jj") == 0:
+      found.incl dmJj
+  of 4:
+    if cmpIgnoreCase(name, ".git") == 0:
+      found.incl dmGit
+  of 7:
+    if cmpIgnoreCase(name, ".ignore") == 0:
+      found.incl dmIgnore
+  of 9:
+    if cmpIgnoreCase(name, ".rgignore") == 0:
+      found.incl dmRgignore
+  of 10:
+    if cmpIgnoreCase(name, ".gitignore") == 0:
+      found.incl dmGitignore
+  else:
+    discard
 
 proc samePrefix(path, prefix: string): bool =
   if path.len < prefix.len:
@@ -644,6 +686,7 @@ proc pushDir*(
     diagnostics: var seq[string],
     skipEmpty = false,
     warn: IgnoreWarning = nil,
+    present: set[DirMarker] = allDirMarkers,
 ) =
   ## Enters a directory below the root. `rel` is relative to the root and
   ## may use native separators; the root itself is entered by the constructor.
@@ -652,13 +695,17 @@ proc pushDir*(
   ## matter. An ignore file or git file that cannot be read, is over 8 MiB,
   ## or would take the arena's walk past 64 MiB or a million rules in all,
   ## only drops its rules; the message goes to `warn`, or to `diagnostics`
-  ## without one.
+  ## without one. `present` holds the names the directory's listing showed;
+  ## the others are not looked for.
   if not stack.active:
     return
   let relSlash = slashForm(rel)
   let absPath =
     if relSlash.len == 0:
       stack.root
+    elif present == {}:
+      # Nothing is looked for, so the path is not built.
+      ""
     else:
       stack.root / relSlash.replace('/', DirSep)
   let base =
@@ -669,7 +716,10 @@ proc pushDir*(
 
   var problems: seq[string]
   var repo: ptr RepoNode
-  if stack.tracksRepos and hasRepoMarker(absPath):
+  if stack.tracksRepos and (
+    (dmGit in present and existsAny(absPath / ".git")) or
+    (dmJj in present and existsAny(absPath / ".jj"))
+  ):
     repo = allocRepo(stack.arena, stack.repoTop)
     repo.generation = stack.nextGeneration
     inc stack.nextGeneration
@@ -689,11 +739,13 @@ proc pushDir*(
 
   var gitignore, ignore, rgignore: IgnoreRules
   var cost: RuleCost
-  if gitGeneration >= 0 and isGit in stack.ignoreFiles:
+  if gitGeneration >= 0 and isGit in stack.ignoreFiles and dmGitignore in present:
     loadInto(gitignore, absPath / ".gitignore", true, problems, stack.arena, cost)
   if isDotIgnore in stack.ignoreFiles:
-    loadInto(ignore, absPath / ".ignore", false, problems, stack.arena, cost)
-    loadInto(rgignore, absPath / ".rgignore", false, problems, stack.arena, cost)
+    if dmIgnore in present:
+      loadInto(ignore, absPath / ".ignore", false, problems, stack.arena, cost)
+    if dmRgignore in present:
+      loadInto(rgignore, absPath / ".rgignore", false, problems, stack.arena, cost)
   reportProblems(problems, diagnostics, warn)
   if skipEmpty and repo == nil and gitignore.len == 0 and ignore.len == 0 and
       rgignore.len == 0:

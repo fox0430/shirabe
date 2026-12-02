@@ -442,6 +442,47 @@ suite "walker paths":
       check stack.shouldSkip("a\\b\\x.o", false, false)
     check diagnostics.len == 0
 
+  test "the names pushDir looks for are noted without case":
+    var found: set[DirMarker]
+    for name in [".git", ".JJ", ".GitIgnore", ".ignore", ".rgIgnore"]:
+      noteDirMarker(name, found)
+    check found == allDirMarkers
+    found = {}
+    for name in ["git", ".gitignores", ".", ".jjx", "x.git", ".gi", "", "\u0131.git"]:
+      noteDirMarker(name, found)
+    check found == {}
+    noteDirMarker(".g\u0131tignore", found)
+    check found == allDirMarkers
+
+  test "pushDir reads only the files its listing showed":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.gitDir(".git")
+    discard fixture.file("a/.gitignore", "x\n")
+    discard fixture.file("a/.ignore", "y\n")
+    discard fixture.gitDir("b/.git")
+    discard fixture.file("b/.gitignore", "z\n")
+
+    var diagnostics: seq[string]
+    var stack = newTestStack(isolated, fixture.root)
+    stack.pushDir("a", diagnostics, present = {dmIgnore})
+    check stack.match("a/x", false) == imNone
+    check stack.match("a/y", false) == imIgnored
+    stack.popDir()
+    # Without `.git` listed, `b` is not taken for a repository of its own,
+    # so its `.gitignore` still applies, as part of the outer one.
+    stack.pushDir("b", diagnostics, present = {dmGitignore})
+    check stack.match("b/z", false) == imIgnored
+    stack.popDir()
+    stack.pushDir("b", diagnostics, present = {})
+    check stack.match("b/z", false) == imNone
+    check diagnostics.len == 0
+
 suite "arena lifetime":
   test "closing one copy leaves the other stack usable":
     let fixture = newFixture()
