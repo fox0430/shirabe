@@ -66,13 +66,13 @@ Developed on Linux; CI also runs the tests on Windows and macOS.
 ## Installation
 
 ```sh
-nimble install https://github.com/fox0430/shirabe
+nimble install shirabe
 ```
 
 Or add it to your `.nimble` dependencies:
 
 ```nim
-requires "https://github.com/fox0430/shirabe >= 0.1.0"
+requires "shirabe >= 0.1.0"
 ```
 
 ## Public API
