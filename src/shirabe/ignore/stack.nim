@@ -936,7 +936,7 @@ proc matchRules(
   of bkUnder:
     if base.rel.len > 0 and path.len > base.rel.len and path.startsWith(base.rel) and
         path[base.rel.len] == '/':
-      result = rules.match(path[base.rel.len + 1 .. ^1], isDir, work)
+      result = rules.match(path, isDir, work, start = base.rel.len + 1)
 
 proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   ## Decides a path by source strength first and depth second: `.rgignore`,

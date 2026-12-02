@@ -51,7 +51,7 @@ proc len*(rules: IgnoreRules): int =
   rules.patterns.len
 
 proc match*(
-    rules: ptr IgnoreRules, path: string, isDir: bool, work: var int
+    rules: ptr IgnoreRules, path: string, isDir: bool, work: var int, start = 0
 ): IgnoreMatch =
   ## Returns the verdict of the last pattern that matches. `path` is
   ## slash-separated and relative to the directory of the ignore file. A
@@ -60,14 +60,18 @@ proc match*(
   ## path, shared by the caller across the files that apply to it. The
   ## patterns are tried from the last, so when `work` runs out before one
   ## decides the path, an earlier one could still match and the verdict is
-  ## `imUndecided`.
+  ## `imUndecided`. With `start`, only `path[start .. ^1]` is matched, as if
+  ## it were the whole path; it must follow a `/` or begin the path.
   if rules == nil or rules[].patterns.len == 0:
     return imNone
+  assert start == 0 or (start in 1 .. path.len and path[start - 1] == '/')
+  # The last `/` is at or after `start - 1`, so the last component of the
+  # tail begins where that of the whole path does.
   let nameAt = nameStart(path)
   for k in countdown(rules[].patterns.high, 0):
     if work <= 0:
       return imUndecided
-    case rules[].patterns[k].matchWithin(path, nameAt, isDir, work)
+    case rules[].patterns[k].matchWithin(path, nameAt, isDir, work, start)
     of mvYes:
       return if rules[].patterns[k].negated: imWhitelisted else: imIgnored
     of mvOutOfWork:
@@ -80,8 +84,10 @@ proc match*(rules: ptr IgnoreRules, path: string, isDir: bool): IgnoreMatch =
   var work = pathWork()
   match(rules, path, isDir, work)
 
-proc match*(rules: IgnoreRules, path: string, isDir: bool, work: var int): IgnoreMatch =
-  match(unsafeAddr rules, path, isDir, work)
+proc match*(
+    rules: IgnoreRules, path: string, isDir: bool, work: var int, start = 0
+): IgnoreMatch =
+  match(unsafeAddr rules, path, isDir, work, start)
 
 proc match*(rules: IgnoreRules, path: string, isDir: bool): IgnoreMatch =
   var work = pathWork()

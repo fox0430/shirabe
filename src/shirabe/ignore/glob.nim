@@ -839,10 +839,16 @@ proc nameStart*(path: string): int =
     nameScanBytes += path.len - max(result - 1, 0)
 
 proc matchWithin*(
-    pattern: IgnorePattern, path: string, nameAt: int, isDir: bool, work: var int
+    pattern: IgnorePattern,
+    path: string,
+    nameAt: int,
+    isDir: bool,
+    work: var int,
+    start = 0,
 ): MatchVerdict =
   ## Matches against a slash-separated path relative to the directory of the
-  ## ignore file. `nameAt` is `nameStart(path)`. A pattern without `/`
+  ## ignore file. `nameAt` is where the last component of
+  ## `path[start .. ^1]` begins. A pattern without `/`
   ## matches the last component only. A wildcard pattern and path beyond the
   ## matcher's work limit do not match. The steps the match takes are charged
   ## to `work`, the path's remaining matcher work: one to turn down a pattern
@@ -853,13 +859,16 @@ proc matchWithin*(
   ## `work` runs out before the pattern is decided, the verdict is
   ## `mvOutOfWork`. A decided match may leave `work` below zero by the last
   ## byte it read. With no `work` left, even a pattern that could not match
-  ## is `mvOutOfWork`.
-  assert nameAt >= 0 and nameAt <= path.len
+  ## is `mvOutOfWork`. Only `path[start .. ^1]` is matched, as if it were the
+  ## whole path, so a caller need not copy it; `start` must follow a `/` or
+  ## begin the path.
+  assert start >= 0 and start <= nameAt and nameAt <= path.len
+  assert start == 0 or path[start - 1] == '/'
   if work <= 0:
     return mvOutOfWork
 
   var pstart = 0
-  var tstart = 0
+  var tstart = start
   if pattern.anchored:
     if pattern.text.len > 0 and pattern.text[0] == '/':
       pstart = 1
