@@ -61,12 +61,13 @@ proc match*(
   ## patterns are tried from the last, so when `work` runs out before one
   ## decides the path, an earlier one could still match and the verdict is
   ## `imUndecided`.
-  if rules == nil:
+  if rules == nil or rules[].patterns.len == 0:
     return imNone
+  let nameAt = nameStart(path)
   for k in countdown(rules[].patterns.high, 0):
     if work <= 0:
       return imUndecided
-    case rules[].patterns[k].matchWithin(path, isDir, work)
+    case rules[].patterns[k].matchWithin(path, nameAt, isDir, work)
     of mvYes:
       return if rules[].patterns[k].negated: imWhitelisted else: imIgnored
     of mvOutOfWork:
