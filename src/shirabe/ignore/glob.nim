@@ -698,40 +698,49 @@ proc parseIgnoreFile*(content: string): seq[IgnorePattern] =
   ## without a limit.
   discard parseIgnoreFileAtMost(content, high(int), result)
 
+when defined(shirabeTestHooks):
+  var nameScanBytes* {.threadvar.}: int
+    ## Path bytes `nameStart` has read, so tests can tell how often the
+    ## matchers look for the last component.
+
+proc nameStart*(path: string): int =
+  ## Where the last component of a slash-separated path starts. A caller
+  ## matching one path against many patterns finds it once and passes it to
+  ## `matchWithin`, so the search is not repeated, uncounted, per pattern.
+  result = path.rfind('/') + 1
+  when defined(shirabeTestHooks):
+    nameScanBytes += path.len - max(result - 1, 0)
+
 proc matchWithin*(
-    pattern: IgnorePattern, path: string, isDir: bool, work: var int
+    pattern: IgnorePattern, path: string, nameAt: int, isDir: bool, work: var int
 ): MatchVerdict =
   ## Matches against a slash-separated path relative to the directory of the
-  ## ignore file. A pattern without `/` matches the last component only. A
-  ## wildcard pattern and path beyond the matcher's work limit do not match.
-  ## The steps the match takes are charged to `work`, the path's remaining
-  ## matcher work: one to turn down a literal of another length, the pattern
-  ## once for a compare or for the checks before the matcher, and then the
-  ## matcher's steps. Once `work` runs out before the pattern is decided, the
-  ## verdict is `mvOutOfWork`. A decided match may leave `work` below zero by
-  ## the last byte it read.
-  if pattern.text.len == 0:
-    return mvNo
-  if pattern.dirOnly and not isDir:
-    return mvNo
+  ## ignore file. `nameAt` is `nameStart(path)`. A pattern without `/`
+  ## matches the last component only. A wildcard pattern and path beyond the
+  ## matcher's work limit do not match. The steps the match takes are charged
+  ## to `work`, the path's remaining matcher work: one to turn down a pattern
+  ## without reading the path (an empty one, one for directories against a
+  ## file, or a literal of another length), the pattern once for a compare or
+  ## for the checks before the matcher, and then the matcher's steps. Once
+  ## `work` runs out before the pattern is decided, the verdict is
+  ## `mvOutOfWork`. A decided match may leave `work` below zero by the last
+  ## byte it read. With no `work` left, even a pattern that could not match
+  ## is `mvOutOfWork`.
+  assert nameAt >= 0 and nameAt <= path.len
+  if work <= 0:
+    return mvOutOfWork
 
   var pstart = 0
   var tstart = 0
   if pattern.anchored:
-    if pattern.text[0] == '/':
+    if pattern.text.len > 0 and pattern.text[0] == '/':
       pstart = 1
-    if pstart >= pattern.text.len:
-      return mvNo
   else:
-    var i = path.len - 1
-    while i >= 0:
-      if path[i] == '/':
-        tstart = i + 1
-        break
-      dec i
+    tstart = nameAt
+  if pstart >= pattern.text.len or (pattern.dirOnly and not isDir):
+    dec work
+    return mvNo
 
-  if work <= 0:
-    return mvOutOfWork
   let plen = pattern.text.len - pstart
   if pattern.literal:
     # A plain compare reads no more than the pattern, so the matcher's
@@ -757,6 +766,14 @@ proc matchWithin*(
     return mvOutOfWork
   work -= plen
   matchNfa(pattern.text, pstart, path, tstart, work)
+
+proc matchWithin*(
+    pattern: IgnorePattern, path: string, isDir: bool, work: var int
+): MatchVerdict =
+  ## As the overload taking `nameAt`, finding the last component itself.
+  ## That search is not charged to `work`; to match one path against many
+  ## patterns, call `nameStart` once and use the other overload.
+  matchWithin(pattern, path, nameStart(path), isDir, work)
 
 proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
   ## As `matchWithin`, without a path budget; the per-pattern limit still

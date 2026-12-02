@@ -533,20 +533,21 @@ proc matchTrie(m: GlobMatcher, path: string, tstart: int, work: var int): MatchV
       return mvYes
   mvNo
 
-proc matches(m: GlobMatcher, path: string, isDir: bool, work: var int): MatchVerdict =
+proc matches(
+    m: GlobMatcher, path: string, nameAt: int, isDir: bool, work: var int
+): MatchVerdict =
   ## Whether any pattern of the glob matches, charging its steps to `work`.
+  ## `nameAt` is `nameStart(path)`.
   if m.nodes.len == 0:
     for pattern in m.patterns:
-      let verdict = pattern.matchWithin(path, isDir, work)
+      let verdict = pattern.matchWithin(path, nameAt, isDir, work)
       if verdict != mvNo:
         return verdict
     return mvNo
   if m.dirOnly and not isDir:
+    dec work
     return mvNo
-  var tstart = 0
-  if not m.anchored:
-    tstart = path.rfind('/') + 1
-  matchTrie(m, path, tstart, work)
+  matchTrie(m, path, if m.anchored: 0 else: nameAt, work)
 
 proc parseOverrides*(globs: openArray[string]): Overrides =
   ## Parses each glob as one ignore file line, expanding its `{a,b}` groups
@@ -630,10 +631,11 @@ proc match*(overrides: Overrides, path: string, isDir: bool): IgnoreMatch =
     if '\\' in path:
       return match(overrides, path.replace('\\', '/'), isDir)
   var work = globWork()
+  let nameAt = nameStart(path)
   for k in countdown(overrides.globs.high, 0):
     if work <= 0:
       return imUndecided
-    case overrides.globs[k].matches(path, isDir, work)
+    case overrides.globs[k].matches(path, nameAt, isDir, work)
     of mvYes:
       return if overrides.globs[k].negated: imIgnored else: imWhitelisted
     of mvOutOfWork:
