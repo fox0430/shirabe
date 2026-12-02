@@ -420,8 +420,13 @@ proc allocGlobalRules(arena: ptr IgnoreArena): ptr RulesBox =
     result = newNode(RulesBox, arena.keptGlobals)
     arena.globals.add result
 
-const maxIgnoreFileBytes = 8 * 1024 * 1024
-  ## Most bytes read of an ignore file or another git file.
+const
+  maxIgnoreFileBytes = 8 * 1024 * 1024
+    ## Most bytes read of an ignore file or another git file.
+  maxIgnoreLineBytes = 4 * 1024
+    ## Longest line an ignore file may hold, counted up to a NUL and without
+    ## a trailing CR or the trailing spaces git drops; a comment never counts.
+    ## A longer line is skipped and reported; no real pattern comes near this.
 
 proc readTextFile(
     path: string, diagnostics: var seq[string], what = "file", noFollow = false
@@ -503,7 +508,12 @@ proc loadRules(
       high(int)
     else:
       max(0, maxRunIgnoreRules - arena.rulePatterns.load())
-  let rules = parseIgnoreRulesAtMost(content.get, room)
+  var tooLongLines = 0
+  let rules =
+    parseIgnoreRulesAtMost(content.get, room, maxIgnoreLineBytes, tooLongLines)
+  if tooLongLines > 0:
+    diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
+      path & "'; " & $tooLongLines & " line(s) skipped"
   if rules.isNone or not charge(arena, content.get.len, rules.get.len):
     diagnostics.add "ignore rules over the walk's limit (64 MiB or " & $maxRunIgnoreRules &
       " rules in all): '" & path & "'; skipped"
@@ -615,8 +625,9 @@ proc readRepoExclude(
   loadRules(exclude, skipSymlink = false, diagnostics, arena, cost)
 
 type IgnoreWarning* = proc(message: string) {.closure, gcsafe.}
-  ## Receives a problem that only drops ignore rules. It is called while the
-  ## directory is entered, on the thread that enters it.
+  ## Receives a problem that only drops ignore rules or globs. It is called on
+  ## the thread that reads the directory concerned, while it enters the
+  ## directory or decides its entries.
 
 proc reportProblems(
     problems: seq[string], diagnostics: var seq[string], warn: IgnoreWarning
@@ -859,7 +870,7 @@ proc newIgnoreStack*(
   ready = true
 
 proc matchRules(
-    rules: ptr IgnoreRules, base: PathBase, path: string, isDir: bool
+    rules: ptr IgnoreRules, base: PathBase, path: string, isDir: bool, work: var int
 ): IgnoreMatch =
   ## Most directories have no ignore file, so an empty file is turned down
   ## before the path is rewritten for it.
@@ -867,33 +878,36 @@ proc matchRules(
     return imNone
   case base.kind
   of bkRoot:
-    result = rules.match(path, isDir)
+    result = rules.match(path, isDir, work)
   of bkAbove:
-    result = rules.match(base.prefix & path, isDir)
+    result = rules.match(base.prefix & path, isDir, work)
   of bkUnder:
     if base.rel.len > 0 and path.len > base.rel.len and path.startsWith(base.rel) and
         path[base.rel.len] == '/':
-      result = rules.match(path[base.rel.len + 1 .. ^1], isDir)
+      result = rules.match(path[base.rel.len + 1 .. ^1], isDir, work)
 
 proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   ## Decides a path by source strength first and depth second: `.rgignore`,
   ## `.ignore`, `.gitignore`, `info/exclude`, then the global file. `path`
   ## is relative to the root and may use native separators, like `pushDir`.
+  ## One work budget covers all the files; a path that runs out of it before
+  ## a file decides it is `imUndecided`.
   if stack == nil or not stack.active:
     return imNone
   if needsSlashForm(path):
     return matchPtr(stack, slashForm(path), isDir)
 
+  var work = pathWork()
   if isDotIgnore in stack.ignoreFiles:
     var level = stack.top
     while level != nil:
-      let verdict = matchRules(addr level.rgignore, level.base, path, isDir)
+      let verdict = matchRules(addr level.rgignore, level.base, path, isDir, work)
       if verdict != imNone:
         return verdict
       level = level.parent
     level = stack.top
     while level != nil:
-      let verdict = matchRules(addr level.ignore, level.base, path, isDir)
+      let verdict = matchRules(addr level.ignore, level.base, path, isDir, work)
       if verdict != imNone:
         return verdict
       level = level.parent
@@ -904,16 +918,17 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
       var level = stack.top
       while level != nil:
         if level.gitGeneration == repo.generation:
-          let verdict = matchRules(addr level.gitignore, level.base, path, isDir)
+          let verdict = matchRules(addr level.gitignore, level.base, path, isDir, work)
           if verdict != imNone:
             return verdict
         level = level.parent
     if isGitExclude in stack.ignoreFiles:
-      let verdict = matchRules(addr repo.exclude, repo.base, path, isDir)
+      let verdict = matchRules(addr repo.exclude, repo.base, path, isDir, work)
       if verdict != imNone:
         return verdict
     if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil:
-      let verdict = matchRules(addr stack.globalRules.rules, repo.base, path, isDir)
+      let verdict =
+        matchRules(addr stack.globalRules.rules, repo.base, path, isDir, work)
       if verdict != imNone:
         return verdict
 
@@ -933,16 +948,28 @@ proc hiddenName*(path: string): bool =
 proc match*(stack: IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   matchPtr(addr stack, path, isDir)
 
-proc shouldSkipPtr*(stack: ptr IgnoreStack, path: string, isDir, hidden: bool): bool =
+proc shouldSkipPtr*(
+    stack: ptr IgnoreStack, path: string, isDir, hidden: bool, undecided: var bool
+): bool =
   ## Applies ignore rules first and the hidden flag only to paths that no
-  ## rule matched, so a `!` rule can reveal a hidden entry.
+  ## rule matched, so a `!` rule can reveal a hidden entry. A path the rules
+  ## ran out of matcher work on is treated as matching none of them and sets
+  ## `undecided`; such a directory is not skipped, so a rule that would have
+  ## pruned it does not keep the walk out of it.
   case matchPtr(stack, path, isDir)
   of imIgnored:
     result = true
   of imWhitelisted:
     result = false
+  of imUndecided:
+    undecided = true
+    result = hidden
   of imNone:
     result = hidden
+
+proc shouldSkipPtr*(stack: ptr IgnoreStack, path: string, isDir, hidden: bool): bool =
+  var undecided = false
+  shouldSkipPtr(stack, path, isDir, hidden, undecided)
 
 proc shouldSkip*(stack: IgnoreStack, path: string, isDir, hidden: bool): bool =
   shouldSkipPtr(addr stack, path, isDir, hidden)

@@ -55,6 +55,34 @@ const
   maxListedPatterns = 8
     ## Patterns of one glob matched one by one; a glob that expands to more
     ## is merged into a trie, so each path is read once for all of them.
+  maxGlobPatternBytes = 4 * 1024
+    ## Longest pattern one glob may expand to. A longer one is refused.
+  maxGlobTrieNodes = 256 * 1024
+    ## Most trie nodes one glob may build. Long alternatives that share little
+    ## would otherwise hold hundreds of megabytes while the trie is built.
+  maxGlobsBytes = 4 * 1024 * 1024 ## Text all globs of one walk may hold together.
+  maxGlobsPatterns = 65536 ## Patterns all globs of one walk may expand to together.
+  maxGlobWork = 8 * 1024 * 1024
+    ## Most matcher work one path may take over all its globs. A path past
+    ## this does not match, so many globs cannot hold up one path.
+
+when defined(shirabeTestHooks):
+  var globTrieNodeLimit* {.threadvar.}: int
+    ## Lowers `maxGlobTrieNodes` for tests; zero keeps the built-in limit.
+  var globWorkLimit* {.threadvar.}: int
+    ## Lowers `maxGlobWork` for tests; zero keeps the built-in limit.
+
+proc trieNodeLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if globTrieNodeLimit > 0: globTrieNodeLimit else: maxGlobTrieNodes
+  else:
+    maxGlobTrieNodes
+
+proc globWork(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if globWorkLimit > 0: globWorkLimit else: maxGlobWork
+  else:
+    maxGlobWork
 
 proc mulCapped(a, b: int): int =
   ## `a * b` for counts that are never negative, held at `high(int)` instead
@@ -75,7 +103,15 @@ proc textBytes(patterns: openArray[string]): int =
     result += pattern.len
 
 proc globError(glob, reason: string): ref GlobError =
-  newException(GlobError, "error parsing glob '" & glob & "': " & reason)
+  const maxShown = 200
+  var shown = glob
+  if glob.len > maxShown:
+    # Cut before a whole character, so the message stays valid UTF-8.
+    var cut = maxShown
+    while cut > 0 and (ord(glob[cut]) and 0xC0) == 0x80:
+      dec cut
+    shown = glob[0 ..< cut] & "..."
+  newException(GlobError, "error parsing glob '" & shown & "': " & reason)
 
 type ClassRange = tuple[lo, hi: Rune]
 
@@ -304,6 +340,7 @@ proc classKey(members: set[char]): string =
 
 proc addToTrie(
     m: var GlobMatcher,
+    glob: string,
     text: string,
     index: var Table[TokenKey, int32],
     classIndex: var Table[string, int32],
@@ -368,6 +405,10 @@ proc addToTrie(
     key.parent = node
     var child = index.getOrDefault(key, -1)
     if child < 0:
+      if m.nodes.len >= trieNodeLimit():
+        raise globError(
+          glob, "expands to a trie of more than " & $trieNodeLimit() & " nodes"
+        )
       child = int32(m.nodes.len)
       var added = GlobNode(
         child: -1,
@@ -390,10 +431,12 @@ proc addToTrie(
     node = child
   m.nodes[node].final = true
 
-proc slashChild(m: GlobMatcher, node: int32): int32 =
-  ## The child of `node` reached by a literal `/`, or -1.
+proc slashChild(m: GlobMatcher, node: int32, work: var int): int32 =
+  ## The child of `node` reached by a literal `/`, or -1. Each child tried
+  ## takes a step of `work`.
   var c = m.nodes[node].child
   while c >= 0:
+    dec work
     if m.nodes[c].kind == tkLiteral and m.nodes[c].ch == '/':
       return c
     c = m.nodes[c].sibling
@@ -403,12 +446,18 @@ proc push(list: var seq[int32], seen: var IntSet, state: int32) =
   if not seen.containsOrIncl(state):
     list.add state
 
-proc close(m: GlobMatcher, n: int32, list: var seq[int32], seen: var IntSet) =
+proc close(
+    m: GlobMatcher, n: int32, list: var seq[int32], seen: var IntSet, work: var int
+): bool =
   ## Adds the states reachable without reading a byte: a star may match
   ## nothing, and a `**/` may also skip its `/`, but only before it has
-  ## read anything.
+  ## read anything. Each state and child it tries takes a step of `work`;
+  ## returns false when the path's work runs out.
   var j = 0
   while j < list.len:
+    if work <= 0:
+      return false
+    dec work
     let state = list[j]
     inc j
     if state >= n:
@@ -416,30 +465,39 @@ proc close(m: GlobMatcher, n: int32, list: var seq[int32], seen: var IntSet) =
       continue
     var c = m.nodes[state].child
     while c >= 0:
+      if work <= 0:
+        return false
+      dec work
       if m.nodes[c].kind == tkStar:
         push(list, seen, c)
         if m.nodes[c].skipsSlash:
-          let slash = slashChild(m, c)
+          let slash = slashChild(m, c, work)
           if slash >= 0:
             push(list, seen, slash)
       c = m.nodes[c].sibling
+  true
 
-proc matchTrie(m: GlobMatcher, path: string, tstart: int): bool =
+proc matchTrie(m: GlobMatcher, path: string, tstart: int, work: var int): MatchVerdict =
   ## Runs git's matcher for every pattern of the trie at once on
   ## `path[tstart .. ^1]`. A state below `nodes.len` waits at that node; one
   ## at `nodes.len + k` is the star that leads to node `k` consuming bytes.
+  ## Each state and child it tries takes a step of `work`.
   let n = int32(m.nodes.len)
   var cur, next: seq[int32]
   var seen = initIntSet()
 
   cur.add 0
   seen.incl 0
-  close(m, n, cur, seen)
+  if not close(m, n, cur, seen, work):
+    return mvOutOfWork
   for i in tstart ..< path.len:
     let ch = path[i]
     next.setLen 0
     seen = initIntSet()
     for state in cur:
+      if work <= 0:
+        return mvOutOfWork
+      dec work
       if state >= n:
         let star = state - n
         if m.nodes[star].crosses or ch != '/':
@@ -447,6 +505,9 @@ proc matchTrie(m: GlobMatcher, path: string, tstart: int): bool =
         continue
       var c = m.nodes[state].child
       while c >= 0:
+        if work <= 0:
+          return mvOutOfWork
+        dec work
         let node = m.nodes[c]
         case node.kind
         of tkLiteral:
@@ -463,25 +524,29 @@ proc matchTrie(m: GlobMatcher, path: string, tstart: int): bool =
             push(next, seen, n + c)
         c = node.sibling
     if next.len == 0:
-      return false
-    close(m, n, next, seen)
+      return mvNo
+    if not close(m, n, next, seen, work):
+      return mvOutOfWork
     swap(cur, next)
   for state in cur:
     if state < n and m.nodes[state].final:
-      return true
+      return mvYes
+  mvNo
 
-proc matches(m: GlobMatcher, path: string, isDir: bool): bool =
+proc matches(m: GlobMatcher, path: string, isDir: bool, work: var int): MatchVerdict =
+  ## Whether any pattern of the glob matches, charging its steps to `work`.
   if m.nodes.len == 0:
     for pattern in m.patterns:
-      if pattern.matches(path, isDir):
-        return true
-    return false
+      let verdict = pattern.matchWithin(path, isDir, work)
+      if verdict != mvNo:
+        return verdict
+    return mvNo
   if m.dirOnly and not isDir:
-    return false
+    return mvNo
   var tstart = 0
   if not m.anchored:
     tstart = path.rfind('/') + 1
-  matchTrie(m, path, tstart)
+  matchTrie(m, path, tstart, work)
 
 proc parseOverrides*(globs: openArray[string]): Overrides =
   ## Parses each glob as one ignore file line, expanding its `{a,b}` groups
@@ -497,8 +562,10 @@ proc parseOverrides*(globs: openArray[string]): Overrides =
   ## `GlobError` for a glob rg refuses: an unclosed bracket expression or
   ## group, a reversed range such as `[z-a]`, a stray `}`, a trailing
   ## backslash, groups nested more than 100 deep, or a glob that is not valid
-  ## UTF-8. A glob that expands to more than 65536 patterns, or to more than
-  ## 4 MiB of them, is refused as well.
+  ## UTF-8. A glob that expands to more than 65536 patterns, to more than
+  ## 4 MiB of them, or to a pattern longer than 4 KiB, is refused as well, as
+  ## is any set of globs whose patterns together pass 65536 or 4 MiB.
+  var totalBytes, totalPatterns = 0
   for glob in globs:
     if validateUtf8(glob) >= 0:
       raise globError(glob, "glob is not valid UTF-8")
@@ -508,6 +575,19 @@ proc parseOverrides*(globs: openArray[string]): Overrides =
     var i = 0
     var bytes = 0
     let texts = expandBraces(glob, parsed.get.text, i, depth = 0, bytes)
+    for text in texts:
+      if text.len > maxGlobPatternBytes:
+        raise globError(
+          glob, "expands to a pattern longer than " & $maxGlobPatternBytes & " bytes"
+        )
+    totalBytes = addCapped(totalBytes, bytes)
+    totalPatterns = addCapped(totalPatterns, texts.len)
+    if totalBytes > maxGlobsBytes or totalPatterns > maxGlobsPatterns:
+      raise globError(
+        glob,
+        "the globs together expand to more than " & $maxGlobsPatterns & " patterns or " &
+          $maxGlobsBytes & " bytes",
+      )
     var m = GlobMatcher(
       negated: parsed.get.negated,
       dirOnly: parsed.get.dirOnly,
@@ -518,16 +598,16 @@ proc parseOverrides*(globs: openArray[string]): Overrides =
     let ownSlash = not parsed.get.text.startsWith('/')
     if texts.len <= maxListedPatterns:
       for text in texts:
-        var pattern = parsed.get
-        pattern.text = if ownSlash and text.startsWith('/'): "" else: text
-        m.patterns.add pattern
+        m.patterns.add parsed.get.withText(
+          if ownSlash and text.startsWith('/'): "" else: text
+        )
     else:
       m.nodes.add GlobNode(child: -1, sibling: -1)
       var index = initTable[TokenKey, int32]()
       var classIndex = initTable[string, int32]()
       for text in texts:
         if not (ownSlash and text.startsWith('/')):
-          m.addToTrie(text, index, classIndex)
+          m.addToTrie(glob, text, index, classIndex)
     result.count += texts.len
     if not m.negated:
       inc result.includes
@@ -542,13 +622,23 @@ proc match*(overrides: Overrides, path: string, isDir: bool): IgnoreMatch =
   ## relative to the walk root and may use native separators. A file that no
   ## glob matches is ignored once any glob includes paths; a directory is
   ## left to the ignore files, so the walk still looks for files below it.
+  ## The globs are tried from the last, so a path that runs out of matcher
+  ## work before one decides it is `imUndecided`.
   if overrides.globs.len == 0:
     return imNone
   when defined(windows):
     if '\\' in path:
       return match(overrides, path.replace('\\', '/'), isDir)
+  var work = globWork()
   for k in countdown(overrides.globs.high, 0):
-    if overrides.globs[k].matches(path, isDir):
+    if work <= 0:
+      return imUndecided
+    case overrides.globs[k].matches(path, isDir, work)
+    of mvYes:
       return if overrides.globs[k].negated: imIgnored else: imWhitelisted
-  if result == imNone and overrides.includes > 0 and not isDir:
+    of mvOutOfWork:
+      return imUndecided
+    of mvNo:
+      discard
+  if overrides.includes > 0 and not isDir:
     result = imIgnored
