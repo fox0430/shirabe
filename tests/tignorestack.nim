@@ -1087,6 +1087,66 @@ suite "input limits":
     check not stack.shouldSkip("a.log", false, false)
     check not stack.shouldSkip("b.txt", false, false)
 
+  test "an ignore line over the length cap is skipped with a message":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.file("a.log")
+    discard fixture.file("b.txt")
+    discard fixture.file(".ignore", repeat('x', 4 * 1024 + 1) & "\n*.log\n")
+
+    var diagnostics: seq[string]
+    var stack = newIgnoreStack(
+      fixture.root,
+      {isDotIgnore},
+      diagnostics,
+      tableLookup(isolated.env),
+      windows = false,
+    )
+    defer:
+      closeIgnoreStack(stack)
+    check diagnostics.len == 1
+    if diagnostics.len == 1:
+      check "too long" in diagnostics[0]
+      check ".ignore" in diagnostics[0]
+    # The overlong line is dropped, so the rule after it still applies.
+    check stack.shouldSkip("a.log", false, false)
+    check not stack.shouldSkip("b.txt", false, false)
+
+  test "a path past the work budget is left to the hidden flag":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.file(".ignore", "x*\n" & "!x*y\n".repeat(100))
+
+    var diagnostics: seq[string]
+    var stack = newIgnoreStack(
+      fixture.root,
+      {isDotIgnore},
+      diagnostics,
+      tableLookup(isolated.env),
+      windows = false,
+    )
+    defer:
+      closeIgnoreStack(stack)
+    check stack.shouldSkip("xxx", false, false)
+    pathWorkLimit = 50
+    try:
+      check stack.match("xxx", false) == imUndecided
+      check not stack.shouldSkip("xxx", false, false)
+      check stack.shouldSkip("xxx", false, true)
+      var undecided = false
+      check not shouldSkipPtr(addr stack, "xxx", false, false, undecided)
+      check undecided
+    finally:
+      pathWorkLimit = 0
+
 suite "random trees":
   test "layered rules agree with rg":
     if not hasRg():

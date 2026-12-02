@@ -9,6 +9,9 @@ when defined(posix):
   import std/posix
 import shirabe/[walk, winfile]
 import support/[fixture, oracle, processenv]
+when defined(shirabeTestHooks):
+  from shirabe/ignore/globset import pathWorkLimit
+  from shirabe/ignore/override import globWorkLimit
 
 const drainTimeoutMs = 30_000
 
@@ -262,6 +265,18 @@ proc runWalk(
     walkFiles(root, opts, visit, diagnostics, stop, tableLookup(isolated.env))
   result.paths = paths
   result.diagnostics = diagnostics
+
+proc runTeamWalk(root: string, opts: WalkOptions): WalkOutcome =
+  ## Walks `root` with a team of one job on this thread.
+  var team = newWalkTeam(root, opts, 1)
+  defer:
+    destroyWalkTeam(team)
+  var paths: seq[string]
+  let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+    paths.add path
+    true
+  result.status = runWalkJob(addr team, visit, result.diagnostics)
+  result.paths = paths
 
 proc checkPaths(actual, expected: openArray[string]) =
   let a = @actual
@@ -1166,6 +1181,65 @@ suite "walk enumeration":
       # The walk names the canonical root, which on Windows spells out a short
       # 8.3 temp path; the fixture's own directory name is unique enough.
       check fixture.root.lastPathPart / "one" / "two" / ".ignore" in res.diagnostics[0]
+
+  when defined(shirabeTestHooks):
+    test "paths past the ignore work budget are kept and reported once":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file(".ignore", "x*\n" & "!x*y\n".repeat(100))
+      for name in ["xa", "xb", "xc"]:
+        discard fixture.file(name)
+
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      opts.ignoreFiles = {isDotIgnore}
+      check runWalk(isolated, fixture.root, opts).paths.len == 0
+      pathWorkLimit = 50
+      try:
+        let res = runWalk(isolated, fixture.root, opts)
+        checkPaths(res.paths, ["xa", "xb", "xc"])
+        check res.diagnostics.len == 1
+        if res.diagnostics.len == 1:
+          check "ran out of work" in res.diagnostics[0]
+          check "matching no ignore rule" in res.diagnostics[0]
+
+        opts.sorted = false
+        let team = runTeamWalk(fixture.root, opts)
+        check team.status == wsDone
+        checkPaths(team.paths.sorted, ["xa", "xb", "xc"])
+        check team.diagnostics.len == 1
+      finally:
+        pathWorkLimit = 0
+
+    test "a file past the glob work budget is left to the ignore files":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file("ababababab")
+      discard fixture.file("keep.txt")
+
+      var opts = defaultWalkOptions()
+      opts.sorted = true
+      opts.ignoreFiles = {}
+      opts.globs = @["{a,b}".repeat(10)]
+      checkPaths(runWalk(isolated, fixture.root, opts).paths, ["ababababab"])
+      globWorkLimit = 10
+      try:
+        # `keep.txt` is turned down within the budget, so it is still left out.
+        let res = runWalk(isolated, fixture.root, opts)
+        checkPaths(res.paths, ["ababababab"])
+        check res.diagnostics.len == 1
+        if res.diagnostics.len == 1:
+          check "left to the ignore files" in res.diagnostics[0]
+      finally:
+        globWorkLimit = 0
 
   test "a one-threaded walk counts only the ignore rules it holds":
     let fixture = newFixture()

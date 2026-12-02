@@ -8,34 +8,80 @@ type
     imNone ## No pattern matched the path
     imIgnored ## The last matching pattern excludes the path
     imWhitelisted ## The last matching pattern re-includes the path
+    imUndecided ## The path's matcher work ran out before the patterns decided it
 
   IgnoreRules* = object ## Parsed patterns of one file, in file order.
     patterns*: seq[IgnorePattern]
 
+const maxPathWork = 64 * 1024 * 1024
+  ## Most matcher steps one path may take over all the ignore files that
+  ## apply to it, so hostile rules cannot hold up one path. A path that runs
+  ## out is left undecided.
+
+when defined(shirabeTestHooks):
+  var pathWorkLimit* {.threadvar.}: int
+    ## Lowers `maxPathWork` for tests; zero keeps the built-in limit.
+
+proc pathWork*(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if pathWorkLimit > 0: pathWorkLimit else: maxPathWork
+  else:
+    maxPathWork
+
 proc parseIgnoreRules*(content: string): IgnoreRules =
   IgnoreRules(patterns: parseIgnoreFile(content))
 
-proc parseIgnoreRulesAtMost*(content: string, limit: int): Option[IgnoreRules] =
-  ## Parses an ignore file unless it holds more than `limit` rules.
+proc parseIgnoreRulesAtMost*(
+    content: string, limit: int, maxLineBytes: int, tooLongLines: var int
+): Option[IgnoreRules] =
+  ## Parses an ignore file unless it holds more than `limit` rules. Lines
+  ## longer than `maxLineBytes` are skipped and counted in `tooLongLines`.
   var rules: IgnoreRules
-  if parseIgnoreFileAtMost(content, limit, rules.patterns):
+  if parseIgnoreFileAtMost(content, limit, rules.patterns, maxLineBytes, tooLongLines):
     some(rules)
   else:
     none(IgnoreRules)
 
+proc parseIgnoreRulesAtMost*(content: string, limit: int): Option[IgnoreRules] =
+  ## Parses an ignore file unless it holds more than `limit` rules.
+  var tooLongLines = 0
+  parseIgnoreRulesAtMost(content, limit, high(int), tooLongLines)
+
 proc len*(rules: IgnoreRules): int =
   rules.patterns.len
 
-proc match*(rules: ptr IgnoreRules, path: string, isDir: bool): IgnoreMatch =
+proc match*(
+    rules: ptr IgnoreRules, path: string, isDir: bool, work: var int
+): IgnoreMatch =
   ## Returns the verdict of the last pattern that matches. `path` is
   ## slash-separated and relative to the directory of the ignore file. A
   ## pointer is taken so that a walker can ask about a loaded file without
-  ## copying its patterns.
+  ## copying its patterns. `work` is the remaining matcher work for this
+  ## path, shared by the caller across the files that apply to it. The
+  ## patterns are tried from the last, so when `work` runs out before one
+  ## decides the path, an earlier one could still match and the verdict is
+  ## `imUndecided`.
   if rules == nil:
     return imNone
-  for pattern in rules[].patterns:
-    if pattern.matches(path, isDir):
-      result = if pattern.negated: imWhitelisted else: imIgnored
+  for k in countdown(rules[].patterns.high, 0):
+    if work <= 0:
+      return imUndecided
+    case rules[].patterns[k].matchWithin(path, isDir, work)
+    of mvYes:
+      return if rules[].patterns[k].negated: imWhitelisted else: imIgnored
+    of mvOutOfWork:
+      return imUndecided
+    of mvNo:
+      discard
+  imNone
+
+proc match*(rules: ptr IgnoreRules, path: string, isDir: bool): IgnoreMatch =
+  var work = pathWork()
+  match(rules, path, isDir, work)
+
+proc match*(rules: IgnoreRules, path: string, isDir: bool, work: var int): IgnoreMatch =
+  match(unsafeAddr rules, path, isDir, work)
 
 proc match*(rules: IgnoreRules, path: string, isDir: bool): IgnoreMatch =
-  match(unsafeAddr rules, path, isDir)
+  var work = pathWork()
+  match(unsafeAddr rules, path, isDir, work)

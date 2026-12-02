@@ -36,6 +36,10 @@ the config files left unread (see Features) and the glob limits (see Options):
 
 - Ignore patterns are matched case-sensitively, as in rg, even where git's
   `core.ignorecase` is on (the default on macOS and Windows).
+- An ignore file line longer than 4 KiB is skipped with a warning; git has no
+  such limit. A path whose matching runs out of its work budget is treated as
+  matching no ignore rule, so a directory a rule such as `node_modules/` would
+  prune may be walked. The first such path of a walk is reported.
 - A relative `core.excludesFile`, `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_GLOBAL` is
   resolved from the process's current directory; git resolves it from the top
   of its working tree. rg resolves `core.excludesFile` as shirabe does.
@@ -201,9 +205,12 @@ glob matches is left to the ignore files and the hidden flag:
 `@["*.nim", "!vendor"]` lists the Nim files outside `vendor` and outside the
 ignored directories. An included path is walked even if an ignore file drops
 it, as in rg. Unlike rg, `{a,b}` groups may expand one glob to at most 65536
-patterns holding at most 4 MiB of text. A glob rg would refuse (an unclosed `[`
-or `{`, a reversed range, invalid UTF-8) makes `startFiles` and `startSearch`
-raise `GlobError` before any work starts.
+patterns holding at most 4 MiB of text. A pattern longer than 4 KiB, a merged
+trie of more than 262144 nodes, and all globs together passing 4 MiB or 65536
+patterns are refused too. A path whose glob matching runs out of its work
+budget is left to the ignore files and the hidden flag. A glob rg would refuse
+(an unclosed `[` or `{`, a reversed range, invalid UTF-8) makes `startFiles`
+and `startSearch` raise `GlobError` before any work starts.
 
 | `SearchOptions` | Default | Meaning |
 | --- | --- | --- |
