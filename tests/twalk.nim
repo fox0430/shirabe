@@ -1190,6 +1190,49 @@ suite "walk enumeration":
       if hasRg():
         checkAgainstRg(isolated, fixture.root, defaultWalkOptions())
 
+  when defined(shirabeTestHooks) and defined(linux):
+    test "a listing read in many getdents64 calls loses no entry":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      # A 512-byte buffer holds one entry of a 255-byte name and few of the
+      # short ones, so the listing takes many calls and resumes after the head.
+      var expected: seq[string]
+      let long = repeat('n', 255)
+      discard fixture.file("many/" & long)
+      expected.add nativePath("many/" & long)
+      discard fixture.file("many/.ignore", "*.skip\n")
+      for i in 0 ..< 300:
+        discard fixture.file("many/f" & $i & ".txt")
+        expected.add nativePath("many/f" & $i & ".txt")
+        discard fixture.file("many/g" & $i & ".skip")
+      discard fixture.file("many/sub/inside.txt")
+      expected.add nativePath("many/sub/inside.txt")
+      expected.sort()
+
+      let buffer = direntBufferBytes
+      let head = listingHead
+      defer:
+        direntBufferBytes = buffer
+        listingHead = head
+      direntBufferBytes = 512
+      for lowered in [false, true]:
+        listingHead = (if lowered: 1 else: head)
+        var opts = defaultWalkOptions()
+        opts.sorted = true
+        checkPaths(runWalk(isolated, fixture.root, opts).paths, expected)
+        opts.sorted = false
+        var paths = runWalk(isolated, fixture.root, opts).paths
+        paths.sort()
+        checkPaths(paths, expected)
+        paths = runTeamWalk(fixture.root, opts).paths
+        paths.sort()
+        checkPaths(paths, expected)
+
   test "the visitor can cut an unsorted walk":
     let fixture = newFixture()
     defer:
