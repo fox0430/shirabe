@@ -65,44 +65,45 @@ proc stackFiles(
   collectFiles(stack, root, "", showHidden, diagnostics, result)
   result.sort()
 
-proc checkFiles(
-    isolated: IsolatedEnv,
-    root: string,
-    expected: openArray[string],
-    showHidden = false,
-    sources: set[IgnoreSource] = allIgnoreSources,
+template checkFiles(
+    isolated, root, expected: untyped, showHidden = false, sources = allIgnoreSources
 ) =
-  let actual = stackFiles(isolated, root, showHidden, sources)
-  var wanted = newSeq[string](expected.len)
-  for i in 0 ..< expected.len:
-    wanted[i] = expected[i]
-  wanted.sort()
-  if actual != wanted:
-    checkpoint "stack has: " & $actual
-    checkpoint "wanted: " & $wanted
-  check actual == wanted
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    let actual = stackFiles(isolated, root, showHidden, sources)
+    var wanted = newSeq[string](expected.len)
+    for i in 0 ..< expected.len:
+      wanted[i] = expected[i]
+    wanted.sort()
+    if actual != wanted:
+      checkpoint "stack has: " & $actual
+      checkpoint "wanted: " & $wanted
+    check actual == wanted
 
-proc checkAgainstRg(
-    isolated: IsolatedEnv,
-    root: string,
+template checkAgainstRg(
+    isolated, root: untyped,
     showHidden = false,
-    sources: set[IgnoreSource] = allIgnoreSources,
+    sources = allIgnoreSources,
     checkAncestors = true,
 ) =
-  let actual = stackFiles(isolated, root, showHidden, sources)
-  var args: seq[string]
-  if showHidden:
-    args.add "--hidden"
-  var expected = rgFiles(isolated, root, args, checkAncestors)
-  # rg lists native paths; the stack takes `/` separated ones.
-  when defined(windows):
-    for path in expected.mitems:
-      path = path.replace('\\', '/')
-  expected.sort()
-  if actual != expected:
-    checkpoint "stack has: " & $actual
-    checkpoint "rg has: " & $expected
-  check actual == expected
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    let actual = stackFiles(isolated, root, showHidden, sources)
+    var args: seq[string]
+    if showHidden:
+      args.add "--hidden"
+    var expected = rgFiles(isolated, root, args, checkAncestors)
+    # rg lists native paths; the stack takes `/` separated ones.
+    when defined(windows):
+      for path in expected.mitems:
+        path = path.replace('\\', '/')
+    expected.sort()
+    if actual != expected:
+      checkpoint "stack has: " & $actual
+      checkpoint "rg has: " & $expected
+    check actual == expected
 
 suite "repository markers":
   test "git directory, git files, and jj mark a repository":
@@ -1127,6 +1128,91 @@ suite "input limits":
     # The rules of the oversized file are dropped, so `a.log` shows up.
     check not stack.shouldSkip("a.log", false, false)
     check not stack.shouldSkip("b.txt", false, false)
+
+  test "ignore files over the walk's byte limit only drop their rules":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # Both files fit on their own; together they take a small walk past
+      # the limit, so the nested file's rules are dropped. Leave headroom
+      # above the two files, since an ancestor's `.ignore` is charged too.
+      discard fixture.file(".ignore", "z\n".repeat(30_000) & "*.log\n")
+      discard fixture.file("sub/.ignore", "z\n".repeat(30_000) & "*.tmp\n")
+      discard fixture.file("sub/a.log")
+      discard fixture.file("sub/b.tmp")
+      discard fixture.file("sub/c.txt")
+
+      let previous = runIgnoreBytesLimit
+      runIgnoreBytesLimit = 100_000
+      defer:
+        runIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("sub/a.log", false) == imIgnored
+      check stack.match("sub/b.tmp", false) == imNone
+      stack.pushDir("sub", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the walk's limit" in diagnostics[0]
+        check "100000 bytes" in diagnostics[0]
+        check ".ignore" in diagnostics[0]
+      check stack.match("sub/a.log", false) == imIgnored
+      check stack.match("sub/b.tmp", false) == imNone
+      check stack.match("sub/c.txt", false) == imNone
+    else:
+      skip()
+
+  test "ignore files over the walk's rule limit only drop their rules":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # As with the byte limit, leave headroom for the rules an ancestor's
+      # `.ignore` could add: both files fit alone, together they do not.
+      discard fixture.file(".ignore", "*.log\n" & "z\n".repeat(6_000))
+      discard fixture.file("sub/.ignore", "*.tmp\n" & "z\n".repeat(6_000))
+      discard fixture.file("sub/a.log")
+      discard fixture.file("sub/b.tmp")
+
+      let previous = runIgnoreRulesLimit
+      runIgnoreRulesLimit = 10_000
+      defer:
+        runIgnoreRulesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("sub/a.log", false) == imIgnored
+      stack.pushDir("sub", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the walk's limit" in diagnostics[0]
+        check "10000 rules" in diagnostics[0]
+      check stack.match("sub/a.log", false) == imIgnored
+      check stack.match("sub/b.tmp", false) == imNone
+    else:
+      skip()
 
   test "an ignore line over the length cap is skipped with a message":
     let fixture = newFixture()

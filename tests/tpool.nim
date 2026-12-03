@@ -334,6 +334,29 @@ suite "files run":
     check nextOutcome.state == rsDone
     checkPaths(nextOutcome.paths, all)
 
+  test "settle reports false while a job is still going":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("stuck/f")
+
+    walkHold.store(true)
+    defer:
+      walkHold.store(false)
+
+    let workers = newPool(2)
+    var run = startFiles(workers, fixture.root, defaultWalkOptions(), -1)
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while run.filesRunDebug().pending == 0 and getMonoTime() < deadline:
+      sleep(1)
+    check run.filesRunDebug().pending > 0
+    check not run.settle(0)
+    check run.state() == rsRunning
+
+    walkHold.store(false)
+    let outcome = drain(run)
+    check outcome.state == rsDone
+
   test "the worker limit and a dropped handle":
     let fixture = newFixture()
     defer:

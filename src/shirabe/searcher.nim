@@ -43,6 +43,12 @@ when defined(shirabeTestHooks):
   var testChunkSize* = defaultChunkSize
     ## Test hook: shorten the reads so chunk boundaries land where a test
     ## wants. Zero or a negative value means `defaultChunkSize`.
+  var testReadSizes*: array[64, int]
+    ## Test hook: the sizes a search asked for, in order, while
+    ## `testRecordReads` is true.
+  var testReadCount* = 0 ## Test hook: how many entries of `testReadSizes` are set.
+  var testRecordReads* = false
+    ## Test hook: records the read sizes while a test asks for it.
 
 type
   LineEnd* = enum
@@ -750,8 +756,13 @@ proc searchOpened(
         reportLongLine(path, diagnostics)
         return ssDone
       var nulFound = false
+      let request = min(readSize, room)
+      when defined(shirabeTestHooks):
+        if testRecordReads and testReadCount < testReadSizes.len:
+          testReadSizes[testReadCount] = request
+          inc testReadCount
       try:
-        readInto(source, bytes, min(readSize, room), atEof, nulFound)
+        readInto(source, bytes, request, atEof, nulFound)
         searcher.bom = source.bom
       except IOError as error:
         diagnostics.add "unable to read '" & path & "': " & error.msg

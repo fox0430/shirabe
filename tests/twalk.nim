@@ -278,13 +278,16 @@ proc runTeamWalk(root: string, opts: WalkOptions): WalkOutcome =
   result.status = runWalkJob(addr team, visit, result.diagnostics)
   result.paths = paths
 
-proc checkPaths(actual, expected: openArray[string]) =
-  let a = @actual
-  let e = @expected
-  if a != e:
-    checkpoint "walked: " & $a
-    checkpoint "wanted: " & $e
-  check a == e
+template checkPaths(actual, expected: untyped) =
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    let a: seq[string] = @actual
+    let e: seq[string] = @expected
+    if a != e:
+      checkpoint "walked: " & $a
+      checkpoint "wanted: " & $e
+    check a == e
 
 proc runSwappingWalk(
     root, trigger, leaf, parent, target: string, env: EnvLookup
@@ -410,17 +413,21 @@ proc rgArgs(opts: WalkOptions): seq[string] =
   for glob in opts.globs:
     result.add "--glob=" & glob
 
-proc checkAgainstRg(isolated: IsolatedEnv, root: string, opts = defaultWalkOptions()) =
-  let actual = runWalk(isolated, root, opts).paths
-  let expected = rgFiles(isolated, root, rgArgs(opts))
-  if opts.sorted:
-    checkPaths(actual, expected)
-  else:
-    var a = actual
-    var e = expected
-    a.sort()
-    e.sort()
-    checkPaths(a, e)
+template checkAgainstRg(isolated, root: untyped, opts = defaultWalkOptions()) =
+  ## A template, not a proc, so the checks inside `checkPaths` mark the test
+  ## failed: a proc's body has no test status in scope.
+  block:
+    let walkOpts = opts
+    let actual = runWalk(isolated, root, walkOpts).paths
+    let expected = rgFiles(isolated, root, rgArgs(walkOpts))
+    if walkOpts.sorted:
+      checkPaths(actual, expected)
+    else:
+      var a = actual
+      var e = expected
+      a.sort()
+      e.sort()
+      checkPaths(a, e)
 
 suite "walk enumeration":
   test "returns paths relative to the root with OS separators":
@@ -2014,6 +2021,26 @@ suite "walk batch":
       check outcome.status == wsCut
       check outcome.batches == 1
       check outcome.seen < 100
+
+  test "a cut from the last partial batch ends a single-threaded walk":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    for i in 0 ..< 5:
+      discard fixture.file("d/f" & $i & ".txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    # Fewer files than one batch, so the cut happens when the directory's
+    # last partial batch is flushed.
+    for sorted in [false, true]:
+      var walkOpts = opts
+      walkOpts.sorted = sorted
+      let outcome = runCutBatchedWalk(fixture.root, walkOpts)
+      check outcome.status == wsCut
+      check outcome.batches == 1
+      check outcome.seen == 5
 
   test "a team hands the files of one directory over in one batch":
     let fixture = newFixture()

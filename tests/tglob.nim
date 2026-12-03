@@ -1,12 +1,14 @@
 import std/[options, strutils, unicode, unittest]
 import shirabe/ignore/[glob, globset, override]
 
-proc parseOk(line: string): IgnorePattern =
+template parseOk(line: string): IgnorePattern =
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status is in scope.
   let parsed = parseIgnoreLine(line)
   check parsed.isSome
   parsed.get
 
-proc matchLine(line, path: string, isDir = false): bool =
+template matchLine(line, path: string, isDir = false): bool =
   matches(parseOk(line), path, isDir)
 
 suite "ignore pattern parsing":

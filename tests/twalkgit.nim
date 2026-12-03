@@ -119,30 +119,29 @@ proc expectedPaths(
       result.kept.add file
   result.kept.sort()
 
-proc checkAgainstGit(
-    isolated: IsolatedEnv,
-    fixture: Fixture,
-    tree: Tree,
-    label: string,
-    droppedTotal: var int,
+template checkAgainstGit(
+    isolated, fixture, tree, label: untyped, droppedTotal: untyped
 ) =
-  let expected = expectedPaths(isolated, fixture, tree)
-  let actual = walkPaths(isolated, fixture.root)
-  if expected.kept != actual:
-    var wantedSet = initHashSet[string]()
-    for path in expected.kept:
-      wantedSet.incl path
-    var actualSet = initHashSet[string]()
-    for path in actual:
-      actualSet.incl path
-    for path in tree.files:
-      if (path in wantedSet) != (path in actualSet):
-        checkpoint label & ": differs at " & path & " (git expects " &
-          $(path in wantedSet) & ")"
-    checkpoint label & ": dirs " & $tree.dirs
-    checkpoint label & ": repos " & $tree.repos
-  check expected.kept == actual
-  droppedTotal += expected.dropped
+  ## A template, not a proc: `check` only marks the test failed where the
+  ## test's status variable is in scope.
+  block:
+    let expected = expectedPaths(isolated, fixture, tree)
+    let actual = walkPaths(isolated, fixture.root)
+    if expected.kept != actual:
+      var wantedSet = initHashSet[string]()
+      for path in expected.kept:
+        wantedSet.incl path
+      var actualSet = initHashSet[string]()
+      for path in actual:
+        actualSet.incl path
+      for path in tree.files:
+        if (path in wantedSet) != (path in actualSet):
+          checkpoint label & ": differs at " & path & " (git expects " &
+            $(path in wantedSet) & ")"
+      checkpoint label & ": dirs " & $tree.dirs
+      checkpoint label & ": repos " & $tree.repos
+    check expected.kept == actual
+    droppedTotal += expected.dropped
 
 const
   dirNames =
