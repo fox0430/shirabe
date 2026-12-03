@@ -411,6 +411,138 @@ else:
     else:
       false
 
+  proc typedEntry(
+      dirFd: cint,
+      dir, name: string,
+      dType: int,
+      diagnostics: var seq[string],
+      kind: var EntryKind,
+  ): bool =
+    ## Takes the kind of an entry from its `d_type`, asking fstatat only when
+    ## the file system did not say. Returns false for anything that is not a
+    ## plain file or directory.
+    var useLstat = false
+    when defined(shirabeTestHooks):
+      useLstat = forceLstatTypes
+    if useLstat:
+      return entryKind(dirFd, dir, name, diagnostics, kind)
+    case dType
+    of DT_DIR:
+      kind = ekDirectory
+      true
+    of DT_REG:
+      kind = ekFile
+      true
+    of DT_UNKNOWN:
+      entryKind(dirFd, dir, name, diagnostics, kind)
+    else:
+      false
+
+when defined(posix) and defined(linux):
+  # glibc's fdopendir sets FD_CLOEXEC with fcntl(F_SETFD), which takes the
+  # process's descriptor table lock; with many threads opening directories
+  # that lock is contended enough to stop the walk scaling. The descriptor is
+  # already opened with O_CLOEXEC, so Linux reads it with getdents64 itself.
+  var SYS_getdents64 {.importc, header: "<sys/syscall.h>".}: clong
+
+  proc getdents64(
+    number: clong, fd: clong, buffer: pointer, size: csize_t
+  ): clong {.importc: "syscall", header: "<unistd.h>", varargs, sideEffect.}
+
+  const
+    defaultDirentBufferBytes = 32 * 1024
+    # The offsets of `struct linux_dirent64`, the same on every architecture.
+    direntRecLen = 16
+    direntType = 18
+    direntName = 19
+    # The longest record: a 255-byte name and its NUL after the header,
+    # rounded up to 8 bytes.
+    direntMaxRecord = 280
+
+  when defined(shirabeTestHooks):
+    var direntBufferBytes* = defaultDirentBufferBytes
+      ## Test hook: the getdents64 buffer, lowered so a listing takes many
+      ## calls. Values below the longest record, 280 bytes, are raised to it.
+  else:
+    const direntBufferBytes = defaultDirentBufferBytes
+
+  type OpenedDir = object
+    fd: cint
+    buffer: seq[byte]
+    pos, len: int ## The unread records are `buffer[pos ..< len]`.
+    ended: bool
+
+  proc openEntries(
+      root: RootDirHandle, relDir, dir: string, diagnostics: var seq[string]
+  ): OpenedDir =
+    ## Opens the directory without following a link in its last component.
+    result.fd = openSubDir(root, relDir, dir, diagnostics)
+
+  proc valid(opened: OpenedDir): bool =
+    opened.fd >= 0
+
+  proc closeEntries(opened: var OpenedDir) =
+    if opened.fd >= 0:
+      discard close(opened.fd)
+      opened.fd = -1
+
+  iterator readEntries(
+      opened: var OpenedDir,
+      dir: string,
+      diagnostics: var seq[string],
+      found: var set[DirMarker],
+  ): Entry =
+    ## Reads one opened directory. Only the entry type is inspected, and a stat
+    ## is done only when the file system does not report it. Anything that is
+    ## not a plain file or directory is skipped: symlinks, FIFOs, sockets and
+    ## devices. Every name is noted in `found` first, and a listing that fails
+    ## notes all. Leaving the loop early leaves the rest for the next one.
+    if opened.fd >= 0 and opened.buffer.len == 0:
+      # getdents64 fails with EINVAL when the next record does not fit.
+      let bytes = max(direntBufferBytes, direntMaxRecord)
+      when declared(newSeqUninit):
+        opened.buffer = newSeqUninit[byte](bytes)
+      else:
+        opened.buffer = newSeqUninitialized[byte](bytes)
+    while opened.fd >= 0 and not opened.ended:
+      if opened.pos >= opened.len:
+        let count = getdents64(
+          # syscall reads every argument as a long.
+          SYS_getdents64,
+          clong(opened.fd),
+          addr opened.buffer[0],
+          csize_t(opened.buffer.len),
+        )
+        if count < 0:
+          let error = osLastError()
+          if isInterrupted(error):
+            continue
+          if error == OSErrorCode(ENOENT):
+            # The directory was removed while it was read. glibc's and
+            # musl's readdir end the listing quietly here, and so does rg.
+            opened.ended = true
+            break
+          diagnostics.add "unable to read '" & dir & "': " & osErrorMsg(error)
+          # Names after the failure are unseen, so any may be there.
+          found = allDirMarkers
+          opened.ended = true
+          break
+        if count == 0:
+          opened.ended = true
+          break
+        opened.pos = 0
+        opened.len = int(count)
+      let record = cast[ptr UncheckedArray[byte]](addr opened.buffer[opened.pos])
+      opened.pos += int(cast[ptr uint16](addr record[direntRecLen])[])
+      let name = $cast[cstring](addr record[direntName])
+      if name == "." or name == "..":
+        continue
+      noteDirMarker(name, found)
+      var kind: EntryKind
+      if typedEntry(opened.fd, dir, name, int(record[direntType]), diagnostics, kind):
+        yield Entry(name: name, kind: kind)
+
+elif defined(posix):
   type OpenedDir = object
     handle: ptr DIR
     fd: cint
@@ -472,23 +604,8 @@ else:
         when compiles(dirent.d_type):
           # d_type is int8 on most targets but uint8 on some (DragonFly), so
           # it is widened before being compared with std/posix's int DT_*.
-          var useLstat = false
-          when defined(shirabeTestHooks):
-            useLstat = forceLstatTypes
-          if useLstat:
-            if entryKind(opened.fd, dir, name, diagnostics, kind):
-              yield Entry(name: name, kind: kind)
-          else:
-            case int(dirent.d_type)
-            of DT_DIR:
-              yield Entry(name: name, kind: ekDirectory)
-            of DT_REG:
-              yield Entry(name: name, kind: ekFile)
-            of DT_UNKNOWN:
-              if entryKind(opened.fd, dir, name, diagnostics, kind):
-                yield Entry(name: name, kind: kind)
-            else:
-              discard
+          if typedEntry(opened.fd, dir, name, int(dirent.d_type), diagnostics, kind):
+            yield Entry(name: name, kind: kind)
         else:
           if entryKind(opened.fd, dir, name, diagnostics, kind):
             yield Entry(name: name, kind: kind)
@@ -497,7 +614,7 @@ proc compareEntries(a, b: Entry): int =
   cmp(a.name, b.name)
 
 proc readHead(
-    opened: OpenedDir,
+    opened: var OpenedDir,
     dir: string,
     diagnostics: var seq[string],
     found: var set[DirMarker],
