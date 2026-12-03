@@ -755,30 +755,15 @@ proc cliRun(argv: openArray[string], output: Output, errFile: File, input: File)
   else:
     return runSearch(opts, output, errFile, input)
 
-proc cliMain*(
-    argv: openArray[string], outFile, errFile: File, inFile: File = nil
-): int =
-  ## Runs the command line in `argv` and returns its exit code. A write to
-  ## `outFile` that fails stops the run, which still reports its diagnostics
-  ## to `errFile`, and then raises `IOError`. A failed write to `errFile` is
-  ## dropped. `inFile` is the standard input a search reads for a PATH of
-  ## `-`, or without a PATH when it is a file, a FIFO or a socket; nil gives
-  ## the run none, and `-` is then a path like any other.
+proc runFlushed(
+    argv: openArray[string], outFile, errFile: File, inFile: File
+): (int, cint) =
+  ## Runs `argv` and flushes `outFile`, so an error in the last buffer
+  ## counts like one while the run writes. Returns the exit code and the
+  ## `errno` of the first failed write, -1 if that left `errno` at zero, or
+  ## zero if none failed.
   let output = Output(file: outFile)
-  result = cliRun(argv, output, errFile, inFile)
-  if output.error != 0:
-    raise newException(IOError, "write error: " & $cStrerror(output.error))
-
-proc runMain*(
-    argv: openArray[string], outFile, errFile: File, inFile: File = nil
-): int =
-  ## `cliMain` plus rg's write-error handling. A closed pipe (`| head`, a
-  ## pager that quit) ends the output quietly and keeps the exit code of what
-  ## was done until then, so diagnostics still exit 2. Any other write error
-  ## is reported and exits 2. Flushing here catches an error in the last
-  ## buffer.
-  let output = Output(file: outFile)
-  result = cliRun(argv, output, errFile, inFile)
+  let code = cliRun(argv, output, errFile, inFile)
   # `flushFile` drops the error unless built with nimPreviewCheckedFlush.
   if output.error == 0 and cFflush(outFile) != 0:
     output.error =
@@ -786,8 +771,35 @@ proc runMain*(
         cErrno
       else:
         cint(-1)
-  if output.error != 0 and output.error != cEPIPE:
-    report(errFile, "sb: write error: " & $cStrerror(output.error))
+  (code, output.error)
+
+proc cliMain*(
+    argv: openArray[string], outFile, errFile: File, inFile: File = nil
+): int =
+  ## Runs the command line in `argv` and returns its exit code. A write to
+  ## `outFile` that fails stops the run, which still reports its diagnostics
+  ## to `errFile`, and then raises `IOError`. A failed flush of `outFile`
+  ## after the run also raises `IOError`. A failed write to `errFile` is
+  ## dropped. `inFile` is the
+  ## standard input a search reads for a PATH of `-`, or without a PATH when
+  ## it is a file, a FIFO or a socket; nil gives the run none, and `-` is
+  ## then a path like any other.
+  let (code, error) = runFlushed(argv, outFile, errFile, inFile)
+  if error != 0:
+    raise newException(IOError, "write error: " & $cStrerror(error))
+  code
+
+proc runMain*(
+    argv: openArray[string], outFile, errFile: File, inFile: File = nil
+): int =
+  ## `cliMain` plus rg's write-error handling. A closed pipe (`| head`, a
+  ## pager that quit) ends the output quietly and keeps the exit code of what
+  ## was done until then, so diagnostics still exit 2. Any other write error
+  ## is reported and exits 2.
+  let (code, error) = runFlushed(argv, outFile, errFile, inFile)
+  result = code
+  if error != 0 and error != cEPIPE:
+    report(errFile, "sb: write error: " & $cStrerror(error))
     return exitError
 
 proc main*() =
