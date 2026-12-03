@@ -1484,8 +1484,9 @@ proc startWalk(
 
   if s.root.contains('\0'):
     diagnostics.add "unable to read '" & s.root & "': the path contains a NUL byte"
-    if report != nil:
-      report()
+    # No `report` here, as in `walkParsed`: the caller hands `diagnostics` on
+    # once the job returns, and a `report` that raised here would leave the
+    # team unstarted.
     withLock s.lock:
       s.done = true
       s.state = wtsStarted
