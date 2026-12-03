@@ -1710,3 +1710,33 @@ suite "matcher work per path":
       check stack.match(deep & "/f", false) == imNone
     else:
       skip()
+
+  test "a directory the length or separator rules out is not charged":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      let deep = repeat('d', 100)
+      discard fixture.file(".ignore", "x\n")
+      discard fixture.file(deep & "/.ignore", "nomatch\n")
+      var stack = newTestStack(isolated, fixture.root, {isDotIgnore})
+      var diagnostics: seq[string]
+      stack.pushDir(deep, diagnostics)
+      check diagnostics.len == 0
+
+      let previous = pathWorkLimit
+      defer:
+        pathWorkLimit = previous
+      # "x" is shorter than the 100-byte directory, so only the root file's
+      # one pattern step is charged.
+      pathWorkLimit = 50
+      check stack.match("x", false) == imIgnored
+      # A path the length and separator let through is charged the full
+      # directory, even when its prefix differs.
+      let sibling = repeat('e', 100) & "/x"
+      check stack.match(sibling, false) == imUndecided
+    else:
+      skip()
