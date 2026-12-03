@@ -1255,13 +1255,18 @@ proc unpark(s: ptr WalkTeamShared, taken: int): int =
   result = clamp(queuedTasks(s) - taken, 0, s.parked)
   s.parked -= result
 
+proc unparkResumed(s: ptr WalkTeamShared): int =
+  ## Counts the left jobs to resume once the pause flag is lowered. Each job
+  ## that a signal is waking takes a queued task. The caller holds `s.lock`.
+  unpark(s, s.signalled)
+
 proc resumeWalkTeam*(team: ptr WalkTeam): int =
   ## Tells how many of the jobs that left the caller should start again,
   ## after it lowered the pause flag.
   if team == nil or team.shared == nil:
     return 0
   withLock team.shared.lock:
-    result = unpark(team.shared, 0)
+    result = unparkResumed(team.shared)
 
 proc takeSlot(s: ptr WalkTeamShared): tuple[slot: int, owned: bool] =
   ## Picks a free deque. Past `workers` jobs the last one is shared. The
@@ -1873,6 +1878,37 @@ when defined(shirabeTestHooks):
         while s.files.len > queued:
           discard s.files.popLast()
         s.parked = left
+
+  proc signalResuming*(
+      team: WalkTeam, tasks: int, parked: int
+  ): tuple[woken, resumed: int] =
+    ## Queues `tasks` tasks and wakes waiting jobs for them, then counts the
+    ## left jobs to resume as `resumeWalkTeam` does, with `parked` jobs left
+    ## and no pause raised, all in one lock turn: the count is taken before
+    ## the woken jobs take the lock back. The tasks and the left jobs are
+    ## taken back before the lock is released, so a woken job finds nothing.
+    if team.shared != nil:
+      let s = team.shared
+      withLock s.lock:
+        let queued = s.files.len
+        let left = s.parked
+        s.parked = parked
+        for _ in 0 ..< tasks:
+          s.files.addLast ""
+        result.woken = wakeWaiting(s, tasks)
+        result.resumed = unparkResumed(s)
+        while s.files.len > queued:
+          discard s.files.popLast()
+        s.parked = left
+
+  proc countSignalled*(team: WalkTeam, jobs: int) =
+    ## Counts `jobs` more waiting jobs that a signal is waking, with no job
+    ## behind them, so none takes the lock back and a queued task stays
+    ## queued. A negative count takes them back.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        team.shared.waiting += jobs
+        team.shared.signalled += jobs
 
   proc parkedJobs*(team: WalkTeam): int =
     ## Reports the optional jobs that left and were not resumed.
