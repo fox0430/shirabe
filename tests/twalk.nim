@@ -1906,6 +1906,88 @@ suite "walk team":
       check "visitor failed" in res.diagnostics[0]
     check res.visited.len == 1
 
+  test "a paused optional job leaves after its task and is resumed":
+    # A proc, so the visitor captures locals rather than globals.
+    proc run() =
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("top.txt")
+      discard fixture.file("a/f.txt")
+      discard fixture.file("b/f.txt")
+      var opts = defaultWalkOptions()
+      opts.ignoreFiles = {}
+      var pause: Atomic[bool]
+      var team = newWalkTeam(fixture.root, opts, 2, pause = addr pause)
+      defer:
+        destroyWalkTeam(team)
+      var visited: seq[string]
+      let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        visited.add path
+        # The team is paused while the root is read.
+        if visited.len == 1:
+          pause.store(true)
+        true
+      var diagnostics: seq[string]
+      var resumed = 0
+      let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
+        resumed += count
+
+      # The job finishes the root, then leaves instead of taking a child.
+      check runWalkJob(addr team, visit, diagnostics, optional = true, resume = resume) ==
+        wsLeft
+      check visited == @["top.txt"]
+      check parkedJobs(team) == 1
+      check resumed == 0
+
+      pause.store(false)
+      check resumeWalkTeam(addr team) == 1
+      check parkedJobs(team) == 0
+      check runWalkJob(addr team, visit, diagnostics, optional = true, resume = resume) ==
+        wsDone
+      check visited.sorted == @["a" / "f.txt", "b" / "f.txt", "top.txt"]
+      check diagnostics.len == 0
+
+    run()
+
+  test "a resume that raises fails the team instead of losing a task":
+    # A proc, so the visitor captures locals rather than globals.
+    proc run() =
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("a/f.txt")
+      discard fixture.file("b/f.txt")
+      var opts = defaultWalkOptions()
+      opts.ignoreFiles = {}
+      var pause: Atomic[bool]
+      var team = newWalkTeam(fixture.root, opts, 2, pause = addr pause)
+      defer:
+        destroyWalkTeam(team)
+      let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        true
+      var diagnostics: seq[string]
+      let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
+        raise newException(IOError, "resume failed")
+
+      # An optional job leaves with the root queued, so the next job resumes it.
+      pause.store(true)
+      check runWalkJob(addr team, visit, diagnostics, optional = true, resume = resume) ==
+        wsLeft
+      pause.store(false)
+      # The job reads the root and holds one child as `resume` raises.
+      check runWalkJob(addr team, visit, diagnostics, resume = resume) == wsFailed
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "resume failed" in diagnostics[0]
+      # A held child left behind would keep the walk from ending.
+      check processingDirs(team) == 0
+      # The optional job that was not started is still out of the team.
+      check parkedJobs(team) == 1
+      check runWalkJob(addr team, visit, diagnostics) == wsFailed
+
+    run()
+
   test "child ignore files are loaded when the child is visited":
     let fixture = newFixture()
     defer:

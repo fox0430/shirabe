@@ -74,7 +74,8 @@ type
 
   WalkResume* = proc(count: int) {.closure, gcsafe.}
     ## Starts `count` of the optional jobs that left the team again. Called
-    ## without the team lock.
+    ## without the team lock. One that raises starts none of them, since the
+    ## team counts all `count` as left again.
 
   WalkStatus* = enum
     wsDone ## The walk completed; diagnostics may describe unreadable paths
@@ -1446,6 +1447,8 @@ proc runWalkJob*(
   ## work while others may still make some, or when the team is paused. A job
   ## that queues work calls `resume` to start such jobs again, so a team with
   ## optional jobs passes it to all of them, and one job must not be optional.
+  ## A `resume` that raises is told in `diagnostics` and fails a team that
+  ## is still walking, as a visitor that raises does.
   ## A team with `queueFiles` takes no optional jobs: files are also queued in
   ## the middle of a directory, where no job that left is started again. Such
   ## a job raises `ValueError` and fails the team, so the jobs already running
@@ -1486,57 +1489,66 @@ proc runWalkJob*(
 
   var status = wsDone
   var idled = idle == nil
+  # The task this job took while it handed over the last one's results, so
+  # that one lock turn ends a directory and starts the next.
+  var next: WalkTask
+  var haveNext = false
   while true:
     var task: WalkTask
     var haveTask = false
     var callIdle = false
-    withLock s.lock:
-      while true:
-        if s.state == wtsFailed:
-          status = wsFailed
-          break
-        if s.state == wtsCut:
-          status = wsCut
-          break
-        if s.state == wtsStopped:
-          status = wsStopped
-          break
-        if s.done:
-          break
-        if s.stop != nil and s.stop[].load():
-          s.state = wtsStopped
-          dropTasks(s)
-          broadcast s.cond
-          status = wsStopped
-          break
-        if optional and raised(s.pause):
-          inc s.parked
-          status = wsLeft
-          break
-        if popTask(s, slot, task):
-          if task.files.len == 0:
-            inc s.processing
-          else:
-            # This may be the last file: the waiting jobs then end now, not
-            # when it is visited.
+    if haveNext:
+      task = move next
+      haveNext = false
+      haveTask = true
+    else:
+      withLock s.lock:
+        while true:
+          if s.state == wtsFailed:
+            status = wsFailed
+            break
+          if s.state == wtsCut:
+            status = wsCut
+            break
+          if s.state == wtsStopped:
+            status = wsStopped
+            break
+          if s.done:
+            break
+          if s.stop != nil and s.stop[].load():
+            s.state = wtsStopped
+            dropTasks(s)
+            broadcast s.cond
+            status = wsStopped
+            break
+          if optional and raised(s.pause):
+            inc s.parked
+            status = wsLeft
+            break
+          if popTask(s, slot, task):
+            if task.files.len == 0:
+              inc s.processing
+            else:
+              # This may be the last file: the waiting jobs then end now, not
+              # when it is visited.
+              endIfDrained(s)
+            haveTask = true
+            break
+          if s.processing == 0:
             endIfDrained(s)
-          haveTask = true
-          break
-        if s.processing == 0:
-          endIfDrained(s)
-          break
-        if not idled:
-          callIdle = true
-          break
-        if optional:
-          # The others may be stuck in the file system, so this job does not
-          # hold its worker for work that may never come.
-          inc s.parked
-          status = wsLeft
-          break
-        inc s.waiting
-        wait(s.cond, s.lock)
-        dec s.waiting
+            break
+          if not idled:
+            callIdle = true
+            break
+          if optional:
+            # The others may be stuck in the file system, so this job does not
+            # hold its worker for work that may never come.
+            inc s.parked
+            status = wsLeft
+            break
+          inc s.waiting
+          wait(s.cond, s.lock)
+          dec s.waiting
     if callIdle:
       # Outside the lock, so look for work again before waiting.
       idled = true
@@ -1549,29 +1561,45 @@ proc runWalkJob*(
     var files: seq[string]
     var children: seq[WalkTask]
     var completed = false
-    var raised = false
+    var taskRaised = false
     try:
       completed = processWalkTask(
         s, slot, task, visit, visitBatch, diagnostics, children, files, report, warn
       )
     except CatchableError as error:
-      raised = true
+      taskRaised = true
       diagnostics.add "internal error while walking: " & error.msg
     var resumed = 0
+    # A completed task leaves the team started and not stopped, cut or
+    # failed, so this job takes its next task in the same lock turn without
+    # the checks above. An optional job that the pause asks to leave goes
+    # back to them.
+    var takeNext = false
     withLock s.lock:
       if completed and s.state == wtsStarted and not s.cancelled.load() and
           not s.failed.load() and (s.stop == nil or not s.stop[].load()):
-        let woken = wakeWaiting(s, children.len + files.len)
+        takeNext = not (optional and raised(s.pause))
+        let added = children.len + files.len
+        # This job takes one of the new tasks itself, so no waiting job is
+        # woken for it.
+        let woken = wakeWaiting(
+          s,
+          if takeNext:
+            max(added - 1, 0)
+          else:
+            added,
+        )
         for child in children.mitems:
           s.deques[slot].addLast move(child)
         for file in files.mitems:
           s.files.addLast move(file)
-        # This job takes one of the tasks itself.
+        # A paused team resumes no job, so the count need not tell whether
+        # this job takes a task.
         if resume != nil:
           resumed = unpark(s, woken + 1)
       else:
         completed = false
-        if raised or s.failed.load():
+        if taskRaised or s.failed.load():
           s.failed.store(true)
           s.state = wtsFailed
           status = wsFailed
@@ -1587,9 +1615,42 @@ proc runWalkJob*(
       children.setLen(0)
       if task.files.len == 0:
         dec s.processing
+      if takeNext and popTask(s, slot, next):
+        haveNext = true
+        if next.files.len == 0:
+          inc s.processing
       endIfDrained(s)
     if resumed > 0:
-      resume(resumed)
+      try:
+        resume(resumed)
+      except CatchableError as error:
+        # An internal error, so the team fails as when a visitor raises. A
+        # team that another job already ended keeps its state, and one that
+        # read everything only lacks helpers it no longer needs, so this job
+        # visits the files it holds. Either way the error is told.
+        diagnostics.add "internal error while walking: " & error.msg
+        withLock s.lock:
+          # The jobs that `unpark` counted were not started.
+          s.parked += resumed
+          if s.state == wtsStarted and not s.done:
+            s.failed.store(true)
+            s.state = wtsFailed
+            dropTasks(s)
+            broadcast s.cond
+          if s.state != wtsStarted:
+            if haveNext:
+              if next.files.len == 0:
+                dec s.processing
+              next = default(WalkTask)
+              haveNext = false
+            status =
+              case s.state
+              of wtsFailed: wsFailed
+              of wtsCut: wsCut
+              of wtsStopped: wsStopped
+              else: status
+        if not haveNext:
+          break
     if not completed:
       break
   if ownsSlot:
@@ -1598,6 +1659,12 @@ proc runWalkJob*(
   status
 
 when defined(shirabeTestHooks):
+  proc processingDirs*(team: WalkTeam): int =
+    ## Reports the directories that jobs took and did not finish.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        result = team.shared.processing
+
   proc parkedJobs*(team: WalkTeam): int =
     ## Reports the optional jobs that left and were not resumed.
     if team.shared != nil:
