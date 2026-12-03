@@ -778,6 +778,33 @@ suite "stop and errors":
     check hits.len == 0
     check diagnostics.len == 0
 
+  test "a flush that searches again with the same searcher raises ValueError":
+    # A second search would reset the first one's hit count and limit.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let path = fixture.file("three.txt", "hit\nhit\nhit\n")
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    let flush: HitFlusher = proc(
+        batch: var seq[Hit], diagnostics: var seq[string]
+    ): bool {.closure, gcsafe.} =
+      var inner: seq[Hit]
+      var innerDiagnostics: seq[string]
+      {.cast(gcsafe).}:
+        discard searchFile(searcher, path, "three.txt", inner, innerDiagnostics)
+      true
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    expect ValueError:
+      discard searchFile(
+        searcher, path, "three.txt", hits, diagnostics, flush = flush, flushAt = 1
+      )
+    # The searcher is free again once the raise has left the search.
+    hits.setLen(0)
+    check searchFile(searcher, path, "three.txt", hits, diagnostics, maxHits = 2) ==
+      ssCut
+    check hits.len == 2
+
   test "a symlink is not followed when the walk asks not to":
     let fixture = newFixture()
     defer:

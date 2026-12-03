@@ -93,9 +93,11 @@ type
 
   Searcher* = object
     ## Built by `newSearcher`; the search entry points raise `ValueError` on
-    ## a zero `Searcher`.
+    ## a zero `Searcher`, and when a flush calls them on the `Searcher` whose
+    ## search it serves.
     matcher: Matcher
     initialized: bool ## Set by `newSearcher`; the entry points refuse a zero value
+    busy: bool ## A search is running; a second one would reset its state
     cap: int
     crlf: bool
     gatheredBytes: int ## Text of the hits gathered since the flush was last called
@@ -137,6 +139,10 @@ type
     boCut
     boStopped ## The flush callback stopped the file
     boLimit
+
+proc `=copy`(dest: var Searcher, src: Searcher) {.error.}
+  ## A copy made during a search would keep `busy` set, and every entry
+  ## point would refuse it.
 
 proc c_memchr(
   s: pointer, c: cint, n: csize_t
@@ -700,6 +706,8 @@ proc reportLongLine(path: string, diagnostics: var seq[string]) =
 proc resetFileState(searcher: var Searcher) =
   if not searcher.initialized:
     raise newException(ValueError, "the searcher is not initialized")
+  if searcher.busy:
+    raise newException(ValueError, "the searcher is already searching")
   searcher.binary = false
   searcher.binaryOffset = -1
   searcher.binaryStopped = false
@@ -841,6 +849,9 @@ proc searchFileBody(
   ## component that became a link; `searchFile`, `searchFileBelow` and
   ## `searchFileAt` choose which opening policy to use.
   resetFileState(searcher)
+  searcher.busy = true
+  defer:
+    searcher.busy = false
   if path.contains('\0') or absPath.contains('\0') or name.contains('\0'):
     # A C string ends at the first NUL, so opening one would resolve a
     # different path than the one named here.
@@ -897,7 +908,8 @@ proc searchFile*(
   ## reports `ssCut`, so a file with exactly `maxHits` hits ends as `ssDone`.
   ## Unreadable files, a line over 16 MiB and the matcher's step limit become
   ## entries in `diagnostics`, and the search carries on with other files.
-  ## Raises `ValueError` when `searcher` was not built by `newSearcher`.
+  ## Raises `ValueError` when `searcher` was not built by `newSearcher`, or
+  ## when `flush` searches again with the same `searcher`.
   ##
   ## The file is read in chunks. A UTF-8 byte order mark is dropped, a UTF-16
   ## one switches the decoding to UTF-8, and other encodings are searched as
@@ -1031,6 +1043,9 @@ proc searchStream*(
   ##
   ## The rest works as in `searchFile`.
   resetFileState(searcher)
+  searcher.busy = true
+  defer:
+    searcher.busy = false
   if stop != nil and stop[].load():
     return ssStopped
   searchOpened(
