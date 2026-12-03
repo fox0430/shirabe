@@ -1565,7 +1565,8 @@ proc runWalkJob*(
   ## that queues work calls `resume` to start such jobs again, so a team with
   ## optional jobs passes it to all of them, and one job must not be optional.
   ## A `resume` that raises is told in `diagnostics` and fails a team that
-  ## is still walking, as a visitor that raises does.
+  ## is still walking, as a visitor that raises does. An `idle` that raises
+  ## is told the same way and fails the team unless it was cut or stopped.
   ## A team with `queueFiles` takes no optional jobs: files are also queued in
   ## the middle of a directory, where no job that left is started again. Such
   ## a job raises `ValueError` and fails the team, so the jobs already running
@@ -1669,7 +1670,27 @@ proc runWalkJob*(
     if callIdle:
       # Outside the lock, so look for work again before waiting.
       idled = true
-      idle()
+      try:
+        idle()
+      except CatchableError as error:
+        # An internal error, so the team fails as when a visitor raises. A
+        # team that another job already ended keeps its state, and the error
+        # is still told. This job holds no task, and ends here so that its
+        # slot is given back.
+        diagnostics.add "internal error while walking: " & error.msg
+        withLock s.lock:
+          if s.state == wtsStarted and not s.done:
+            s.failed.store(true)
+            s.state = wtsFailed
+            dropTasks(s)
+            broadcast s.cond
+          status =
+            case s.state
+            of wtsFailed: wsFailed
+            of wtsCut: wsCut
+            of wtsStopped: wsStopped
+            else: status
+        break
       continue
     if not haveTask:
       break
@@ -1781,6 +1802,14 @@ when defined(shirabeTestHooks):
     if team.shared != nil:
       withLock team.shared.lock:
         result = team.shared.processing
+
+  proc takenSlots*(team: WalkTeam): int =
+    ## Reports the deques that running jobs own.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        for i in 0 ..< team.shared.workers:
+          if team.shared.slotTaken[i]:
+            inc result
 
   proc parkedJobs*(team: WalkTeam): int =
     ## Reports the optional jobs that left and were not resumed.
