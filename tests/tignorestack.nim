@@ -2,6 +2,7 @@
 
 import std/[algorithm, options, os, random, sets, strtabs, strutils, unittest]
 import shirabe/ignore/stack
+import shirabe/ignore/[glob, globset]
 import support/[fixture, gitignore, oracle]
 when not defined(windows):
   from std/posix import mkfifo
@@ -1623,3 +1624,89 @@ suite "random trees":
         finally:
           fixture.remove()
           isolated.remove()
+
+suite "matcher work per path":
+  test "the last component is found once for all the files along a path":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # Ignore files above the root, at the root and below it, so each kind
+      # of base is asked about the path.
+      var dir = ""
+      for i in 0 ..< 4:
+        discard fixture.file(dir & ".ignore", "nomatch" & $i & "\n")
+        discard fixture.file(dir & ".rgignore", "nomatch" & $i & "\n")
+        dir.add "d" & $i & "/"
+      discard fixture.file(dir & ".ignore", "*.log\n")
+      var stack = newTestStack(isolated, fixture.path("d0/d1"), {isDotIgnore})
+      var diagnostics: seq[string]
+      stack.pushDir("d2", diagnostics)
+      stack.pushDir("d2/d3", diagnostics)
+      check diagnostics.len == 0
+
+      let path = "d2/d3/" & repeat('n', 200) & ".log"
+      nameScanBytes = 0
+      check stack.match(path, false) == imIgnored
+      check nameScanBytes <= path.len
+      let kept = "d2/d3/" & repeat('n', 200) & ".txt"
+      nameScanBytes = 0
+      check stack.match(kept, false) == imNone
+      check nameScanBytes <= kept.len
+    else:
+      skip()
+
+  test "ignore files above the root still match after the path is shared":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.file(".ignore", "/b/c/top.txt\n")
+    discard fixture.file("b/.ignore", "/c/mid.txt\nc/x/\n")
+    discard fixture.file("b/c/.ignore", "")
+    let stack = newTestStack(isolated, fixture.path("b/c"), {isDotIgnore})
+    check stack.match("top.txt", false) == imIgnored
+    check stack.match("mid.txt", false) == imIgnored
+    check stack.match("x", true) == imIgnored
+    check stack.match("x", false) == imNone
+    check stack.match("y/top.txt", false) == imNone
+    check stack.match("y/mid.txt", false) == imNone
+    # A copy, as each walk task holds, sees the same files above the root.
+    let copied = stack
+    check copied.match("top.txt", false) == imIgnored
+    check copied.match("mid.txt", false) == imIgnored
+    check copied.match("x", true) == imIgnored
+    check copied.match("y/top.txt", false) == imNone
+    check stack.match("top.txt", false) == imIgnored
+
+  test "finding a directory's files in a path is charged":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      let deep = repeat('d', 100)
+      discard fixture.file(deep & "/.ignore", "nomatch\n")
+      var stack = newTestStack(isolated, fixture.root, {isDotIgnore})
+      var diagnostics: seq[string]
+      stack.pushDir(deep, diagnostics)
+      check diagnostics.len == 0
+
+      let previous = pathWorkLimit
+      defer:
+        pathWorkLimit = previous
+      # One pattern step fits, the comparison of the 100-byte directory
+      # does not.
+      pathWorkLimit = 50
+      check stack.match(deep & "/f", false) == imUndecided
+      pathWorkLimit = 200
+      check stack.match(deep & "/f", false) == imNone
+    else:
+      skip()
