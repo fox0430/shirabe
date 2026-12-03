@@ -2031,6 +2031,48 @@ suite "walk team":
 
     run()
 
+  test "an idle that raises fails the team and gives the slot back":
+    # A proc, so the visitor captures locals rather than globals.
+    proc run() =
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("top.txt")
+      discard fixture.file("a/f.txt")
+      var opts = defaultWalkOptions()
+      opts.ignoreFiles = {}
+      var team = newWalkTeam(fixture.root, opts, 2)
+      defer:
+        destroyWalkTeam(team)
+      let idle: WalkIdle = proc() {.closure, gcsafe.} =
+        raise newException(IOError, "idle failed")
+      let quiet: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        true
+      var other: seq[string]
+      var otherStatus = wsDone
+      var slotsDuring = -1
+      var visits = 0
+      let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        inc visits
+        if visits == 1:
+          # This job holds the root, so a second job finds no task and idles.
+          otherStatus = runWalkJob(addr team, quiet, other, idle)
+          slotsDuring = takenSlots(team)
+        true
+      var diagnostics: seq[string]
+      check runWalkJob(addr team, visit, diagnostics) == wsFailed
+      check otherStatus == wsFailed
+      check other.len == 1
+      if other.len == 1:
+        check "idle failed" in other[0]
+      # Only the job that is still reading the root keeps its slot.
+      check slotsDuring == 1
+      check takenSlots(team) == 0
+      check processingDirs(team) == 0
+      check diagnostics.len == 0
+
+    run()
+
   test "child ignore files are loaded when the child is visited":
     let fixture = newFixture()
     defer:
