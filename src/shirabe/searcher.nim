@@ -761,6 +761,7 @@ proc searchOpened(
         if testRecordReads and testReadCount < testReadSizes.len:
           testReadSizes[testReadCount] = request
           inc testReadCount
+      let readFrom = bytes.len
       try:
         readInto(source, bytes, request, atEof, nulFound)
         searcher.bom = source.bom
@@ -779,7 +780,11 @@ proc searchOpened(
           searcher.binaryOffset = chunkStart + indexOfByte(bytes, '\0', 0, bytes.len)
       # Only the line this read started on can pass the limit: the lines
       # after its newline fit in one read, so each is shorter than the read.
-      let firstNl = indexOfByte(bytes, '\n', 0, bytes.len)
+      # What came before this read holds no newline (the carried tail ends
+      # after the last one, and an earlier read here found none), so only
+      # the new bytes are looked at; a stream's short reads would otherwise
+      # scan a long line again on every read.
+      let firstNl = indexOfByte(bytes, '\n', readFrom, bytes.len)
       var lineLen = if firstNl >= 0: firstNl else: bytes.len
       if searcher.crlf and lineLen > 0 and bytes[lineLen - 1] == '\r':
         dec lineLen

@@ -995,6 +995,19 @@ when defined(posix):
       check res.hits[0].text == "hit"
       check res.hits[1].line == 2
 
+    test "a newline several reads into a line ends the line there":
+      # The line spans three reads and its newline is the first byte of the
+      # third. A read that missed it would wait for the pipe to close before
+      # the line is searched.
+      let res = searchPipe(
+        @["hit-x", "yz", "\nmore"], pause = 50, closeAfter = 2000, stopAtFirst = true
+      )
+      check res.status == ssStopped
+      check res.elapsed < initDuration(milliseconds = 1000)
+      check res.hits.len == 1
+      check res.hits[0].line == 1
+      check res.hits[0].text == "hit-xyz"
+
     test "a stream line grows the read past its first chunk":
       when defined(shirabeTestHooks):
         # With four-byte reads, the first full read leaves the line open, so
