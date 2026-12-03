@@ -149,6 +149,9 @@ type
       ## Files no job has taken yet. Jobs take these before they read another
       ## directory, so the queue does not grow with the tree.
     waiting: int ## Jobs that wait for work
+    signalled: int
+      ## Waiting jobs that a signal was sent to and that have not taken the
+      ## lock back yet, so a later `wakeWaiting` does not count them again
     parked: int ## Optional jobs that left and were not resumed
     processing: int
       ## Jobs that read a directory. A job that only visits a file is not
@@ -1276,11 +1279,31 @@ proc dropTasks(s: ptr WalkTeamShared) =
   s.files = default(Deque[string])
 
 proc wakeWaiting(s: ptr WalkTeamShared, tasks: int): int {.discardable.} =
-  ## Wakes a waiting job for each new task and returns their number. The
-  ## caller holds `s.lock`.
-  result = min(tasks, s.waiting)
+  ## Wakes a waiting job for each new task and returns their number. Jobs
+  ## that an earlier signal is already waking are not counted. The caller
+  ## holds `s.lock`.
+  assert s.signalled <= s.waiting
+  result = clamp(tasks, 0, s.waiting - s.signalled)
+  s.signalled += result
   for _ in 0 ..< result:
     signal s.cond
+
+proc wakeForNew(s: ptr WalkTeamShared, added: int, takeNext, resume: bool): int =
+  ## Wakes waiting jobs for `added` tasks that the caller queued, one of
+  ## which it takes itself when `takeNext`, and counts the left jobs to
+  ## resume when `resume`. The caller holds `s.lock`.
+  wakeWaiting(
+    s,
+    if takeNext:
+      max(added - 1, 0)
+    else:
+      added,
+  )
+  # Each job that a signal is waking, by this call or an earlier one, takes
+  # a queued task, and so does this job. A paused team resumes no job, so
+  # the count need not tell whether this job takes one.
+  if resume:
+    result = unpark(s, s.signalled + 1)
 
 proc halting(s: ptr WalkTeamShared): bool =
   s.cancelled.load() or s.failed.load() or (s.stop != nil and s.stop[].load())
@@ -1668,6 +1691,12 @@ proc runWalkJob*(
           inc s.waiting
           wait(s.cond, s.lock)
           dec s.waiting
+          # A job woken by a broadcast or spuriously may take the count of
+          # one that a signal is still waking. That job is then counted
+          # again and may get one signal too many, and a left job may be
+          # resumed for nothing, but no wake is lost.
+          if s.signalled > 0:
+            dec s.signalled
     if callIdle:
       # Outside the lock, so look for work again before waiting.
       idled = true
@@ -1719,23 +1748,13 @@ proc runWalkJob*(
           not s.failed.load() and (s.stop == nil or not s.stop[].load()):
         takeNext = not (optional and raised(s.pause))
         let added = children.len + files.len
-        # This job takes one of the new tasks itself, so no waiting job is
-        # woken for it.
-        let woken = wakeWaiting(
-          s,
-          if takeNext:
-            max(added - 1, 0)
-          else:
-            added,
-        )
         for child in children.mitems:
           s.deques[slot].addLast move(child)
         for file in files.mitems:
           s.files.addLast move(file)
-        # A paused team resumes no job, so the count need not tell whether
-        # this job takes a task.
-        if resume != nil:
-          resumed = unpark(s, woken + 1)
+        # This job takes one of the new tasks itself, so no waiting job is
+        # woken for it.
+        resumed = wakeForNew(s, added, takeNext, resume != nil)
       else:
         completed = false
         if taskRaised or s.failed.load():
@@ -1811,6 +1830,49 @@ when defined(shirabeTestHooks):
         for i in 0 ..< team.shared.workers:
           if team.shared.slotTaken[i]:
             inc result
+
+  proc waitingJobs*(team: WalkTeam): int =
+    ## Reports the jobs that wait for work.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        result = team.shared.waiting
+
+  proc signalledJobs*(team: WalkTeam): int =
+    ## Reports the waiting jobs that a signal is waking.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        result = team.shared.signalled
+
+  proc wakeWaitingJobs*(team: WalkTeam, tasks: openArray[int]): seq[int] =
+    ## Wakes waiting jobs for each count of new tasks in one lock turn, as
+    ## jobs that queue work before the woken ones take the lock back, and
+    ## reports how many each woke.
+    if team.shared != nil:
+      withLock team.shared.lock:
+        for n in tasks:
+          result.add wakeWaiting(team.shared, n)
+
+  proc queueResuming*(team: WalkTeam, counts: openArray[int], parked: int): seq[int] =
+    ## Queues each count of tasks in one lock turn, as jobs that finish a
+    ## directory and take one of its children, with `parked` jobs left, and
+    ## reports how many left jobs each resumes. The tasks and the left jobs
+    ## are taken back before the lock is released, so a woken job finds
+    ## nothing.
+    if team.shared != nil:
+      let s = team.shared
+      withLock s.lock:
+        let queued = s.files.len
+        let left = s.parked
+        s.parked = parked
+        for n in counts:
+          for _ in 0 ..< n:
+            s.files.addLast ""
+          result.add wakeForNew(s, n, takeNext = true, resume = true)
+          if s.files.len > queued:
+            discard s.files.popLast()
+        while s.files.len > queued:
+          discard s.files.popLast()
+        s.parked = left
 
   proc parkedJobs*(team: WalkTeam): int =
     ## Reports the optional jobs that left and were not resumed.

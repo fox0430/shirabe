@@ -2102,6 +2102,77 @@ suite "walk team":
     check reports.load() == 0
     check other.len == 0
 
+  test "a job that a signal is waking is not woken again":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("stuck/f")
+    var c: TeamStopContext
+    c.team = newWalkTeam(fixture.root, defaultWalkOptions(), 2)
+    defer:
+      destroyWalkTeam(c.team)
+
+    # One job holds `stuck`, so the other finds no task and waits.
+    walkHold.store(true)
+    defer:
+      walkHold.store(false)
+    var threads: array[2, Thread[TeamStopArg]]
+    for i in 0 ..< threads.len:
+      createThread(threads[i], teamStopWorker, TeamStopArg(context: addr c, slot: i))
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while waitingJobs(c.team) == 0 and getMonoTime() < deadline:
+      sleep(1)
+    check waitingJobs(c.team) == 1
+
+    # The second count comes before the woken job takes the lock back, so
+    # no job is left for it to wake.
+    check wakeWaitingJobs(c.team, [1, 1]) == @[1, 0]
+    while (signalledJobs(c.team) > 0 or waitingJobs(c.team) == 0) and
+        getMonoTime() < deadline:
+      sleep(1)
+    # The woken job found no task and waits again, and a signal reaches it.
+    check wakeWaitingJobs(c.team, [1]) == @[1]
+
+    walkHold.store(false)
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsDone)
+
+  test "a left job is not resumed for a task a signalled job takes":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("stuck/f")
+    var c: TeamStopContext
+    c.team = newWalkTeam(fixture.root, defaultWalkOptions(), 2)
+    defer:
+      destroyWalkTeam(c.team)
+
+    # One job holds `stuck`, so the other finds no task and waits.
+    walkHold.store(true)
+    defer:
+      walkHold.store(false)
+    var threads: array[2, Thread[TeamStopArg]]
+    for i in 0 ..< threads.len:
+      createThread(threads[i], teamStopWorker, TeamStopArg(context: addr c, slot: i))
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while waitingJobs(c.team) == 0 and getMonoTime() < deadline:
+      sleep(1)
+    check waitingJobs(c.team) == 1
+
+    # The first job queues 2 tasks, signals the waiting job for one and
+    # takes the other. Before the signalled job takes the lock back, a second
+    # job queues 2 more and takes one of the 3. The signalled job takes
+    # another, so 1 is left for a left job.
+    check queueResuming(c.team, [2, 2], parked = 2) == @[0, 1]
+
+    walkHold.store(false)
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsDone)
+
   test "child ignore files are loaded when the child is visited":
     let fixture = newFixture()
     defer:
