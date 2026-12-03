@@ -278,6 +278,39 @@ suite "ignore pattern matching":
     check not wildmatch(chain, "a/y")
     check wildmatch("a/" & repeat("**/", 500) & "x", "a/b/c/d/x")
 
+  test "a chain of ** segments is read as one":
+    check parseOk("a/**/**/b").text == "a/**/b"
+    check parseOk("/" & repeat("**/", 1360) & "q?").text == "/**/q?"
+    check parseOk("x/**/***").text == "x/**"
+    check parseOk("**/***/**/y").text == "**/y"
+    # The pattern stays anchored by the `/` it lost.
+    check parseOk("**/**").text == "**"
+    check parseOk("**/**").anchored
+    # Only whole `**` segments go; escapes and classes are read past.
+    check parseOk("**/**x").text == "**/**x"
+    check parseOk("a\\**/**/b").text == "a\\**/**/b"
+    check parseOk("[**/**]/**/**").text == "[**/**]/**"
+    check parseOk("**\\/**").text == "**\\/**"
+
+    check matchLine("a/**/**/b", "a/b")
+    check matchLine("a/**/**/b", "a/m/n/b")
+    check not matchLine("a/**/**/b", "x/a/b")
+    check matchLine("**/**", "a/b/c")
+
+  test "wildcard bytes count only patterns the matcher reads":
+    check parseOk("foo").matcherBytes == 0
+    check parseOk("*.o").matcherBytes == 0
+    check parseOk("build*").matcherBytes == 0
+    check parseOk("a?c").matcherBytes == 3
+    check parseOk("/*.o").matcherBytes == 4
+    check parseOk("!src/*.rs/").matcherBytes == 8
+    let rules = parseIgnoreRules("foo\n*.o\na?c\n/*.o\n")
+    check rules.matcherBytes == 7
+    # A long run of stars counts as the `**` the matcher reads.
+    check parseOk("a/" & repeat('*', 3000)).matcherBytes == 4
+    check parseOk("/x" & repeat('*', 3000) & "y").matcherBytes == 5
+    check parseOk("/x***y").matcherBytes == 5
+
   test "long star runs mean the same as **":
     let run = repeat('*', 1_000)
     check matchLine(run & "/x", "a/b/x")
