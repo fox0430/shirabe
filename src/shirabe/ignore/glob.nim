@@ -644,6 +644,46 @@ proc shapeOf(text: string): PatternShape =
   else:
     psMatcher
 
+proc collapseStarStarSegments(text: string): string =
+  ## Copies `text`, replacing a `**` segment followed by more `**` segments
+  ## with one. Each matches any number of directories, so a chain matches
+  ## what one does, while the matcher would keep a state for every link.
+  if text.find("**/**") < 0:
+    return text
+  result = newStringOfCap(text.len)
+  var i = 0
+  while i < text.len:
+    case text[i]
+    of '\\':
+      result.add text[i]
+      if i + 1 < text.len:
+        result.add text[i + 1]
+      i += 2
+    of '[':
+      let cls = matchClass(text, i, '\0')
+      if not cls.valid:
+        result.add '['
+        inc i
+      else:
+        result.add text[i ..< cls.next]
+        i = cls.next
+    of '*':
+      let e = starEnd(text, i)
+      result.add text[i ..< e]
+      var next = e
+      if isStarStarAtSegmentBoundary(text, i, e):
+        # Skip each `/` and `**` segment that follows, as the matcher reads
+        # them: a run of two or more stars between slashes or at the end.
+        while next + 1 < text.len and text[next] == '/' and text[next + 1] == '*':
+          let after = starEnd(text, next + 1)
+          if not isStarStarAtSegmentBoundary(text, next + 1, after):
+            break
+          next = after
+      i = next
+    else:
+      result.add text[i]
+      inc i
+
 proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   ## Parses `line[0 ..< stop]` as one pattern line. A glob also drops the
   ## backslash before its trailing `/`, as rg does.
@@ -710,7 +750,12 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
       anchored = true
       break
 
-  let text = line[start ..< stop]
+  # A glob keeps its text, since rg reads it with rules of its own.
+  let text =
+    if isGlob:
+      line[start ..< stop]
+    else:
+      collapseStarStarSegments(line[start ..< stop])
   result = some(
     IgnorePattern(
       text: text,
@@ -731,6 +776,19 @@ proc withText*(pattern: IgnorePattern, text: string): IgnorePattern =
   result.literal = not hasWildcard(text)
   result.shape = shapeOf(text)
   result.prefilter = prefilterOf(text, patternStart(text))
+
+proc matcherBytes*(pattern: IgnorePattern): int =
+  ## The bytes of `pattern` the matcher may track as states when it tries a
+  ## path: none for one a compare decides, a literal or a `*.o` or `build*`
+  ## without `/`, and its whole text otherwise, with long runs of stars
+  ## counted as the `**` the matcher reads. A path's matcher work grows with
+  ## these bytes, so a walk holds a path to a limit on their sum.
+  if pattern.literal or (pattern.shape != psMatcher and not pattern.anchored):
+    0
+  elif pattern.prefilter.longStarRun:
+    collapseStarRuns(pattern.text).len
+  else:
+    pattern.text.len
 
 proc parseIgnoreLine*(line: string): Option[IgnorePattern] =
   ## Parses one ignore file line without its newline. Returns none for blank

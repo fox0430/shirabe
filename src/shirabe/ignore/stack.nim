@@ -47,6 +47,7 @@ type
   RuleCost = object ## What ignore files count against the limits of a path.
     bytes: int
     rules: int
+    matcher: int ## `matcherBytes` of the rules
 
   PathCost = object ## What a path counts against the limits: the rules in effect on it.
     dot: RuleCost ## `.ignore` and `.rgignore` files along the path
@@ -124,11 +125,14 @@ type
 const allIgnoreSources* = {isGit, isGitExclude, isGitGlobal, isDotIgnore}
 
 proc `+`(a, b: RuleCost): RuleCost {.inline.} =
-  RuleCost(bytes: a.bytes + b.bytes, rules: a.rules + b.rules)
+  RuleCost(
+    bytes: a.bytes + b.bytes, rules: a.rules + b.rules, matcher: a.matcher + b.matcher
+  )
 
 proc `+=`(a: var RuleCost, b: RuleCost) {.inline.} =
   a.bytes += b.bytes
   a.rules += b.rules
+  a.matcher += b.matcher
 
 proc total(cost: PathCost): RuleCost {.inline.} =
   cost.dot + cost.git
@@ -502,6 +506,8 @@ proc bytesText(bytes: int): string =
   ## A byte count as a person reads it, for a diagnostic.
   if bytes mod (1024 * 1024) == 0:
     $(bytes div (1024 * 1024)) & " MiB"
+  elif bytes mod 1024 == 0:
+    $(bytes div 1024) & " KiB"
   else:
     $bytes & " bytes"
 
@@ -556,6 +562,11 @@ const
     ## Most ignore rules one path may have in effect. A rule costs more memory
     ## than its line, so short lines are held to this rather than to the byte
     ## limit.
+  maxPathMatcherBytes = 16 * 1024
+    ## Most `matcherBytes` the rules in effect on one path may hold. The
+    ## matcher's work on a path grows with them, so this keeps a hostile file
+    ## from taking long over every path. Real ignore files hold a few KiB at
+    ## most; a compare decides most patterns and counts for nothing.
 
 when defined(shirabeTestHooks):
   var pathIgnoreBytesLimit* = 0
@@ -563,6 +574,9 @@ when defined(shirabeTestHooks):
     ## Zero keeps the built-in limit.
   var pathIgnoreRulesLimit* = 0
     ## Test hook: lowers the path's rule limit, as `pathIgnoreBytesLimit` does.
+  var pathMatcherBytesLimit* = 0
+    ## Test hook: lowers the path's limit on `matcherBytes`, as
+    ## `pathIgnoreBytesLimit` does.
 
 proc ignoreBytesLimit(): int {.inline.} =
   when defined(shirabeTestHooks):
@@ -576,9 +590,20 @@ proc ignoreRulesLimit(): int {.inline.} =
   else:
     maxPathIgnoreRules
 
+proc matcherBytesLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if pathMatcherBytesLimit > 0: pathMatcherBytesLimit else: maxPathMatcherBytes
+  else:
+    maxPathMatcherBytes
+
+proc overLimit(cost: RuleCost): bool {.inline.} =
+  cost.bytes > ignoreBytesLimit() or cost.rules > ignoreRulesLimit() or
+    cost.matcher > matcherBytesLimit()
+
 proc limitText(): string =
   ## The limits as a person reads them, for a diagnostic.
-  bytesText(ignoreBytesLimit()) & " or " & $ignoreRulesLimit() & " rules"
+  bytesText(ignoreBytesLimit()) & ", " & $ignoreRulesLimit() & " rules or " &
+    bytesText(matcherBytesLimit()) & " of wildcard patterns"
 
 proc limitMessage(path: string): string =
   "ignore rules over the limit for one path (" & limitText() & "): '" & path &
@@ -620,7 +645,13 @@ proc loadRules(
   if rules.get.len == 0:
     result.rules = rules
     return
-  result.cost = RuleCost(bytes: content.get.len, rules: rules.get.len)
+  let cost = RuleCost(
+    bytes: content.get.len, rules: rules.get.len, matcher: rules.get.matcherBytes
+  )
+  if overLimit(used + cost):
+    diagnostics.add limitMessage(path)
+    return
+  result.cost = cost
   result.rules = rules
 
 proc loadInto(
@@ -744,9 +775,7 @@ proc enterRepoGlobal(
   cost.git = RuleCost()
   if global == nil:
     return true
-  let total = cost.total
-  if total.bytes + global.cost.bytes > ignoreBytesLimit() or
-      total.rules + global.cost.rules > ignoreRulesLimit():
+  if overLimit(cost.total + global.cost):
     if arena == nil or not arena.globalOverReported.exchange(true):
       problems.add "global ignore file over the limit for one path (" & limitText() &
         "): '" & global.path & "'; left out in each repository it does not fit"
@@ -781,9 +810,9 @@ proc pushDir*(
   ## With `skipEmpty`, a directory that adds no rules of its own is not
   ## recorded, so a caller that never pops it keeps only the levels that
   ## matter. An ignore file or git file that cannot be read, is over 8 MiB,
-  ## or would take the rules in effect on the path past 64 MiB or a million
-  ## rules only drops its rules; the message goes to `warn`, or to
-  ## `diagnostics` without one. `present` holds the names the directory's
+  ## or would take the rules in effect on the path past 64 MiB, a million
+  ## rules or 16 KiB of wildcard patterns only drops its rules; the message
+  ## goes to `warn`, or to `diagnostics` without one. `present` holds the names the directory's
   ## listing showed; the others are not looked for.
   if not stack.active:
     return

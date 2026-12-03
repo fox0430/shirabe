@@ -1220,6 +1220,53 @@ suite "input limits":
     else:
       skip()
 
+  test "ignore files over the path's wildcard limit only drop their rules":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # Each file holds 60 bytes of wildcard patterns and many literals,
+      # which a compare decides and the limit does not count.
+      discard
+        fixture.file(".ignore", "*.log\n" & "x?y\n".repeat(20) & "lit\n".repeat(500))
+      discard fixture.file("sub/.ignore", "*.tmp\n" & "x?z\n".repeat(20))
+      discard fixture.file("sub/deep/.ignore", "*.json\n")
+      discard fixture.file("sub/a.log")
+      discard fixture.file("sub/b.tmp")
+      discard fixture.file("sub/deep/c.json")
+
+      let previous = pathMatcherBytesLimit
+      pathMatcherBytesLimit = 100
+      defer:
+        pathMatcherBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("sub/a.log", false) == imIgnored
+      stack.pushDir("sub", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check "100 bytes of wildcard patterns" in diagnostics[0]
+      check stack.match("sub/a.log", false) == imIgnored
+      check stack.match("sub/b.tmp", false) == imNone
+      # A file of patterns a compare decides still fits.
+      stack.pushDir("sub/deep", diagnostics)
+      check diagnostics.len == 1
+      check stack.match("sub/deep/c.json", false) == imIgnored
+    else:
+      skip()
+
   test "ignore files above the root count against the path's limit":
     when defined(shirabeTestHooks):
       let fixture = newFixture()

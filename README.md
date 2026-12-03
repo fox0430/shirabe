@@ -181,10 +181,11 @@ rules would drop may then appear.
 
 An ignore file over 8 MiB or a git config over 1 MiB is a warning: it is
 skipped and the run carries on. So is an ignore file that would take the rules
-in effect on a path past 64 MiB of ignore files or a million rules; the limit
-is per path, so a walk lists the same files on any number of threads. A line
-over 16 MiB is a diagnostic, and the rest of that file is skipped. A run keeps
-at most 1000 warnings and 1000 diagnostics.
+in effect on a path past 64 MiB of ignore files, a million rules or 16 KiB of
+wildcard patterns (patterns a plain compare decides, such as `foo`, `*.o` or
+`build*`, do not count); the limit is per path, so a walk lists the same files
+on any number of threads. A line over 16 MiB is a diagnostic, and the rest of
+that file is skipped. A run keeps at most 1000 warnings and 1000 diagnostics.
 
 ### Options
 

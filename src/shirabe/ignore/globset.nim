@@ -50,6 +50,11 @@ proc parseIgnoreRulesAtMost*(content: string, limit: int): Option[IgnoreRules] =
 proc len*(rules: IgnoreRules): int =
   rules.patterns.len
 
+proc matcherBytes*(rules: IgnoreRules): int =
+  ## The sum of `matcherBytes` over the patterns.
+  for pattern in rules.patterns:
+    result += pattern.matcherBytes
+
 proc match*(
     rules: ptr IgnoreRules, path: string, isDir: bool, work: var int, start = 0
 ): IgnoreMatch =
