@@ -1,7 +1,7 @@
 ## Tests searching one file in chunks: hit fields, encodings, binary chunks,
 ## long lines, the text cut, the step limit, limits and the stop flag.
 
-import std/[atomics, os, strutils, unicode, unittest]
+import std/[atomics, os, sequtils, strutils, unicode, unittest]
 import shirabe/[searcher, walk]
 import support/fixture
 
@@ -591,6 +591,27 @@ suite "limits":
     let exact = searchFixture(fixture, "many.txt", "a", maxHits = 3)
     check exact.status == ssDone
     check exact.hits.len == 3
+
+  test "maxHits cuts on a match chunks after the limit":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # With 4-byte chunks the first chunk holds both hits on lines 1 and 2,
+    # the next two hold no match, and the last holds the match on line 7.
+    discard fixture.file("late.txt", "a\na\nb\nb\nb\nb\na\n")
+    discard fixture.file("none.txt", "a\na\nb\nb\nb\nb\n")
+
+    let cut = searchFixture(fixture, "late.txt", "a", maxHits = 2, chunkSize = 4)
+    check cut.status == ssCut
+    check cut.hits.mapIt(it.line) == @[1, 2]
+
+    let exact = searchFixture(fixture, "none.txt", "a", maxHits = 2, chunkSize = 4)
+    check exact.status == ssDone
+    check exact.hits.mapIt(it.line) == @[1, 2]
+
+    let all = searchFixture(fixture, "late.txt", "a", maxHits = 3, chunkSize = 4)
+    check all.status == ssDone
+    check all.hits.mapIt(it.line) == @[1, 2, 7]
 
   test "maxHits counts only the hits of this call":
     let fixture = newFixture()
