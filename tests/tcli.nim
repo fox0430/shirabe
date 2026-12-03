@@ -649,6 +649,20 @@ when defined(linux):
       check code == 2
       check readFile(errPath) == "sb: write error: " & "No space left on device\n"
 
+    test "cliMain raises on an error in the last buffer":
+      # `--version` fits in the buffer, so only the flush at the end writes.
+      let output = newFixture()
+      defer:
+        output.remove()
+      var outFile = open("/dev/full", fmWrite)
+      var errFile = open(output.path("stderr.txt"), fmWrite)
+      try:
+        expect IOError:
+          discard cliMain(["--version"], outFile, errFile)
+      finally:
+        outFile.close()
+        errFile.close()
+
 suite "cli files":
   setup:
     savedEnv = saveProcessEnv()
@@ -1528,7 +1542,6 @@ when defined(posix):
     var errFile = open(errPath, fmWrite)
     try:
       result.code = cliMain(args, outFile, errFile, inFile)
-      outFile.flushFile()
       result.output = readPty(master)
     finally:
       outFile.close()
