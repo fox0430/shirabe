@@ -11,6 +11,7 @@
 
 import std/[algorithm, atomics, locks, options, os, pathnorm, strutils, syncio]
 import ./globset
+from ./glob import nameStart
 import ./readlimit
 from ./gitconfig import EnvLookup, globalIgnorePath, platformWindows, systemEnv
 
@@ -42,7 +43,9 @@ type
     ## directory that holds an ignore file.
     kind: PathBaseKind
     rel: string ## Directory below the walk root, slash-separated
-    prefix: string ## Walk root below the base directory, with a trailing `/`
+    prefixLen: int
+      ## Length of the walk root below the base directory, with a trailing
+      ## `/`. That text is the tail of the stack's `abovePrefix`.
 
   RuleCost = object ## What ignore files count against the limits of a path.
     bytes: int
@@ -112,6 +115,10 @@ type
     ## source and stops the arena from reusing them; the arena frees them.
     active: bool
     root: string
+    abovePrefix: string
+      ## The walk root below its topmost ancestor, with a trailing `/`. The
+      ## prefix of every base above the root is a tail of it, so a path is
+      ## rewritten once for all of them.
     ignoreFiles: set[IgnoreSource]
     tracksRepos: bool
     top: ptr LevelNode
@@ -303,7 +310,7 @@ proc aboveBase(ancestor, root: string): PathBase =
   if suffix.len == 0:
     PathBase(kind: bkRoot)
   else:
-    PathBase(kind: bkAbove, prefix: suffix & "/")
+    PathBase(kind: bkAbove, prefixLen: suffix.len + 1)
 
 when defined(gcDestructors):
   # ORC and ARC share one heap, so the nodes live outside it and any thread
@@ -410,6 +417,7 @@ proc releaseStack(stack: var IgnoreStack) =
   let arena = stack.arena
   stack.active = false
   stack.root = ""
+  stack.abovePrefix = ""
   stack.ignoreFiles = {}
   stack.tracksRepos = false
   stack.top = nil
@@ -431,6 +439,7 @@ proc `=copy`(dest: var IgnoreStack, src: IgnoreStack) =
   `=destroy`(dest)
   dest.active = src.active
   dest.root = src.root
+  dest.abovePrefix = src.abovePrefix
   dest.ignoreFiles = src.ignoreFiles
   dest.tracksRepos = src.tracksRepos
   dest.top = src.top
@@ -968,6 +977,8 @@ proc newIgnoreStack*(
       break
     current = next
   ancestors.reverse()
+  if ancestors.len > 0:
+    result.abovePrefix = relativeSuffix(ancestors[0], result.root) & "/"
 
   var repoAbs = ""
   if result.tracksRepos:
@@ -1039,22 +1050,49 @@ proc newIgnoreStack*(
   result.rootLevel = result.top
   ready = true
 
+type PathView = object
+  ## What the ignore files of a stack need of one path, each found or built
+  ## at most once per path.
+  nameAt: int ## Where the last component of the path begins
+  above: string ## `abovePrefix` and the path, built on first use
+
 proc matchRules(
-    rules: ptr IgnoreRules, base: PathBase, path: string, isDir: bool, work: var int
+    stack: ptr IgnoreStack,
+    rules: ptr IgnoreRules,
+    base: PathBase,
+    path: string,
+    view: var PathView,
+    isDir: bool,
+    work: var int,
 ): IgnoreMatch =
   ## Most directories have no ignore file, so an empty file is turned down
-  ## before the path is rewritten for it.
+  ## before the path is looked at for it.
   if rules == nil or rules[].patterns.len == 0:
     return imNone
   case base.kind
   of bkRoot:
-    result = rules.match(path, isDir, work)
+    result = rules.match(path, isDir, work, nameAt = view.nameAt)
   of bkAbove:
-    result = rules.match(base.prefix & path, isDir, work)
+    let full = stack.abovePrefix.len
+    assert base.prefixLen in 1 .. full
+    if view.above.len == 0:
+      view.above = stack.abovePrefix & path
+    result = rules.match(
+      view.above,
+      isDir,
+      work,
+      start = full - base.prefixLen,
+      nameAt = full + view.nameAt,
+    )
   of bkUnder:
-    if base.rel.len > 0 and path.len > base.rel.len and path.startsWith(base.rel) and
-        path[base.rel.len] == '/':
-      result = rules.match(path, isDir, work, start = base.rel.len + 1)
+    # The comparison reads up to the base's depth for each file along the
+    # path, so it is charged like matcher work.
+    let rel = base.rel.len
+    work -= rel
+    if rel > 0 and path.len > rel and path[rel] == '/' and path.startsWith(base.rel):
+      if work <= 0:
+        return imUndecided
+      result = rules.match(path, isDir, work, start = rel + 1, nameAt = view.nameAt)
 
 proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   ## Decides a path by source strength first and depth second: `.rgignore`,
@@ -1068,16 +1106,19 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
     return matchPtr(stack, slashForm(path), isDir)
 
   var work = pathWork()
+  var view = PathView(nameAt: nameStart(path))
   if isDotIgnore in stack.ignoreFiles:
     var level = stack.top
     while level != nil:
-      let verdict = matchRules(addr level.rgignore, level.base, path, isDir, work)
+      let verdict =
+        matchRules(stack, addr level.rgignore, level.base, path, view, isDir, work)
       if verdict != imNone:
         return verdict
       level = level.parent
     level = stack.top
     while level != nil:
-      let verdict = matchRules(addr level.ignore, level.base, path, isDir, work)
+      let verdict =
+        matchRules(stack, addr level.ignore, level.base, path, view, isDir, work)
       if verdict != imNone:
         return verdict
       level = level.parent
@@ -1088,17 +1129,20 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
       var level = stack.top
       while level != nil:
         if level.gitGeneration == repo.generation:
-          let verdict = matchRules(addr level.gitignore, level.base, path, isDir, work)
+          let verdict =
+            matchRules(stack, addr level.gitignore, level.base, path, view, isDir, work)
           if verdict != imNone:
             return verdict
         level = level.parent
     if isGitExclude in stack.ignoreFiles:
-      let verdict = matchRules(addr repo.exclude, repo.base, path, isDir, work)
+      let verdict =
+        matchRules(stack, addr repo.exclude, repo.base, path, view, isDir, work)
       if verdict != imNone:
         return verdict
     if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil and repo.usesGlobal:
-      let verdict =
-        matchRules(addr stack.globalRules.rules, repo.base, path, isDir, work)
+      let verdict = matchRules(
+        stack, addr stack.globalRules.rules, repo.base, path, view, isDir, work
+      )
       if verdict != imNone:
         return verdict
 

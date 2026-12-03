@@ -56,7 +56,12 @@ proc matcherBytes*(rules: IgnoreRules): int =
     result += pattern.matcherBytes
 
 proc match*(
-    rules: ptr IgnoreRules, path: string, isDir: bool, work: var int, start = 0
+    rules: ptr IgnoreRules,
+    path: string,
+    isDir: bool,
+    work: var int,
+    start = 0,
+    nameAt = -1,
 ): IgnoreMatch =
   ## Returns the verdict of the last pattern that matches. `path` is
   ## slash-separated and relative to the directory of the ignore file. A
@@ -67,12 +72,19 @@ proc match*(
   ## decides the path, an earlier one could still match and the verdict is
   ## `imUndecided`. With `start`, only `path[start .. ^1]` is matched, as if
   ## it were the whole path; it must follow a `/` or begin the path.
+  ## `nameAt` is where the last component of `path` begins, as `nameStart`
+  ## gives it; a caller matching one path against many files finds it once.
+  ## A negative value has it found here.
   if rules == nil or rules[].patterns.len == 0:
     return imNone
   assert start == 0 or (start in 1 .. path.len and path[start - 1] == '/')
   # The last `/` is at or after `start - 1`, so the last component of the
   # tail begins where that of the whole path does.
-  let nameAt = nameStart(path)
+  let nameAt =
+    if nameAt < 0:
+      nameStart(path)
+    else:
+      nameAt
   for k in countdown(rules[].patterns.high, 0):
     if work <= 0:
       return imUndecided
