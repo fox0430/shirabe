@@ -2073,6 +2073,35 @@ suite "walk team":
 
     run()
 
+  test "a team refuses a NUL root without calling report":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt")
+    var team = newWalkTeam(fixture.root & "\0suffix", defaultWalkOptions(), 2)
+    defer:
+      destroyWalkTeam(team)
+    var reports: Atomic[int]
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      true
+    # The caller hands the diagnostics on once the job returns, so a `report`
+    # here would only add a way for the team to be left unstarted.
+    let report: WalkReport = proc() {.closure, gcsafe.} =
+      discard reports.fetchAdd(1)
+      raise newException(IOError, "report failed")
+    var diagnostics: seq[string]
+    check runWalkJob(addr team, visit, diagnostics, report = report) == wsDone
+    check reports.load() == 0
+    check diagnostics.len == 1
+    if diagnostics.len == 1:
+      check "NUL byte" in diagnostics[0]
+    # A job that comes later finds the team ended instead of waiting for it
+    # to start.
+    var other: seq[string]
+    check runWalkJob(addr team, visit, other, report = report) == wsDone
+    check reports.load() == 0
+    check other.len == 0
+
   test "child ignore files are loaded when the child is visited":
     let fixture = newFixture()
     defer:
