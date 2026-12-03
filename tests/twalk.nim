@@ -1993,6 +1993,54 @@ suite "walk team":
 
     run()
 
+  test "a resume after the pause does not count a task a signalled job takes":
+    # A proc, so the visitor captures locals rather than globals.
+    proc run() =
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("top.txt")
+      discard fixture.file("a/f.txt")
+      discard fixture.file("b/f.txt")
+      var opts = defaultWalkOptions()
+      opts.ignoreFiles = {}
+      var pause: Atomic[bool]
+      var team = newWalkTeam(fixture.root, opts, 2, pause = addr pause)
+      defer:
+        destroyWalkTeam(team)
+      var visited: seq[string]
+      let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        visited.add path
+        # The team is paused while the root is read.
+        if visited.len == 1:
+          pause.store(true)
+        true
+      var diagnostics: seq[string]
+      let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
+        discard
+
+      # The job finishes the root, then leaves with `a` and `b` queued.
+      check runWalkJob(addr team, visit, diagnostics, optional = true, resume = resume) ==
+        wsLeft
+      check parkedJobs(team) == 1
+
+      # Two waiting jobs are signalled for `a` and `b` and have not taken the
+      # lock back when the pause is lowered, so the left job stays left.
+      countSignalled(team, 2)
+      pause.store(false)
+      check resumeWalkTeam(addr team) == 0
+      check parkedJobs(team) == 1
+
+      # Without them the left job is resumed for the tasks.
+      countSignalled(team, -2)
+      check resumeWalkTeam(addr team) == 1
+      check runWalkJob(addr team, visit, diagnostics, optional = true, resume = resume) ==
+        wsDone
+      check visited.sorted == @["a" / "f.txt", "b" / "f.txt", "top.txt"]
+      check diagnostics.len == 0
+
+    run()
+
   test "a resume that raises fails the team instead of losing a task":
     # A proc, so the visitor captures locals rather than globals.
     proc run() =
@@ -2166,6 +2214,39 @@ suite "walk team":
     # job queues 2 more and takes one of the 3. The signalled job takes
     # another, so 1 is left for a left job.
     check queueResuming(c.team, [2, 2], parked = 2) == @[0, 1]
+
+    walkHold.store(false)
+    for i in 0 ..< threads.len:
+      joinThread(threads[i])
+    for i in 0 ..< c.statuses.len:
+      check c.statuses[i].load() == ord(wsDone)
+
+  test "a resume does not count a task a signalled job takes":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("stuck/f")
+    var c: TeamStopContext
+    c.team = newWalkTeam(fixture.root, defaultWalkOptions(), 2)
+    defer:
+      destroyWalkTeam(c.team)
+
+    # One job holds `stuck`, so the other finds no task and waits.
+    walkHold.store(true)
+    defer:
+      walkHold.store(false)
+    var threads: array[2, Thread[TeamStopArg]]
+    for i in 0 ..< threads.len:
+      createThread(threads[i], teamStopWorker, TeamStopArg(context: addr c, slot: i))
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while waitingJobs(c.team) == 0 and getMonoTime() < deadline:
+      sleep(1)
+    check waitingJobs(c.team) == 1
+
+    # A job queues 1 task and signals the waiting job for it. The left jobs
+    # are counted before the signalled job takes the lock back, so no task
+    # is left for a left job.
+    check signalResuming(c.team, 1, parked = 1) == (woken: 1, resumed: 0)
 
     walkHold.store(false)
     for i in 0 ..< threads.len:
