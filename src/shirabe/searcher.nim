@@ -451,7 +451,8 @@ proc searchBuffer(
   ## `boCut` and is not added. `flush` is called once a positive `flushAt`
   ## of hits or a positive `flushBytes` of their text has gathered, whichever
   ## comes first. `nextLine` is the number of the line that follows the last
-  ## newline, for the carried tail.
+  ## newline, for the carried tail; once `maxHits` hits are in, it stops
+  ## counting and no longer holds a line number, so it must not be read.
   var pos = 0
   var line = firstLine
   while pos < searchLen:
@@ -461,10 +462,14 @@ proc searchBuffer(
     except RegexLimitError:
       diagnostics.add "search step limit reached in '" & path & "'"
       return boLimit
+    let full = maxHits > 0 and searcher.hitsProduced >= maxHits
     if found.isNone:
-      line += countNewlines(bytes, pos, searchLen)
+      # Past the limit a match only cuts the file and adds no hit, so the
+      # line numbers are not needed.
+      if not full:
+        line += countNewlines(bytes, pos, searchLen)
       break
-    if maxHits > 0 and searcher.hitsProduced >= maxHits:
+    if full:
       return boCut
     let span = found.get
     let matchStart = span.a
