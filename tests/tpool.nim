@@ -5,6 +5,7 @@ import
   std/[algorithm, atomics, monotimes, os, random, sequtils, strutils, times, unittest]
 when defined(posix):
   import std/posix
+import shirabe/ignore/stack
 import shirabe/pool
 import shirabe/walk
 import support/fixture
@@ -577,6 +578,46 @@ suite "parallel files run":
         check res.state == rsDone
         check res.diagnostics.len == 0
         check sortedPaths(res.paths) == expected
+
+  test "the ignore rule limit leaves every walker the same files":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      # A global ignore file on the machine would take part of the tiny limit.
+      let savedEnv = saveProcessEnv()
+      let envScratch = newFixture("shirabe-pool-env-")
+      defer:
+        restoreProcessEnv(savedEnv)
+        envScratch.remove()
+      isolateProcessEnv(envScratch)
+      # The root and each child hold four rules. A single-threaded walk
+      # holds the root and one child at a time; a parallel walk keeps the
+      # rules of every directory it loaded.
+      discard fixture.file(".ignore", "q1\nq2\nq3\nq4\n")
+      for d in 0 ..< 3:
+        discard fixture.file("d" & $d & "/.ignore", "q1\nq2\nq3\n*.log\n")
+        discard fixture.file("d" & $d & "/x.log")
+        discard fixture.file("d" & $d & "/y.txt")
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 8
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      # Every path fits, so no walker drops a file or warns.
+      let single = runFiles(fixture.root, defaultWalkOptions(), threads = 1)
+      let expected = sortedPaths(single.paths)
+      check expected.len == 3
+      check single.warnings.len == 0
+      check single.diagnostics.len == 0
+      for threads in [2, 3, 4, 8]:
+        checkpoint "threads " & $threads
+        let res = runFiles(fixture.root, defaultWalkOptions(), threads = threads)
+        check res.state == rsDone
+        check sortedPaths(res.paths) == expected
+        check res.warnings.len == 0
+        check res.diagnostics.len == 0
 
   test "random trees agree between one job and several":
     var rng = initRand(0x5A2B)

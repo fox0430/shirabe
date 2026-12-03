@@ -44,9 +44,16 @@ type
     rel: string ## Directory below the walk root, slash-separated
     prefix: string ## Walk root below the base directory, with a trailing `/`
 
-  RuleCost = object ## What ignore files count against a walk's limits.
+  RuleCost = object ## What ignore files count against the limits of a path.
     bytes: int
     rules: int
+
+  PathCost = object ## What a path counts against the limits: the rules in effect on it.
+    dot: RuleCost ## `.ignore` and `.rgignore` files along the path
+    git: RuleCost
+      ## The global file, `info/exclude` and `.gitignore` files of the
+      ## repository the path is in. A nested repository replaces them, since
+      ## the outer repository's rules stop applying there.
 
   LevelNode = object ## One directory's ignore files. Immutable once filled.
     parent: ptr LevelNode
@@ -55,7 +62,7 @@ type
     gitignore: IgnoreRules
     ignore: IgnoreRules
     rgignore: IgnoreRules
-    cost: RuleCost ## What the three files count in the arena
+    entered: PathCost ## What the path counted before this level
     startsRepo: bool
 
   RepoNode = object
@@ -63,10 +70,16 @@ type
     generation: int
     base: PathBase ## Repository root relative to the walk root
     exclude: IgnoreRules
-    cost: RuleCost ## What `exclude` counts in the arena
+    usesGlobal: bool
+      ## The global rules fit the path's limits where it entered the
+      ## repository, so they apply in it
 
   RulesBox = object ## The global ignore file, shared by every stack of a walk.
     rules: IgnoreRules
+    cost: RuleCost
+      ## What the file counts. Its rules apply only inside a repository, so
+      ## a path counts them only below one.
+    path: string ## The file, for a message when it does not fit a path
 
   IgnoreArena* = object
     ## Every node the stacks of a walk allocate. Stacks and the walk team
@@ -85,8 +98,9 @@ type
     repos: seq[ptr RepoNode]
     freeRepos: seq[ptr RepoNode] ## Repositories a stack left, kept like `freeLevels`.
     globals: seq[ptr RulesBox]
-    ruleBytes: Atomic[int] ## Bytes of the ignore files the stacks hold
-    rulePatterns: Atomic[int] ## Rules of those files
+    globalOverReported: Atomic[bool]
+      ## The global file did not fit a path and was reported; it is reported
+      ## once a walk, not at every repository.
     when not defined(gcDestructors):
       keptLevels: seq[ref LevelNode]
       keptRepos: seq[ref RepoNode]
@@ -103,10 +117,21 @@ type
     rootLevel: ptr LevelNode
     repoTop: ptr RepoNode
     globalRules: ptr RulesBox
+    cost: PathCost ## Rules in effect along the path to `top`
     nextGeneration: int
     arena: ptr IgnoreArena
 
 const allIgnoreSources* = {isGit, isGitExclude, isGitGlobal, isDotIgnore}
+
+proc `+`(a, b: RuleCost): RuleCost {.inline.} =
+  RuleCost(bytes: a.bytes + b.bytes, rules: a.rules + b.rules)
+
+proc `+=`(a: var RuleCost, b: RuleCost) {.inline.} =
+  a.bytes += b.bytes
+  a.rules += b.rules
+
+proc total(cost: PathCost): RuleCost {.inline.} =
+  cost.dot + cost.git
 
 when defined(windows):
   proc isSep(ch: char): bool =
@@ -347,6 +372,7 @@ proc freeIgnoreArena*(arena: ptr IgnoreArena) =
     freeNode(repo)
   for box in arena.globals:
     box.rules = IgnoreRules()
+    box.path = ""
     freeNode(box)
   arena.levels = @[]
   arena.freeLevels = @[]
@@ -386,6 +412,7 @@ proc releaseStack(stack: var IgnoreStack) =
   stack.rootLevel = nil
   stack.repoTop = nil
   stack.globalRules = nil
+  stack.cost = PathCost()
   stack.nextGeneration = 0
   stack.arena = nil
   if arena != nil:
@@ -406,6 +433,7 @@ proc `=copy`(dest: var IgnoreStack, src: IgnoreStack) =
   dest.rootLevel = src.rootLevel
   dest.repoTop = src.repoTop
   dest.globalRules = src.globalRules
+  dest.cost = src.cost
   dest.nextGeneration = src.nextGeneration
   dest.arena = src.arena
   retainArena(dest.arena)
@@ -426,7 +454,7 @@ proc resetLevel(level: ptr LevelNode) =
   level.gitignore = IgnoreRules()
   level.ignore = IgnoreRules()
   level.rgignore = IgnoreRules()
-  level.cost = RuleCost()
+  level.entered = PathCost()
   level.startsRepo = false
 
 proc resetRepo(repo: ptr RepoNode) =
@@ -435,7 +463,7 @@ proc resetRepo(repo: ptr RepoNode) =
   repo.generation = -1
   repo.base = PathBase()
   repo.exclude = IgnoreRules()
-  repo.cost = RuleCost()
+  repo.usesGlobal = false
 
 proc allocLevel(arena: ptr IgnoreArena, parent: ptr LevelNode): ptr LevelNode =
   withLock arena.lock:
@@ -470,11 +498,26 @@ const
     ## a trailing CR or the trailing spaces git drops; a comment never counts.
     ## A longer line is skipped and reported; no real pattern comes near this.
 
+proc bytesText(bytes: int): string =
+  ## A byte count as a person reads it, for a diagnostic.
+  if bytes mod (1024 * 1024) == 0:
+    $(bytes div (1024 * 1024)) & " MiB"
+  else:
+    $bytes & " bytes"
+
 proc readTextFile(
-    path: string, diagnostics: var seq[string], what = "file", noFollow = false
+    path: string,
+    diagnostics: var seq[string],
+    what = "file",
+    noFollow = false,
+    maxBytes = maxIgnoreFileBytes,
+    overLimit = "",
 ): Option[string] =
-  ## Reads a regular file. Anything else at the path, and with `noFollow` a
-  ## link, is skipped silently.
+  ## Reads at most `maxBytes` of a regular file. Anything else at the path,
+  ## and with `noFollow` a link, is skipped silently. A file that holds more
+  ## than `maxBytes` is skipped with `overLimit`, or with a message of its
+  ## own when that is empty. The read stops at the limit, so a caller that
+  ## has little room left does not read a whole file to learn it does not fit.
   var file: File
   var error: OSErrorCode
   case openRegularFile(path, noFollow, file, error)
@@ -492,8 +535,12 @@ proc readTextFile(
     close(file)
   var content: string
   try:
-    if not readAllAtMost(file, maxIgnoreFileBytes, content):
-      diagnostics.add what & " too large: '" & path & "' (over 8 MiB); skipped"
+    if not readAllAtMost(file, maxBytes, content):
+      if overLimit.len > 0:
+        diagnostics.add overLimit
+      else:
+        diagnostics.add what & " too large: '" & path & "' (over " & bytesText(maxBytes) &
+          "); skipped"
       return none(string)
   except IOError as error:
     diagnostics.add "unable to read '" & path & "': " & error.msg
@@ -501,114 +548,103 @@ proc readTextFile(
   some(content)
 
 const
-  maxRunIgnoreBytes = 64 * 1024 * 1024
-    ## Most bytes of ignore files one walk keeps rules from, in all.
-  maxRunIgnoreRules = 1_000_000
-    ## Most ignore rules one walk keeps, in all. A rule costs more memory than
-    ## its line, so a file of short lines is held to this rather than to the
-    ## byte limit.
+  maxPathIgnoreBytes = 64 * 1024 * 1024
+    ## Most bytes of ignore files whose rules one path may have in effect.
+    ## The limits belong to a path, not to a walk, so every walker applies
+    ## the same rules to the same path.
+  maxPathIgnoreRules = 1_000_000
+    ## Most ignore rules one path may have in effect. A rule costs more memory
+    ## than its line, so short lines are held to this rather than to the byte
+    ## limit.
 
 when defined(shirabeTestHooks):
-  var runIgnoreBytesLimit* = 0
-    ## Test hook: lowers the walk's byte limit so a small tree reaches it.
+  var pathIgnoreBytesLimit* = 0
+    ## Test hook: lowers the path's byte limit so a small tree reaches it.
     ## Zero keeps the built-in limit.
-  var runIgnoreRulesLimit* = 0
-    ## Test hook: lowers the walk's rule limit, as `runIgnoreBytesLimit` does.
+  var pathIgnoreRulesLimit* = 0
+    ## Test hook: lowers the path's rule limit, as `pathIgnoreBytesLimit` does.
 
 proc ignoreBytesLimit(): int {.inline.} =
   when defined(shirabeTestHooks):
-    if runIgnoreBytesLimit > 0: runIgnoreBytesLimit else: maxRunIgnoreBytes
+    if pathIgnoreBytesLimit > 0: pathIgnoreBytesLimit else: maxPathIgnoreBytes
   else:
-    maxRunIgnoreBytes
+    maxPathIgnoreBytes
 
 proc ignoreRulesLimit(): int {.inline.} =
   when defined(shirabeTestHooks):
-    if runIgnoreRulesLimit > 0: runIgnoreRulesLimit else: maxRunIgnoreRules
+    if pathIgnoreRulesLimit > 0: pathIgnoreRulesLimit else: maxPathIgnoreRules
   else:
-    maxRunIgnoreRules
+    maxPathIgnoreRules
 
-proc charge(arena: ptr IgnoreArena, bytes, rules: int): bool =
-  ## Counts an ignore file against the walk's limits, or tells that it does
-  ## not fit. A shared arena never gives a level back, so its limits hold
-  ## the rules a walk ever loaded; a one-threaded walk gives back what it
-  ## leaves (see `refund`).
-  if arena == nil:
-    return true
-  let totalBytes = fetchAdd(arena.ruleBytes, bytes) + bytes
-  let totalRules = fetchAdd(arena.rulePatterns, rules) + rules
-  if totalBytes > ignoreBytesLimit() or totalRules > ignoreRulesLimit():
-    discard fetchSub(arena.ruleBytes, bytes)
-    discard fetchSub(arena.rulePatterns, rules)
-    return false
-  true
+proc limitText(): string =
+  ## The limits as a person reads them, for a diagnostic.
+  bytesText(ignoreBytesLimit()) & " or " & $ignoreRulesLimit() & " rules"
 
-proc refund(arena: ptr IgnoreArena, cost: RuleCost) =
-  ## Takes back what `charge` counted for rules no stack holds any more.
-  if arena != nil:
-    discard fetchSub(arena.ruleBytes, cost.bytes)
-    discard fetchSub(arena.rulePatterns, cost.rules)
+proc limitMessage(path: string): string =
+  "ignore rules over the limit for one path (" & limitText() & "): '" & path &
+    "'; skipped"
+
+type LoadedRules = object
+  rules: Option[IgnoreRules]
+  cost: RuleCost ## What the rules count along the path; zero if none loaded
 
 proc loadRules(
-    path: string,
-    skipSymlink: bool,
-    diagnostics: var seq[string],
-    arena: ptr IgnoreArena,
-    cost: var RuleCost,
-): Option[IgnoreRules] =
-  ## With `arena`, a file that would take the walk past its limits is
-  ## dropped like an unreadable one; what a loaded file counts is added to
-  ## `cost`.
-  let content =
-    readTextFile(path, diagnostics, what = "ignore file", noFollow = skipSymlink)
+    path: string, skipSymlink: bool, diagnostics: var seq[string], used: RuleCost
+): LoadedRules =
+  ## Reads and parses an ignore file, charging it to `used`, the rules
+  ## already in effect along the path. A file that would take the path past
+  ## its limits is dropped like an unreadable one. A file with no rules
+  ## counts for nothing; it holds nothing that applies.
+  let budget = max(0, ignoreBytesLimit() - used.bytes)
+  let content = readTextFile(
+    path,
+    diagnostics,
+    what = "ignore file",
+    noFollow = skipSymlink,
+    maxBytes = min(maxIgnoreFileBytes, budget),
+    overLimit = (if budget < maxIgnoreFileBytes: limitMessage(path)
+    else: ""),
+  )
   if content.isNone:
-    return none(IgnoreRules)
-  # The parse stops at the rules the walk has room for, so it never builds
-  # more than the limit lets through; only the rules it keeps are counted.
-  let room =
-    if arena == nil:
-      high(int)
-    else:
-      max(0, ignoreRulesLimit() - arena.rulePatterns.load())
+    return
+  let room = max(0, ignoreRulesLimit() - used.rules)
   var tooLongLines = 0
   let rules =
     parseIgnoreRulesAtMost(content.get, room, maxIgnoreLineBytes, tooLongLines)
   if tooLongLines > 0:
     diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
       path & "'; " & $tooLongLines & " line(s) skipped"
-  if rules.isNone or not charge(arena, content.get.len, rules.get.len):
-    let bytesLimit = ignoreBytesLimit()
-    let limitText =
-      if bytesLimit mod (1024 * 1024) == 0:
-        $(bytesLimit div (1024 * 1024)) & " MiB"
-      else:
-        $bytesLimit & " bytes"
-    diagnostics.add "ignore rules over the walk's limit (" & limitText & " or " &
-      $ignoreRulesLimit() & " rules in all): '" & path & "'; skipped"
-    return none(IgnoreRules)
-  if arena != nil:
-    cost.bytes += content.get.len
-    cost.rules += rules.get.len
-  rules
+  if rules.isNone:
+    diagnostics.add limitMessage(path)
+    return
+  if rules.get.len == 0:
+    result.rules = rules
+    return
+  result.cost = RuleCost(bytes: content.get.len, rules: rules.get.len)
+  result.rules = rules
 
 proc loadInto(
     nodeRules: var IgnoreRules,
     path: string,
     skipSymlink: bool,
     diagnostics: var seq[string],
-    arena: ptr IgnoreArena,
-    cost: var RuleCost,
-) =
+    used: RuleCost,
+): RuleCost =
   ## Fills a node's rules from an ignore file. An absent or unreadable file
-  ## leaves the rules empty, which matches nothing.
-  let loaded = loadRules(path, skipSymlink, diagnostics, arena, cost)
-  if loaded.isSome:
-    nodeRules = loaded.get
+  ## leaves the rules empty, which matches nothing. Returns what the rules
+  ## count along the path.
+  let loaded = loadRules(path, skipSymlink, diagnostics, used)
+  if loaded.rules.isSome:
+    nodeRules = loaded.rules.get
+  loaded.cost
 
 type GlobalRules* = object ## The global ignore file, located and read once.
   rules*: Option[IgnoreRules] ## None when git names no file or it is absent
   diagnostics*: seq[string]
     ## Problems with the git config or the ignore file it names. The walk
     ## goes on without the rules that could not be read.
+  cost: RuleCost ## What `rules` count on a path inside a repository
+  path: string ## The file `rules` came from
 
 proc loadGlobalRules*(
     env: EnvLookup = systemEnv(), windows: bool = platformWindows
@@ -619,9 +655,15 @@ proc loadGlobalRules*(
   let resolved = globalIgnorePath(env, windows)
   result.diagnostics = resolved.diagnostics
   if resolved.path.isSome:
-    var cost: RuleCost
-    result.rules =
-      loadRules(resolved.path.get, skipSymlink = false, result.diagnostics, nil, cost)
+    let loaded = loadRules(
+      resolved.path.get,
+      skipSymlink = false,
+      diagnostics = result.diagnostics,
+      used = RuleCost(),
+    )
+    result.rules = loaded.rules
+    result.cost = loaded.cost
+    result.path = resolved.path.get
 
 proc trimGitPathValue(value: string): string =
   ## Cleans a path read from a git metadata file the way git does: a NUL
@@ -680,16 +722,37 @@ proc commonGitDir(gitDir: string, diagnostics: var seq[string]): string =
   result = pathnorm.normalizePath(value)
 
 proc readRepoExclude(
-    worktree: string,
-    diagnostics: var seq[string],
-    arena: ptr IgnoreArena,
-    cost: var RuleCost,
-): Option[IgnoreRules] =
+    worktree: string, diagnostics: var seq[string], used: RuleCost
+): LoadedRules =
   let gitDir = gitDirOf(worktree, diagnostics)
   if gitDir.isNone:
-    return none(IgnoreRules)
+    return
   let exclude = commonGitDir(gitDir.get, diagnostics) / "info" / "exclude"
-  loadRules(exclude, skipSymlink = false, diagnostics, arena, cost)
+  loadRules(exclude, skipSymlink = false, diagnostics, used)
+
+proc enterRepoGlobal(
+    cost: var PathCost,
+    global: ptr RulesBox,
+    arena: ptr IgnoreArena,
+    problems: var seq[string],
+): bool =
+  ## Starts the git rules of a repository the path enters with the global
+  ## file, the first of them to be charged. When the global file does not
+  ## fit what the path has left, its rules are left out in that repository
+  ## like any file over the limit, and reported once a walk. Tells whether
+  ## they apply.
+  cost.git = RuleCost()
+  if global == nil:
+    return true
+  let total = cost.total
+  if total.bytes + global.cost.bytes > ignoreBytesLimit() or
+      total.rules + global.cost.rules > ignoreRulesLimit():
+    if arena == nil or not arena.globalOverReported.exchange(true):
+      problems.add "global ignore file over the limit for one path (" & limitText() &
+        "): '" & global.path & "'; left out in each repository it does not fit"
+    return false
+  cost.git = global.cost
+  true
 
 type IgnoreWarning* = proc(message: string) {.closure, gcsafe.}
   ## Receives a problem that only drops ignore rules or globs. It is called on
@@ -718,10 +781,10 @@ proc pushDir*(
   ## With `skipEmpty`, a directory that adds no rules of its own is not
   ## recorded, so a caller that never pops it keeps only the levels that
   ## matter. An ignore file or git file that cannot be read, is over 8 MiB,
-  ## or would take the arena's walk past 64 MiB or a million rules in all,
-  ## only drops its rules; the message goes to `warn`, or to `diagnostics`
-  ## without one. `present` holds the names the directory's listing showed;
-  ## the others are not looked for.
+  ## or would take the rules in effect on the path past 64 MiB or a million
+  ## rules only drops its rules; the message goes to `warn`, or to
+  ## `diagnostics` without one. `present` holds the names the directory's
+  ## listing showed; the others are not looked for.
   if not stack.active:
     return
   let relSlash = slashForm(rel)
@@ -740,6 +803,7 @@ proc pushDir*(
       PathBase(kind: bkUnder, rel: relSlash)
 
   var problems: seq[string]
+  var cost = stack.cost
   var repo: ptr RepoNode
   if stack.tracksRepos and (
     (dmGit in present and existsAny(absPath / ".git")) or
@@ -749,10 +813,13 @@ proc pushDir*(
     repo.generation = stack.nextGeneration
     inc stack.nextGeneration
     repo.base = base
+    # The repository's own git rules replace the outer one's.
+    repo.usesGlobal = enterRepoGlobal(cost, stack.globalRules, stack.arena, problems)
     if isGitExclude in stack.ignoreFiles:
-      let exclude = readRepoExclude(absPath, problems, stack.arena, repo.cost)
-      if exclude.isSome:
-        repo.exclude = exclude.get
+      let exclude = readRepoExclude(absPath, problems, cost.total)
+      if exclude.rules.isSome:
+        repo.exclude = exclude.rules.get
+      cost.git += exclude.cost
 
   let gitGeneration =
     if repo != nil:
@@ -763,19 +830,17 @@ proc pushDir*(
       -1
 
   var gitignore, ignore, rgignore: IgnoreRules
-  var cost: RuleCost
   if gitGeneration >= 0 and isGit in stack.ignoreFiles and dmGitignore in present:
-    loadInto(gitignore, absPath / ".gitignore", true, problems, stack.arena, cost)
+    cost.git += loadInto(gitignore, absPath / ".gitignore", true, problems, cost.total)
   if isDotIgnore in stack.ignoreFiles:
     if dmIgnore in present:
-      loadInto(ignore, absPath / ".ignore", false, problems, stack.arena, cost)
+      cost.dot += loadInto(ignore, absPath / ".ignore", false, problems, cost.total)
     if dmRgignore in present:
-      loadInto(rgignore, absPath / ".rgignore", false, problems, stack.arena, cost)
+      cost.dot += loadInto(rgignore, absPath / ".rgignore", false, problems, cost.total)
   reportProblems(problems, diagnostics, warn)
   if skipEmpty and repo == nil and gitignore.len == 0 and ignore.len == 0 and
       rgignore.len == 0:
     # Files of comments only are not kept, so they count for nothing.
-    refund(stack.arena, cost)
     return
 
   let level = allocLevel(stack.arena, stack.top)
@@ -784,7 +849,8 @@ proc pushDir*(
   level.gitignore = gitignore
   level.ignore = ignore
   level.rgignore = rgignore
-  level.cost = cost
+  level.entered = stack.cost
+  stack.cost = cost
   if repo != nil:
     stack.repoTop = repo
     level.startsRepo = true
@@ -794,7 +860,7 @@ proc popDir*(stack: var IgnoreStack) =
   ## Leaves the most recently entered directory. The root stays entered.
   ## A level or repository the stack leaves is kept for reuse unless the
   ## arena is shared, so a one-threaded walk allocates only as deep as the
-  ## tree goes and counts only the rules it holds against the walk's limits.
+  ## tree goes and counts only the rules in effect on its path.
   if not stack.active or stack.top == nil or stack.top == stack.rootLevel:
     return
   let level = stack.top
@@ -803,16 +869,14 @@ proc popDir*(stack: var IgnoreStack) =
     repo = stack.repoTop
     stack.repoTop = stack.repoTop.parent
   stack.top = level.parent
+  stack.cost = level.entered
   let arena = stack.arena
   if arena != nil:
     withLock arena.lock:
       if not arena.shared.load():
-        # No other stack can hold the rules, so they stop counting.
-        refund(arena, level.cost)
         resetLevel(level)
         arena.freeLevels.add level
         if repo != nil:
-          refund(arena, repo.cost)
           resetRepo(repo)
           arena.freeRepos.add repo
 
@@ -888,58 +952,58 @@ proc newIgnoreStack*(
 
   var problems: seq[string]
   result.nextGeneration = 1
-  if repoAbs.len > 0 and repoAbs != result.root:
-    let repo = allocRepo(result.arena, nil)
-    repo.generation = result.nextGeneration
-    inc result.nextGeneration
-    repo.base = aboveBase(repoAbs, result.root)
-    if isGitExclude in ignoreFiles:
-      let exclude = readRepoExclude(repoAbs, problems, result.arena, repo.cost)
-      if exclude.isSome:
-        repo.exclude = exclude.get
-    result.repoTop = repo
+
+  # The global file is read once here. A path counts it from where it
+  # enters a repository, the only place its rules apply (see `pushDir`).
+  if isGitGlobal in ignoreFiles:
+    var loaded: GlobalRules
+    if global.isSome:
+      loaded = global.get
+    else:
+      loaded = loadGlobalRules(env, windows)
+      problems.add loaded.diagnostics
+    if loaded.rules.isSome:
+      let box = allocGlobalRules(result.arena)
+      box.rules = loaded.rules.get
+      box.cost = loaded.cost
+      box.path = loaded.path
+      result.globalRules = box
 
   for ancestor in ancestors:
+    if ancestor == repoAbs:
+      # The repository is charged where the path enters it, in the order
+      # `pushDir` uses, as a walk that starts above it would.
+      let repo = allocRepo(result.arena, nil)
+      repo.generation = result.nextGeneration
+      inc result.nextGeneration
+      repo.base = aboveBase(repoAbs, result.root)
+      repo.usesGlobal =
+        enterRepoGlobal(result.cost, result.globalRules, result.arena, problems)
+      if isGitExclude in ignoreFiles:
+        let exclude = readRepoExclude(repoAbs, problems, result.cost.total)
+        if exclude.rules.isSome:
+          repo.exclude = exclude.rules.get
+        result.cost.git += exclude.cost
+      result.repoTop = repo
     let level = allocLevel(result.arena, result.top)
     level.base = aboveBase(ancestor, result.root)
     level.gitGeneration = -1
+    level.entered = result.cost
     if repoAbs.len > 0 and repoAbs != result.root and pathWithin(ancestor, repoAbs) and
         isGit in ignoreFiles:
       level.gitGeneration = 1
-      loadInto(
-        level.gitignore,
-        ancestor / ".gitignore",
-        true,
-        problems,
-        result.arena,
-        level.cost,
-      )
+      result.cost.git +=
+        loadInto(
+          level.gitignore, ancestor / ".gitignore", true, problems, result.cost.total
+        )
     if isDotIgnore in ignoreFiles:
-      loadInto(
-        level.ignore, ancestor / ".ignore", false, problems, result.arena, level.cost
-      )
-      loadInto(
-        level.rgignore,
-        ancestor / ".rgignore",
-        false,
-        problems,
-        result.arena,
-        level.cost,
-      )
+      result.cost.dot +=
+        loadInto(level.ignore, ancestor / ".ignore", false, problems, result.cost.total)
+      result.cost.dot +=
+        loadInto(
+          level.rgignore, ancestor / ".rgignore", false, problems, result.cost.total
+        )
     result.top = level
-
-  if isGitGlobal in ignoreFiles:
-    var rules = none(IgnoreRules)
-    if global.isSome:
-      rules = global.get.rules
-    else:
-      let loaded = loadGlobalRules(env, windows)
-      problems.add loaded.diagnostics
-      rules = loaded.rules
-    if rules.isSome:
-      let box = allocGlobalRules(result.arena)
-      box.rules = rules.get
-      result.globalRules = box
 
   reportProblems(problems, diagnostics, warn)
   pushDir(result, "", diagnostics, warn = warn)
@@ -1003,7 +1067,7 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
       let verdict = matchRules(addr repo.exclude, repo.base, path, isDir, work)
       if verdict != imNone:
         return verdict
-    if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil:
+    if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil and repo.usesGlobal:
       let verdict =
         matchRules(addr stack.globalRules.rules, repo.base, path, isDir, work)
       if verdict != imNone:

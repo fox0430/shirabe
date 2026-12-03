@@ -1205,7 +1205,7 @@ suite "walk enumeration":
     check res.status == wsCut
     checkPaths(res.paths, ["a.txt"])
 
-  test "ignore rules past the walk's limit are dropped with a message":
+  test "ignore rules past the path's limit are dropped with a message":
     let fixture = newFixture()
     defer:
       fixture.remove()
@@ -1214,7 +1214,7 @@ suite "walk enumeration":
       isolated.remove()
 
     # Each file stays far under 8 MiB, but the two together hold more rules
-    # than a walk keeps, so the inner one is dropped.
+    # than one path keeps, so the inner one is dropped.
     let filler = repeat("a\n", 600_000)
     discard fixture.file("one/.ignore", "f1\n" & filler)
     discard fixture.file("one/f1")
@@ -1228,7 +1228,7 @@ suite "walk enumeration":
     check res.status == wsDone
     check res.diagnostics.len == 1
     if res.diagnostics.len == 1:
-      check "over the walk's limit" in res.diagnostics[0]
+      check "over the limit for one path" in res.diagnostics[0]
       # The walk names the canonical root, which on Windows spells out a short
       # 8.3 temp path; the fixture's own directory name is unique enough.
       check fixture.root.lastPathPart / "one" / "two" / ".ignore" in res.diagnostics[0]
@@ -1292,7 +1292,7 @@ suite "walk enumeration":
       finally:
         globWorkLimit = 0
 
-  test "a one-threaded walk counts only the ignore rules it holds":
+  test "a walk counts only the ignore rules in effect on a path":
     let fixture = newFixture()
     defer:
       fixture.remove()
@@ -1300,8 +1300,8 @@ suite "walk enumeration":
     defer:
       isolated.remove()
 
-    # Together the files pass the limit, but a sorted walk leaves each
-    # directory before it enters the next.
+    # Together the files pass the limit, but a path holds the rules of one
+    # directory at a time.
     let filler = repeat("a\n", 600_000)
     discard fixture.file("one/.ignore", "f1\n" & filler)
     discard fixture.file("one/f1")
@@ -1315,7 +1315,7 @@ suite "walk enumeration":
     check res.status == wsDone
     check res.diagnostics.len == 0
 
-  test "comment lines do not count against the walk's rule limit":
+  test "comment lines do not count against the path's rule limit":
     let fixture = newFixture()
     defer:
       fixture.remove()

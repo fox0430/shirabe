@@ -1129,7 +1129,7 @@ suite "input limits":
     check not stack.shouldSkip("a.log", false, false)
     check not stack.shouldSkip("b.txt", false, false)
 
-  test "ignore files over the walk's byte limit only drop their rules":
+  test "ignore files over the path's byte limit only drop their rules":
     when defined(shirabeTestHooks):
       let fixture = newFixture()
       defer:
@@ -1137,19 +1137,21 @@ suite "input limits":
       let isolated = newIsolatedEnv()
       defer:
         isolated.remove()
-      # Both files fit on their own; together they take a small walk past
-      # the limit, so the nested file's rules are dropped. Leave headroom
-      # above the two files, since an ancestor's `.ignore` is charged too.
+      # Both files fit on their own; together they take the path past the
+      # limit, so the nested file's rules are dropped. Leave headroom above
+      # the files, since an ancestor's `.ignore` counts against the path too.
       discard fixture.file(".ignore", "z\n".repeat(30_000) & "*.log\n")
       discard fixture.file("sub/.ignore", "z\n".repeat(30_000) & "*.tmp\n")
+      discard fixture.file("sub/deep/.ignore", "*.json\n")
       discard fixture.file("sub/a.log")
       discard fixture.file("sub/b.tmp")
       discard fixture.file("sub/c.txt")
+      discard fixture.file("sub/deep/c.json")
 
-      let previous = runIgnoreBytesLimit
-      runIgnoreBytesLimit = 100_000
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
       defer:
-        runIgnoreBytesLimit = previous
+        pathIgnoreBytesLimit = previous
 
       var diagnostics: seq[string]
       var stack = newIgnoreStack(
@@ -1165,16 +1167,20 @@ suite "input limits":
       stack.pushDir("sub", diagnostics)
       check diagnostics.len == 1
       if diagnostics.len == 1:
-        check "over the walk's limit" in diagnostics[0]
+        check "over the limit for one path" in diagnostics[0]
         check "100000 bytes" in diagnostics[0]
         check ".ignore" in diagnostics[0]
       check stack.match("sub/a.log", false) == imIgnored
       check stack.match("sub/b.tmp", false) == imNone
       check stack.match("sub/c.txt", false) == imNone
+      # The dropped file counts for nothing, so a file deeper down still fits.
+      stack.pushDir("sub/deep", diagnostics)
+      check diagnostics.len == 1
+      check stack.match("sub/deep/c.json", false) == imIgnored
     else:
       skip()
 
-  test "ignore files over the walk's rule limit only drop their rules":
+  test "ignore files over the path's rule limit only drop their rules":
     when defined(shirabeTestHooks):
       let fixture = newFixture()
       defer:
@@ -1189,10 +1195,10 @@ suite "input limits":
       discard fixture.file("sub/a.log")
       discard fixture.file("sub/b.tmp")
 
-      let previous = runIgnoreRulesLimit
-      runIgnoreRulesLimit = 10_000
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
       defer:
-        runIgnoreRulesLimit = previous
+        pathIgnoreRulesLimit = previous
 
       var diagnostics: seq[string]
       var stack = newIgnoreStack(
@@ -1207,10 +1213,289 @@ suite "input limits":
       stack.pushDir("sub", diagnostics)
       check diagnostics.len == 1
       if diagnostics.len == 1:
-        check "over the walk's limit" in diagnostics[0]
+        check "over the limit for one path" in diagnostics[0]
         check "10000 rules" in diagnostics[0]
       check stack.match("sub/a.log", false) == imIgnored
       check stack.match("sub/b.tmp", false) == imNone
+    else:
+      skip()
+
+  test "ignore files above the root count against the path's limit":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file(".ignore", "*.log\n" & "x\n".repeat(6_000))
+      discard fixture.file("sub/.ignore", "*.tmp\n" & "x\n".repeat(6_000))
+      discard fixture.file("sub/a.log")
+      discard fixture.file("sub/b.tmp")
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.path("sub"),
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      # The file above the root takes most of the path's rules, so the file
+      # at the root does not fit.
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check ".ignore" in diagnostics[0]
+      check stack.match("a.log", false) == imIgnored
+      check stack.match("b.tmp", false) == imNone
+    else:
+      skip()
+
+  test "the global file counts against the limit of paths in a repository":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.gitDir(".git")
+      discard fixture.file(".ignore", "*.log\n" & "x\n".repeat(6_000))
+      discard fixture.file("a.log")
+      discard fixture.file("a.glob")
+      createDir(isolated.xdgConfigHome / "git")
+      writeFile(
+        isolated.xdgConfigHome / "git" / "ignore", "*.glob\n" & "g\n".repeat(6_000)
+      )
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      # The global file takes most of the path's rules, so the root `.ignore`
+      # does not fit and only its rules are dropped.
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check ".ignore" in diagnostics[0]
+      check stack.match("a.glob", false) == imIgnored
+      check stack.match("a.log", false) == imNone
+    else:
+      skip()
+
+  test "a repository above the root is charged where the path enters it":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # Above the repository, `.ignore` is charged before the repository
+      # brings in the global file, wherever the walk starts. The global file
+      # then does not fit, so it is left out in the repository.
+      discard fixture.file(".ignore", "*.log\n" & "x\n".repeat(6_000))
+      discard fixture.gitDir("repo/.git")
+      discard fixture.file("repo/sub/a.log")
+      discard fixture.file("repo/sub/a.glob")
+      createDir(isolated.xdgConfigHome / "git")
+      writeFile(
+        isolated.xdgConfigHome / "git" / "ignore", "*.glob\n" & "g\n".repeat(6_000)
+      )
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      for (root, sub) in [("repo", "sub/"), ("repo/sub", "")]:
+        checkpoint "rooted at " & root
+        var diagnostics: seq[string]
+        var stack = newIgnoreStack(
+          fixture.path(root),
+          allIgnoreSources,
+          diagnostics,
+          tableLookup(isolated.env),
+          windows = false,
+        )
+        if root == "repo":
+          stack.pushDir("sub", diagnostics)
+        check diagnostics.len == 1
+        if diagnostics.len == 1:
+          check "over the limit for one path" in diagnostics[0]
+          check isolated.xdgConfigHome in diagnostics[0]
+        check stack.match(sub & "a.log", false) == imIgnored
+        check stack.match(sub & "a.glob", false) == imNone
+    else:
+      skip()
+
+  test "a nested repository does not count the outer repository's rules":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.gitDir(".git")
+      discard fixture.file(".gitignore", "*.a\n" & "x\n".repeat(6_000))
+      discard fixture.gitDir("inner/.git")
+      discard fixture.file("inner/.gitignore", "*.b\n" & "y\n".repeat(6_000))
+      discard fixture.file("inner/x.b")
+      discard fixture.file("other/.gitignore", "*.c\n" & "z\n".repeat(5_000))
+      discard fixture.file("other/x.c")
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      # The outer `.gitignore` does not apply inside `inner`, so the inner
+      # one fits whether the walk starts above it or at it.
+      var diagnostics: seq[string]
+      var outer = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      outer.pushDir("inner", diagnostics)
+      check diagnostics.len == 0
+      check outer.match("inner/x.b", false) == imIgnored
+
+      var inner = newIgnoreStack(
+        fixture.path("inner"),
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check inner.match("x.b", false) == imIgnored
+
+      # Back in the outer repository its `.gitignore` counts again.
+      outer.popDir()
+      outer.pushDir("other", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+      check outer.match("other/x.c", false) == imNone
+    else:
+      skip()
+
+  test "a global file over the limit is reported once a walk":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file(".ignore", "x\n".repeat(6_000))
+      for name in ["one", "two"]:
+        discard fixture.gitDir(name & "/.git")
+        discard fixture.file(name & "/a.glob")
+      createDir(isolated.xdgConfigHome / "git")
+      writeFile(
+        isolated.xdgConfigHome / "git" / "ignore", "*.glob\n" & "g\n".repeat(6_000)
+      )
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      for name in ["one", "two"]:
+        stack.pushDir(name, diagnostics)
+        check stack.match(name & "/a.glob", false) == imNone
+        stack.popDir()
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check isolated.xdgConfigHome in diagnostics[0]
+    else:
+      skip()
+
+  test "the global file counts only on paths inside a repository":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file(".ignore", "*.log\n" & "x\n".repeat(3_000))
+      discard fixture.file("a.log")
+      discard fixture.file("a.glob")
+      discard fixture.gitDir("repo/.git")
+      discard fixture.file("repo/.ignore", "*.tmp\n" & "z\n".repeat(1_000))
+      discard fixture.file("repo/b.glob")
+      discard fixture.file("repo/b.tmp")
+      discard fixture.file("plain/.ignore", "*.tmp\n" & "z\n".repeat(1_000))
+      discard fixture.file("plain/c.tmp")
+      createDir(isolated.xdgConfigHome / "git")
+      writeFile(
+        isolated.xdgConfigHome / "git" / "ignore", "*.glob\n" & "g\n".repeat(6_000)
+      )
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      # Outside a repository the global rules do not apply, so they leave
+      # the root `.ignore` its room.
+      check diagnostics.len == 0
+      check stack.match("a.log", false) == imIgnored
+      check stack.match("a.glob", false) == imNone
+
+      # A repository brings them in, and with them the repository's
+      # `.ignore` no longer fits.
+      stack.pushDir("repo", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check "repo" in diagnostics[0]
+        check isolated.xdgConfigHome notin diagnostics[0]
+      check stack.match("repo/b.glob", false) == imIgnored
+      check stack.match("repo/b.tmp", false) == imNone
+
+      # Leaving the repository takes them back off the path.
+      stack.popDir()
+      stack.pushDir("plain", diagnostics)
+      check diagnostics.len == 1
+      check stack.match("plain/c.tmp", false) == imIgnored
     else:
       skip()
 
