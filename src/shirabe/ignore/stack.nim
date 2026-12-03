@@ -1086,13 +1086,15 @@ proc matchRules(
     )
   of bkUnder:
     # The comparison reads up to the base's depth for each file along the
-    # path, so it is charged like matcher work.
+    # path, so it is charged like matcher work. A base the length and the
+    # separator already rule out costs nothing.
     let rel = base.rel.len
-    work -= rel
-    if rel > 0 and path.len > rel and path[rel] == '/' and path.startsWith(base.rel):
-      if work <= 0:
-        return imUndecided
-      result = rules.match(path, isDir, work, start = rel + 1, nameAt = view.nameAt)
+    if rel > 0 and path.len > rel and path[rel] == '/':
+      work -= rel
+      if path.startsWith(base.rel):
+        if work <= 0:
+          return imUndecided
+        result = rules.match(path, isDir, work, start = rel + 1, nameAt = view.nameAt)
 
 proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   ## Decides a path by source strength first and depth second: `.rgignore`,
