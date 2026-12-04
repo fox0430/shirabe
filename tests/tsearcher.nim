@@ -410,6 +410,46 @@ suite "binary":
     check outcome.status == ssDone
     check rows(outcome.hits) == @[(2, 0, "bar")]
 
+  # The next three expectations are what rg 16 prints when it searches the
+  # file in a directory.
+  test "a file's chunk counts the carried tail in its 64 KiB":
+    # rg's second read asks for 64 KiB less the tail carried from the
+    # first, so its second chunk ends before offset 131072.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "hit" & "x".repeat(95) & "\n"
+    discard fixture.file("carry.dat", line.repeat(1324)[0 ..< 131040] & "\0\n")
+
+    let outcome = searchFixture(fixture, "carry.dat", "hit")
+    check outcome.status == ssDone
+    check outcome.hits.len == 1322
+
+  test "a file's chunk after a byte order mark holds 64 KiB of text":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "hit" & "y".repeat(96) & "\n"
+    discard
+      fixture.file("bom.dat", "\xEF\xBB\xBF" & line.repeat(656)[0 ..< 65534] & "\0\n")
+
+    let outcome = searchFixture(fixture, "bom.dat", "hit")
+    check outcome.status == ssDone
+    check outcome.hits.len == 0
+
+  test "a newline in a file's first three bytes ends its first chunk":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("early.dat", "x\n" & "hit\n".repeat(100) & "\0\n")
+    discard fixture.file("plain.dat", "x\n" & "hit\n".repeat(100))
+
+    check rows(searchFixture(fixture, "early.dat", "x").hits) == @[(1, 0, "x")]
+    let plain = searchFixture(fixture, "plain.dat", "hit")
+    check plain.hits.len == 100
+    check plain.hits[0].line == 2
+    check plain.hits[^1].line == 101
+
   test "bufferSize ends a stream's first chunk early":
     # Each read of a stream is a chunk for the NUL rule, so a hit before the
     # first read's end stands when a later chunk holds the NUL.
