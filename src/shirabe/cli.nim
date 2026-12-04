@@ -501,6 +501,11 @@ proc searchOneFile(
       except OSError:
         discard
   let mapped = when defined(macosx): false else: regular
+  # Whether the file is read in chunks; the byte order mark is known only
+  # once the search has read the file's start.
+  template chunked(): bool =
+    not mapped or searcher.bom
+
   let flush: HitFlusher = proc(batch: var seq[Hit], diags: var seq[string]): bool =
     if batch.len > 0:
       # As in rg, a file that is binary from the start prints only a note
@@ -510,12 +515,12 @@ proc searchOneFile(
       # A file read in chunks is binary from the start when it printed
       # nothing before its first NUL chunk; otherwise its first match from
       # that chunk on ends it with a note about the first NUL.
-      let chunked = not mapped or searcher.bom
       let fromStart =
         searcher.binary and
-        (if chunked: not printed else: searcher.binaryOffset < defaultChunkSize)
+        (if chunked(): not printed
+        else: searcher.binaryOffset < defaultChunkSize)
       if not opts.count and not fromStart:
-        if searcher.binary and chunked:
+        if searcher.binary and chunked():
           noteOffset = searcher.binaryOffset
         elif searcher.binary and searcher.hitNulOffset >= 0:
           noteOffset = searcher.hitNulOffset
@@ -586,7 +591,10 @@ proc searchOneFile(
       writing(output):
         writeCount(output.file, format, opts.root, searcher.hitsProduced)
   elif searcher.binary and searcher.hitsProduced > 0 and (
-    noteOffset >= 0 or not printed
+    # Like rg, a file read in chunks ends with the note whenever it matched
+    # and held a NUL, even when no match came after that NUL. A mapped file
+    # looks for a NUL past its first 64 KiB only in matching lines.
+    noteOffset >= 0 or not printed or chunked()
   ):
     let offset = if noteOffset >= 0: noteOffset else: searcher.binaryOffset
     writing(output):
