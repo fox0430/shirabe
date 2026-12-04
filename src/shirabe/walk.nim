@@ -24,7 +24,8 @@ from ./ignore/gitconfig import systemEnv
 
 export
   stack.IgnoreSource, stack.allIgnoreSources, stack.EnvLookup, stack.GlobalRules,
-  stack.loadGlobalRules, stack.IgnoreWarning, override.GlobError
+  stack.loadGlobalRules, stack.initGlobalRules, stack.rules, stack.IgnoreWarning,
+  override.GlobError
 
 when defined(windows):
   type RootDirHandle* = int
@@ -1096,8 +1097,10 @@ proc walkFiles*(
   ## directory is unspecified. Unreadable directories are reported in
   ## `diagnostics` and do not stop the rest of the walk.
   ##
-  ## `global` is a `loadGlobalRules` result the caller already loaded once;
-  ## its diagnostics are then the caller's to report. Ignore files that cannot
+  ## `global` is a `loadGlobalRules` result the caller already loaded once,
+  ## or rules built with `initGlobalRules`; its diagnostics are then the
+  ## caller's to report. Loaded rules count along a path as the bytes read
+  ## from the file, built ones as their patterns written one line each. Ignore files that cannot
   ## be read are told to `warn`, or added to `diagnostics` without one.
   ## `report`, when given, is called as a directory ends while `diagnostics`
   ## holds messages, so the caller can take them before the walk goes on.

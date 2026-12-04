@@ -37,6 +37,8 @@ static:
   doAssert declared(walk.EnvLookup)
   doAssert declared(walk.GlobalRules)
   doAssert declared(walk.loadGlobalRules)
+  doAssert declared(walk.initGlobalRules)
+  doAssert declared(walk.rules)
   doAssert declared(walk.IgnoreWarning)
   doAssert not declared(walk.IgnoreStack)
   doAssert not declared(walk.newIgnoreStack)
