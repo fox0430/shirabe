@@ -711,19 +711,33 @@ proc loadInto(
     nodeRules = loaded.rules.get
   loaded.cost
 
-type GlobalRules* = object ## The global ignore file, located and read once.
-  rules*: Option[IgnoreRules] ## None when git names no file or it is absent
+type GlobalRules* = object
+  ## The global ignore file, located and read once. Its rules are read with
+  ## `rules`; a value with other rules is built with `initGlobalRules`, so
+  ## the bytes read from a file never stand for rules that did not come
+  ## from it.
+  rules: Option[IgnoreRules] ## None when git names no file or it is absent
   diagnostics*: seq[string]
     ## Problems with the git config or the ignore file it names. The walk
     ## goes on without the rules that could not be read.
   bytes: int ## The bytes of the rule lines `loadRules` charged for the file
   path: string ## The file `rules` came from
 
+proc initGlobalRules*(
+    rules: Option[IgnoreRules], diagnostics: seq[string] = @[]
+): GlobalRules =
+  ## Global rules with no file behind them. They count along a path as
+  ## their patterns written one line each.
+  GlobalRules(rules: rules, diagnostics: diagnostics)
+
+proc rules*(global: GlobalRules): Option[IgnoreRules] =
+  ## The global rules; none when git names no file or it is absent.
+  global.rules
+
 proc cost(global: GlobalRules): RuleCost =
-  ## What the rules count on a path inside a repository. Counted from the
-  ## rules themselves, so a value a caller builds is charged too. Rules read
-  ## from a file are charged the bytes they were read at; a value with no
-  ## file behind it, the bytes of its patterns written one line each.
+  ## What the rules count on a path inside a repository. Rules read from a
+  ## file are charged the bytes they were read at; rules from
+  ## `initGlobalRules`, the bytes of their patterns written one line each.
   if global.rules.isNone or global.rules.get.len == 0:
     return
   var bytes = global.bytes
@@ -986,8 +1000,10 @@ proc newIgnoreStack*(
   ## Reads the ignore files above `root` and enters `root` itself. All paths
   ## are canonicalized first, so a symlinked root uses its real parents.
   ## `global` carries a `loadGlobalRules` result the caller already loaded
-  ## once; its diagnostics then belong to the caller, and neither the config
-  ## nor the ignore file is read again. Problems with ignore files go to
+  ## once, or rules built with `initGlobalRules`; its diagnostics then belong
+  ## to the caller, and neither the config nor the ignore file is read again.
+  ## Loaded rules count along a path as the bytes read from the file, built
+  ## ones as their patterns written one line each. Problems with ignore files go to
   ## `warn`, as in `pushDir`.
   ##
   ## `ignoreFilePaths` names more ignore files, as rg's `--ignore-file` does,

@@ -1558,7 +1558,7 @@ suite "input limits":
       # As in the test above, but with no file behind the rules: they still
       # take most of the path's rules.
       let global =
-        GlobalRules(rules: some(parseIgnoreRules("*.glob\n" & "g\n".repeat(6_000))))
+        initGlobalRules(some(parseIgnoreRules("*.glob\n" & "g\n".repeat(6_000))))
       var diagnostics: seq[string]
       var stack = newIgnoreStack(
         fixture.root,
@@ -1594,7 +1594,7 @@ suite "input limits":
         pathIgnoreRulesLimit = previous
 
       let global =
-        GlobalRules(rules: some(parseIgnoreRules("*.glob\n" & "g\n".repeat(12_000))))
+        initGlobalRules(some(parseIgnoreRules("*.glob\n" & "g\n".repeat(12_000))))
       var diagnostics: seq[string]
       var stack = newIgnoreStack(
         fixture.root,
@@ -1611,6 +1611,14 @@ suite "input limits":
       check stack.match("a.glob", false) == imNone
     else:
       skip()
+
+  test "loaded global rules cannot be swapped for others":
+    # The bytes of a loaded file are kept out of reach, so rules from
+    # elsewhere are built anew and counted from their own patterns.
+    var global = GlobalRules()
+    check compiles(some(parseIgnoreRules("*.glob\n")))
+    check not compiles(global.rules = some(parseIgnoreRules("*.glob\n")))
+    check compiles(global.rules.isSome)
 
   test "a global ignore file that fits the limit exactly still applies":
     when defined(shirabeTestHooks):
