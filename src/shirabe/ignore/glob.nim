@@ -202,64 +202,76 @@ proc isStarStarAtSegmentBoundary*(pattern: string, start, after: int): bool =
     (pattern[after] == '\\' and byteAt(pattern, after + 1) == '/')
 
 const InlineWords = 8
-  ## A `StateSet` up to this size stays on the stack. Eight words hold 512
-  ## states, which covers patterns up to 255 bytes.
+  ## A pattern whose states fit in this many words keeps them in a `StateSet`
+  ## on the stack. Eight words hold 512 states, which covers patterns up to
+  ## 255 bytes.
 
-type StateSet = object
-  ## A set of matcher states; entry states are pattern positions and the states
-  ## after `pattern.len + 1` belong to stars that are consuming input.
-  nwords: int
-  inline: array[InlineWords, uint64]
-  heap: seq[uint64]
+type
+  StateSet = object
+    ## A set of matcher states; entry states are pattern positions and the
+    ## states after `pattern.len + 1` belong to stars that are consuming input.
+    nwords: int
+    words: array[InlineWords, uint64]
+
+  SparseSet = object
+    ## A `StateSet` for a longer pattern. A long pattern has few of its states
+    ## live at once, so the members are also listed, and a byte reads and
+    ## clears those instead of every word of the set.
+    bits: seq[uint64]
+    members: seq[int32]
 
 proc initSet(s: var StateSet, nwords: int) =
+  assert nwords <= InlineWords
   s.nwords = nwords
-  if nwords <= InlineWords:
-    for i in 0 ..< nwords:
-      s.inline[i] = 0
-  else:
-    s.heap = newSeq[uint64](nwords)
+  for i in 0 ..< nwords:
+    s.words[i] = 0
 
 proc clear(s: var StateSet) =
-  if s.nwords <= InlineWords:
-    for i in 0 ..< s.nwords:
-      s.inline[i] = 0
-  else:
-    for i in 0 ..< s.nwords:
-      s.heap[i] = 0
-
-proc wordAt(s: StateSet, i: int): uint64 {.inline.} =
-  if s.nwords <= InlineWords:
-    s.inline[i]
-  else:
-    s.heap[i]
-
-proc putWord(s: var StateSet, i: int, v: uint64) {.inline.} =
-  if s.nwords <= InlineWords:
-    s.inline[i] = v
-  else:
-    s.heap[i] = v
+  for i in 0 ..< s.nwords:
+    s.words[i] = 0
 
 proc setBit(s: var StateSet, i: int) {.inline.} =
-  let w = i shr 6
-  putWord(s, w, wordAt(s, w) or (1'u64 shl (i and 63)))
+  s.words[i shr 6] = s.words[i shr 6] or (1'u64 shl (i and 63))
 
 proc bitSet(s: StateSet, i: int): bool {.inline.} =
-  (wordAt(s, i shr 6) and (1'u64 shl (i and 63))) != 0
+  (s.words[i shr 6] and (1'u64 shl (i and 63))) != 0
 
 proc nextBit(s: StateSet, start: int): int =
   ## The first set bit at or after `start`, or -1.
   var w = start shr 6
   if w >= s.nwords:
     return -1
-  var bits = wordAt(s, w) and (high(uint64) shl (start and 63))
+  var bits = s.words[w] and (high(uint64) shl (start and 63))
   while true:
     if bits != 0:
       return w * 64 + countTrailingZeroBits(bits)
     inc w
     if w >= s.nwords:
       return -1
-    bits = wordAt(s, w)
+    bits = s.words[w]
+
+proc isEmpty(s: StateSet): bool =
+  nextBit(s, 0) < 0
+
+proc initSet(s: var SparseSet, nwords: int) =
+  s.bits = newSeq[uint64](nwords)
+  s.members = @[]
+
+proc clear(s: var SparseSet) =
+  for i in s.members:
+    s.bits[i shr 6] = 0
+  s.members.setLen(0)
+
+proc bitSet(s: SparseSet, i: int): bool {.inline.} =
+  (s.bits[i shr 6] and (1'u64 shl (i and 63))) != 0
+
+proc setBit(s: var SparseSet, i: int) {.inline.} =
+  if not bitSet(s, i):
+    s.bits[i shr 6] = s.bits[i shr 6] or (1'u64 shl (i and 63))
+    s.members.add int32(i)
+
+proc isEmpty(s: SparseSet): bool =
+  s.members.len == 0
 
 proc clear(s: var uint64) {.inline.} =
   s = 0
@@ -280,11 +292,38 @@ proc nextBit(s: uint64, start: int): int {.inline.} =
     else:
       countTrailingZeroBits(bits)
 
+proc isEmpty(s: uint64): bool =
+  s == 0
+
+template forStates(s: SparseSet, lo, hi: int, state, body: untyped) =
+  ## Runs `body` for each state in `lo ..< hi`, including those `body` adds.
+  ## Callers add states only above the one they are on or outside the range,
+  ## where this and the other sets' `forStates` visit the same states.
+  var at = 0
+  while at < s.members.len:
+    let state {.inject.} = int(s.members[at])
+    if state >= lo and state < hi:
+      body
+    inc at
+
+template forStates(s: StateSet | uint64, lo, hi: int, state, body: untyped) =
+  ## Runs `body` for each state in `lo ..< hi`, including those `body` adds
+  ## above the state it is on. A state added below it is not visited.
+  var next = nextBit(s, lo)
+  while next >= 0 and next < hi:
+    let state {.inject.} = next
+    body
+    next = nextBit(s, state + 1)
+
 when defined(shirabeTestHooks):
   var starRunScans* {.threadvar.}: int
     ## Characters read while scanning star runs, for tests.
 
   var bytesWalked* {.threadvar.}: int ## Text bytes the matcher looked at, for tests.
+
+  var sparseStates* {.threadvar.}: bool
+    ## Has the matcher keep every pattern's states in a `SparseSet`, so tests
+    ## can compare it with the other sets on short patterns.
 
 const StarRunLimit = 2
   ## A run of stars this long is the widest the matcher distinguishes; longer
@@ -429,20 +468,16 @@ proc closeEps[T](pattern: string, s: var T, work: var int) =
   ## consuming state explicitly, so `**/` skips a segment only before it has
   ## consumed anything. Each state visited takes a step of `work`.
   let plen = pattern.len
-  var m = nextBit(s, plen + 1)
-  while m >= 0:
+  forStates(s, plen + 1, high(int), m):
     dec work
     setBit(s, starEnd(pattern, m - (plen + 1)))
-    m = nextBit(s, m + 1)
-  var p = nextBit(s, 0)
-  while p >= 0 and p < plen:
+  forStates(s, 0, plen, p):
     dec work
     if pattern[p] == '*':
       let e = starEnd(pattern, p)
       setBit(s, e)
       if e < plen and pattern[e] == '/' and isStarStarAtSegmentBoundary(pattern, p, e):
         setBit(s, e + 1)
-    p = nextBit(s, p + 1)
 
 proc runNfa[T](
     pattern: string, text: string, tstart: int, cur, nxt: var T, work: var int
@@ -452,7 +487,9 @@ proc runNfa[T](
   ## long `**/` chains neither exhaust the stack nor backtrack exponentially.
   ## Each byte is charged to `work` for the words of the state set, each state
   ## it advances or closes over and the bracket expressions those states
-  ## read. Once `work` runs out before a byte, the match is left undecided.
+  ## read. A `SparseSet` does not read every word, but is charged for them
+  ## all, so a match takes the same budget whichever set holds its states.
+  ## Once `work` runs out before a byte, the match is left undecided.
   let plen = pattern.len
   let words = (2 * plen + 1 + 63) shr 6
   closeEps(pattern, cur, work)
@@ -464,12 +501,11 @@ proc runNfa[T](
       return mvOutOfWork
     work -= words
     let c = text[i]
-    clear(nxt)
-    var p = nextBit(cur, 0)
-    if p < 0:
+    if isEmpty(cur):
       # No state is left, so no later byte can bring a match back.
       break
-    while p >= 0 and p < plen:
+    clear(nxt)
+    forStates(cur, 0, plen, p):
       dec work
       case pattern[p]
       of '*':
@@ -489,14 +525,11 @@ proc runNfa[T](
       else:
         if pattern[p] == c:
           setBit(nxt, p + 1)
-      p = nextBit(cur, p + 1)
-    var m = nextBit(cur, plen + 1)
-    while m >= 0:
+    forStates(cur, plen + 1, high(int), m):
       dec work
       let star = m - (plen + 1)
       if starCrossesSlash(pattern, star) or c != '/':
         setBit(nxt, m)
-      m = nextBit(cur, m + 1)
     swap(cur, nxt)
     closeEps(pattern, cur, work)
 
@@ -589,13 +622,22 @@ proc matchNfa(
     else:
       pattern
   let plen = pat.len
-  if 2 * plen < 64:
+  let nwords = ((2 * plen + 1) + 63) shr 6
+  var sparse = nwords > InlineWords
+  when defined(shirabeTestHooks):
+    sparse = sparse or sparseStates
+  if sparse:
+    var cur, nxt: SparseSet
+    initSet(cur, nwords)
+    initSet(nxt, nwords)
+    setBit(cur, pstart)
+    result = runNfa(pat, text, tstart, cur, nxt, work)
+  elif 2 * plen < 64:
     # Patterns this short fit their whole state set in one machine word.
     var cur = 1'u64 shl pstart
     var nxt: uint64
     result = runNfa(pat, text, tstart, cur, nxt, work)
   else:
-    let nwords = ((2 * plen + 1) + 63) shr 6
     var cur, nxt: StateSet
     initSet(cur, nwords)
     initSet(nxt, nwords)

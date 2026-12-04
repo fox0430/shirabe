@@ -1,4 +1,4 @@
-import std/[options, strutils, unicode, unittest]
+import std/[options, random, strutils, unicode, unittest]
 import shirabe/ignore/[glob, globset, override]
 
 template parseOk(line: string): IgnorePattern =
@@ -321,6 +321,34 @@ suite "ignore pattern matching":
     check matchLine("a/" & run & "/b", "a/b")
     check wildmatch(run & ".log", "x.log")
 
+  test "a long pattern's listed states match as its short tail does":
+    # A whole first segment in front of a short pattern and its path leaves
+    # the verdict alone, but makes the pattern long enough that its states
+    # span many words of a `SparseSet`. The star keeps states live across the
+    # segment.
+    var rng = initRand(20261205)
+    const pieces = ["a", "b", "/", "*", "**", "**/", "?", "[ab]", "[!a]", "\\a"]
+    const pathBytes = ['a', 'b', '/']
+    let heads = [
+      repeat('x', 150) & "?" & repeat('x', 150) & "/",
+      repeat('x', 150) & "*" & repeat('x', 150) & "/",
+    ]
+    let pathHead = repeat('x', 301) & "/"
+    for round in 0 ..< 3_000:
+      var pat = ""
+      for _ in 0 .. rng.rand(12):
+        pat.add pieces[rng.rand(pieces.high)]
+      var path = ""
+      for _ in 0 .. rng.rand(24):
+        path.add pathBytes[rng.rand(pathBytes.high)]
+      let head = heads[rng.rand(heads.high)]
+      let short = wildmatch(pat, path)
+      let long = wildmatch(head & pat, pathHead & path)
+      if long != short:
+        checkpoint head[150] & " head, " & pat & " against " & path
+        check long == short
+        break
+
   when defined(shirabeTestHooks):
     test "a long star run is scanned once":
       let run = repeat('*', 10_000)
@@ -344,6 +372,43 @@ suite "ignore pattern matching":
         check not wildmatch("*" & path, path)
       finally:
         matchWorkLimit = 0
+
+    test "listed states give the verdict and charge of the other sets":
+      # Short patterns keep their states in a word or a `StateSet`; the hook
+      # moves them to a `SparseSet`, which long patterns use.
+      var rng = initRand(20261204)
+      const pieces = ["a", "b", "/", "*", "**", "**/", "?", "[ab]", "[!a]", "\\a"]
+      const pathBytes = ['a', 'b', '/']
+      for round in 0 ..< 20_000:
+        var text = ""
+        for _ in 0 .. rng.rand(12):
+          text.add pieces[rng.rand(pieces.high)]
+        var path = ""
+        for _ in 0 .. rng.rand(24):
+          path.add pathBytes[rng.rand(pathBytes.high)]
+        let parsed = parseIgnoreLine(text)
+        if parsed.isNone:
+          continue
+        let budget =
+          if rng.rand(3) == 0:
+            rng.rand(200)
+          else:
+            high(int)
+        let isDir = rng.rand(1) == 0
+        var work = budget
+        let verdict = matchWithin(parsed.get, path, isDir, work)
+        sparseStates = true
+        var listedWork = budget
+        let listed =
+          try:
+            matchWithin(parsed.get, path, isDir, listedWork)
+          finally:
+            sparseStates = false
+        if listed != verdict or listedWork != work:
+          checkpoint text & " against " & path & " with budget " & $budget
+          check listed == verdict
+          check listedWork == work
+          break
 
     test "a path past the work budget is left undecided":
       # `x*` matches, but the rules after it, which are tried first, use up
