@@ -1206,8 +1206,8 @@ proc searchFileBelow*(
   ## is opened below that handle, so a directory replaced by a link after the
   ## walk listed it is refused instead of followed. `absPath` names the same
   ## file; it is used on Windows, where a walk keeps no root handle, and when
-  ## `rootDir` is `noRootDirHandle`. `path` is what each hit and each
-  ## diagnostic names.
+  ## `rootDir` is `noRootDirHandle`; on POSIX with a real `rootDir` it goes
+  ## unread and may be "". `path` is what each hit and each diagnostic names.
   ##
   ## Every directory below the root has to stay readable while the call runs,
   ## since it is opened again.
@@ -1248,7 +1248,8 @@ proc searchFileAt*(
   ## that directory is then opened by name, so its path is not resolved again
   ## and a link swapped in for the last component is refused. `absPath` names
   ## the same file and is used on Windows, where a walk keeps no directory
-  ## handle; `path` is what each hit and each diagnostic names.
+  ## handle; on POSIX with a real `dir` it goes unread and may be "". `path`
+  ## is what each hit and each diagnostic names.
   ##
   ## The rest works as in `searchFile`.
   searchFileBody(
