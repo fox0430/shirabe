@@ -207,14 +207,26 @@ proc growUninit(s: var string, newLen: int) {.inline.} =
 proc countNewlines(bytes: string, first, last: int): int =
   ## Counts the newlines in `bytes[first ..< last]`. A plain loop, which the
   ## C compiler vectorizes once the checks are off, beats a memchr call per
-  ## newline on text whose lines are short.
+  ## newline on text whose lines are short. Each block of 255 bytes sums
+  ## into a byte, which cannot overflow, so the vector adds stay in byte
+  ## lanes; summing into a word widens every byte to a word lane, about five
+  ## times the work.
   if first >= last:
     return 0
   {.push overflowChecks: off, rangeChecks: off, boundChecks: off.}
   let p = cast[ptr UncheckedArray[uint8]](unsafeAddr bytes[first])
+  let n = last - first
+  const blockLen = 255
   var count = 0'u
-  for i in 0 ..< last - first:
-    count += uint(p[i] == uint8('\n'))
+  var i = 0
+  while n - i >= blockLen:
+    var inBlock = 0'u8
+    for j in i ..< i + blockLen:
+      inBlock += uint8(p[j] == uint8('\n'))
+    count += uint(inBlock)
+    i += blockLen
+  for j in i ..< n:
+    count += uint(p[j] == uint8('\n'))
   {.pop.}
   int(count)
 

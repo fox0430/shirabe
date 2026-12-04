@@ -182,6 +182,27 @@ suite "hits":
     check rows(searchFixture(fixture, "lines.txt", "three").hits) == @[(3, 0, "three")]
     check searchFixture(fixture, "lines.txt", "nothing").hits.len == 0
 
+  test "line numbers count runs of newlines longer than a counting block":
+    # The newlines are counted in blocks of 255 bytes, starting afresh at
+    # each match; the gaps between matches make one count cover none, one
+    # or several whole blocks, with or without bytes left over.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    var text = ""
+    var expected: seq[(int, int, string)]
+    var line = 1
+    for gap in [0, 1, 254, 255, 256, 510, 511, 1000]:
+      for _ in 0 ..< gap:
+        text.add '\n'
+      line += gap
+      text.add "hit\n"
+      expected.add (line, 0, "hit")
+      inc line
+    discard fixture.file("runs.txt", text)
+
+    check rows(searchFixture(fixture, "runs.txt", "hit").hits) == expected
+
   test "an empty file has no hits":
     let fixture = newFixture()
     defer:
