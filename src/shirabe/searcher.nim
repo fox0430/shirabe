@@ -15,7 +15,7 @@
 ## reported as a diagnostic and the search moves on to the next file.
 
 import std/[atomics, options, os, strutils]
-import ./[matcher, walk]
+import ./[matcher, utf16, walk]
 
 when defined(windows):
   import std/winlean
@@ -38,6 +38,12 @@ const
     ## Most bytes held of a line's content, without its terminator or the
     ## `\r` of a `crlf` line end. A longer line is a diagnostic and the rest
     ## of the file is skipped; the line is never searched in pieces.
+
+  transcodeBufferSize = 8 * 1024
+    ## Raw bytes a UTF-16 stream reads at a time, as rg's transcoder does.
+  tinyTranscodeSize = 7
+    ## Room the transcoder decodes into when a read has less than four bytes.
+  unboundedRoom = high(int) div 2 ## Room for a decode that is not limited
 
 when defined(shirabeTestHooks):
   var testChunkSize* = defaultChunkSize
@@ -119,17 +125,13 @@ type
     encUtf16LE
     encUtf16BE
 
-  Utf16State = object
-    pending: string ## A unit or surrogate pair cut by the chunk boundary
-
   ChunkReader = object
     file: File ## Read on Windows; POSIX reads `fd`
     fd: FileHandle
     encoding: Encoding
-    littleEndian: bool
     first: bool
     bom: bool ## The first read began with a byte order mark
-    decoder: Utf16State
+    decoder: Utf16Decoder
     raw: string
     stream: bool
       ## Read with one system call at a time, so a line is searched as soon
@@ -145,10 +147,16 @@ type
     peeked: string
       ## A stream's first bytes, read to look for a byte order mark and not
       ## handed on yet.
-    utf16First: bool ## The first read after a stream's UTF-16 mark is to come
-    utf16Rest: int
-      ## What is left of a UTF-16 stream's first read after the buffer's
-      ## bytes were handed on alone.
+    # A UTF-16 stream is decoded as rg's transcoder does it: from a raw
+    # buffer of `transcodeBufferSize` bytes that one read fills, into
+    # whatever room the line buffer has left.
+    rawPos: int
+    rawLen: int
+    exhausted: bool ## A fill of the raw buffer read nothing
+    tiny: string
+      ## A character decoded for a read with less than four bytes of room,
+      ## and not handed on whole yet
+    tinyPos: int
 
   BufferOutcome = enum
     boFinished
@@ -233,81 +241,19 @@ proc countNewlines(bytes: string, first, last: int): int =
 proc isContinuation(b: char): bool {.inline.} =
   (ord(b) and 0xC0) == 0x80
 
-proc addCodePoint(dest: var string, code: int) =
-  if code < 0x80:
-    dest.add char(code)
-  elif code < 0x800:
-    dest.add char(0xC0 or (code shr 6))
-    dest.add char(0x80 or (code and 0x3F))
-  elif code < 0x10000:
-    dest.add char(0xE0 or (code shr 12))
-    dest.add char(0x80 or ((code shr 6) and 0x3F))
-    dest.add char(0x80 or (code and 0x3F))
-  else:
-    dest.add char(0xF0 or (code shr 18))
-    dest.add char(0x80 or ((code shr 12) and 0x3F))
-    dest.add char(0x80 or ((code shr 6) and 0x3F))
-    dest.add char(0x80 or (code and 0x3F))
-
-proc readUnit(bytes: string, i: int, littleEndian: bool): int {.inline.} =
-  if littleEndian:
-    ord(bytes[i]) or (ord(bytes[i + 1]) shl 8)
-  else:
-    (ord(bytes[i]) shl 8) or ord(bytes[i + 1])
-
-proc decodeUtf16(
-    bytes: string, littleEndian, atEof: bool, state: var Utf16State, dest: var string
-) =
-  ## Appends the UTF-8 form of `bytes` to `dest`. A code unit or a surrogate
-  ## pair cut by the chunk boundary is carried to the next call; at the end of
-  ## the file an incomplete unit becomes U+FFFD.
-  let data =
-    if state.pending.len > 0:
-      state.pending & bytes
-    else:
-      bytes
-  state.pending.setLen(0)
-  var i = 0
-  while i + 1 < data.len:
-    let unit = readUnit(data, i, littleEndian)
-    if unit >= 0xD800 and unit <= 0xDBFF:
-      if i + 3 < data.len:
-        let low = readUnit(data, i + 2, littleEndian)
-        if low >= 0xDC00 and low <= 0xDFFF:
-          addCodePoint(dest, 0x10000 + ((unit - 0xD800) shl 10) + (low - 0xDC00))
-          i += 4
-        else:
-          addCodePoint(dest, 0xFFFD)
-          i += 2
-      else:
-        break # The rest of the pair is in the next chunk.
-    elif unit >= 0xDC00 and unit <= 0xDFFF:
-      addCodePoint(dest, 0xFFFD)
-      i += 2
-    else:
-      addCodePoint(dest, unit)
-      i += 2
-  if i < data.len:
-    if atEof:
-      while i < data.len:
-        addCodePoint(dest, 0xFFFD)
-        i += min(2, data.len - i)
-    else:
-      state.pending = data[i .. ^1]
-
 proc switchToUtf16(
     source: var ChunkReader, buffer: var string, offset: int, littleEndian, atEof: bool
 ) =
   ## Drops the byte order mark and decodes the first read as UTF-16.
   source.encoding = if littleEndian: encUtf16LE else: encUtf16BE
-  source.littleEndian = littleEndian
+  source.decoder = initUtf16Decoder(littleEndian)
   let payload =
     if offset + 2 < buffer.len:
       buffer[offset + 2 .. ^1]
     else:
       ""
   buffer.setLen(offset)
-  decodeUtf16(payload, littleEndian, atEof, source.decoder, buffer)
+  discard source.decoder.decode(payload, buffer, unboundedRoom, atEof)
 
 when defined(windows):
   proc crtRead(
@@ -433,11 +379,99 @@ proc peekBom(source: var ChunkReader) =
     source.bom = true
   elif n >= 2 and
       (p[0] == '\xFF' and p[1] == '\xFE' or p[0] == '\xFE' and p[1] == '\xFF'):
-    source.littleEndian = p[0] == '\xFF'
-    source.encoding = if source.littleEndian: encUtf16LE else: encUtf16BE
+    source.encoding = if p[0] == '\xFF': encUtf16LE else: encUtf16BE
+    source.decoder = initUtf16Decoder(p[0] == '\xFF')
     source.peeked = p[2 .. ^1]
     source.bom = true
-    source.utf16First = true
+
+proc fillRaw(source: var ChunkReader) =
+  ## Refills the raw buffer of a UTF-16 stream with one read, keeping what
+  ## the decoder did not take. The bytes the byte order mark check took past
+  ## the mark are handed on first, as a read of their own.
+  if source.rawPos < source.rawLen:
+    let kept = source.rawLen - source.rawPos
+    moveMem(addr source.raw[0], addr source.raw[source.rawPos], kept)
+    source.rawLen = kept
+  else:
+    source.rawLen = 0
+  source.rawPos = 0
+  # The decoder takes something whenever it has four bytes of room, so the
+  # buffer never stays full, as rg asserts here too.
+  assert source.rawLen < transcodeBufferSize
+  source.raw.setLen(transcodeBufferSize)
+  let want = transcodeBufferSize - source.rawLen
+  var n = 0
+  if source.peeked.len > 0:
+    n = min(want, source.peeked.len)
+    copyMem(addr source.raw[source.rawLen], addr source.peeked[0], n)
+    source.peeked.delete(0 ..< n)
+  else:
+    var atEof = false
+    n = readBuffered(source, addr source.raw[source.rawLen], want, atEof)
+  source.rawLen += n
+  if source.rawLen == 0:
+    source.exhausted = true
+
+proc handTiny(source: var ChunkReader, buffer: var string, size: int): int =
+  result = min(size, source.tiny.len - source.tinyPos)
+  for i in 0 ..< result:
+    buffer.add source.tiny[source.tinyPos + i]
+  source.tinyPos += result
+
+proc transcode(source: var ChunkReader, buffer: var string, size: int): int =
+  ## One read of a UTF-16 stream as rg's transcoder makes it: appends at
+  ## most `size` decoded bytes to `buffer` and returns how many, 0 at the
+  ## end. The raw buffer is refilled only once the decoder took all of it,
+  ## so one read of the stream may serve several reads here when the room
+  ## is short. With less than four bytes of room, one character is decoded
+  ## aside and handed on over as many reads as it takes, unless the stream
+  ## has ended by then.
+  # The end is checked before the character set aside, as encoding_rs_io's
+  # `transcode` does, so rg drops what is left of a character that the last
+  # read decoded with too little room, and this does the same.
+  if source.exhausted or size == 0:
+    return 0
+  if source.tinyPos < source.tiny.len:
+    return handTiny(source, buffer, size)
+  if source.rawPos >= source.rawLen:
+    fillRaw(source)
+  let tiny = size < 4
+  while true:
+    var written = 0
+    if tiny:
+      source.tiny.setLen(0)
+      source.tinyPos = 0
+      let step = source.decoder.decode(
+        source.raw.toOpenArray(source.rawPos, source.rawLen - 1),
+        source.tiny,
+        tinyTranscodeSize,
+        last = false,
+      )
+      source.rawPos += step.read
+      written = step.written
+    else:
+      let step = source.decoder.decode(
+        source.raw.toOpenArray(source.rawPos, source.rawLen - 1),
+        buffer,
+        size,
+        last = false,
+      )
+      source.rawPos += step.read
+      written = step.written
+    if written > 0:
+      return
+        if tiny:
+          handTiny(source, buffer, size)
+        else:
+          written
+    fillRaw(source)
+    if source.rawLen == 0:
+      if tiny:
+        source.tiny.setLen(0)
+        source.tinyPos = 0
+        discard source.decoder.decode([], source.tiny, tinyTranscodeSize, last = true)
+        return handTiny(source, buffer, size)
+      return source.decoder.decode([], buffer, size, last = true).written
 
 proc readInto(
     source: var ChunkReader, buffer: var string, size: int, atEof, nulFound: var bool
@@ -526,54 +560,14 @@ proc readInto(
     source.raw.setLen(size)
     let n = readBuffered(source, addr source.raw[0], size, atEof)
     source.raw.setLen(n)
-    var decoded: string
-    decodeUtf16(source.raw, source.littleEndian, atEof, source.decoder, decoded)
-    nulFound = indexOfByte(decoded, '\0', 0, decoded.len) >= 0
-    buffer.add decoded
+    let offset = buffer.len
+    discard source.decoder.decode(source.raw, buffer, unboundedRoom, atEof)
+    nulFound = indexOfByte(buffer, '\0', offset, buffer.len) >= 0
   else:
-    # rg decodes UTF-16 from reads of its own, which are not followed here:
-    # a UTF-16 stream reads `size` raw bytes at a time, as sb did before.
-    # The first read counts the mark and starts with the bytes the mark
-    # check took, so it ends where one read of `size` from the start would,
-    # unless a full buffer splits it as below.
-    let first = source.utf16First
-    source.utf16First = false
-    var want = max(
-      if first:
-        size - 2
-      else:
-        size,
-      source.peeked.len,
-    )
-    if source.utf16Rest > 0:
-      want = source.utf16Rest
-      source.utf16Rest = 0
-    source.raw.setLen(want)
-    var have = source.peeked.len
-    if have > 0:
-      copyMem(addr source.raw[0], addr source.peeked[0], have)
-      source.peeked.setLen(0)
-    let taken = min(want - have, source.ahead.len - source.aheadPos)
-    if taken > 0:
-      copyMem(addr source.raw[have], addr source.ahead[source.aheadPos], taken)
-      source.aheadPos += taken
-      have += taken
-    # A full buffer stands for the start of a longer read, which the next
-    # call goes on with; one that came back short ended where that read
-    # would have. The buffer's bytes are handed on as a read of their own,
-    # so lines that have arrived are searched without waiting for the rest,
-    # and a newline among them ends the first chunk for the NUL rule, as
-    # rg 16 ends it on standard input.
-    if first and taken > 0 and have < want and source.ahead.len == source.bufferSize:
-      source.utf16Rest = want - have
-    elif have < want and taken == 0:
-      have += readChunk(source, addr source.raw[have], want - have, atEof)
-    atEof = have == 0
-    source.raw.setLen(have)
-    var decoded: string
-    decodeUtf16(source.raw, source.littleEndian, atEof, source.decoder, decoded)
-    nulFound = indexOfByte(decoded, '\0', 0, decoded.len) >= 0
-    buffer.add decoded
+    let offset = buffer.len
+    let n = transcode(source, buffer, size)
+    atEof = n == 0
+    nulFound = indexOfByte(buffer, '\0', offset, buffer.len) >= 0
 
 proc cutBefore(bytes: string, stop, floor: int): int =
   ## Moves `stop` back off a cut UTF-8 character. An invalid byte stands for
@@ -936,7 +930,7 @@ proc searchOpened(
   ## POSIX, is read through `fd`. A positive `bufferSize` reads a stream
   ## through a buffer of that size.
   ##
-  ## Unless it is UTF-16, a file or a stream is read as rg fills its line
+  ## A stream, and a file unless it is UTF-16, is read as rg fills its line
   ## buffer: each read asks for the room left in a buffer of `capacity`
   ## bytes, the carried tail included, and a full buffer without a newline
   ## grows to three times its size. The capacity is kept from one chunk to
@@ -983,8 +977,8 @@ proc searchOpened(
         reportLongLine(path, diagnostics)
         return ssDone
       var nulFound = false
-      # UTF-16 keeps the doubling reads below.
-      let lineBuffer = source.encoding == encRaw
+      # A UTF-16 file keeps the doubling reads below.
+      let lineBuffer = source.encoding == encRaw or stream
       if lineBuffer and bytes.len >= capacity and capacity <= high(int) div 3:
         capacity *= 3
       let request = min(
@@ -1034,11 +1028,9 @@ proc searchOpened(
       if firstNl >= 0:
         searchLen = rfind(bytes, '\n') + 1
         break
-      # A UTF-16 file's read doubles until the line ends. A UTF-16 stream may
-      # return less than it was asked for, so its read grows only once a line
-      # has outgrown it. Other sources grow the line buffer above.
-      let grows = source.encoding != encRaw and (not stream or bytes.len >= readSize)
-      if grows and readSize <= high(int) div 2:
+      # A UTF-16 file's read doubles until the line ends. Other sources grow
+      # the line buffer above.
+      if not lineBuffer and readSize <= high(int) div 2:
         readSize *= 2
     var nextLine = lineBase
     streamPos = chunkStart + searchLen
@@ -1161,8 +1153,10 @@ proc searchFile*(
   ## rest of the file. A UTF-16 file reads 64 KiB of raw bytes at a time
   ## instead, doubling the read for a long line. A UTF-8 byte order mark is
   ## dropped, a UTF-16 one switches the decoding to UTF-8, and other
-  ## encodings are searched as raw bytes. A chunk that holds a NUL byte is binary: without
-  ## `allowBinary` it is not searched and the rest of the file is skipped.
+  ## encodings are searched as raw bytes. As in rg, a second UTF-16 mark of
+  ## the same byte order right after the first is dropped too. A chunk that
+  ## holds a NUL byte is binary: without `allowBinary` it is not searched and
+  ## the rest of the file is skipped.
   ## With it, as rg does for a file named on the command line, the chunk is
   ## searched too and `binary`/`binaryOffset` tell the caller what was seen.
   ## Without it, `binaryStopped`/`binaryOffset` tell that the search stopped
@@ -1300,11 +1294,11 @@ proc searchStream*(
   ## positive `bufferSize` puts a buffer of that size in front of `file`, as
   ## Rust's standard input has one of 8 KiB: it hands on what it holds
   ## alone, and fills itself with one read when less than its size is asked
-  ## for. A UTF-16 stream skips the line buffer and does not follow rg's
-  ## reads: it reads 64 KiB of raw bytes at a time, doubling for a long
-  ## line, as UTF-16 files do. The first of them counts the two mark bytes, and
-  ## with `bufferSize` what the buffer holds is handed on as a read of its
-  ## own before the rest, so it ends the first chunk.
+  ## for. A UTF-16 stream keeps the line buffer and decodes into its room as
+  ## rg's transcoder does: one read of at most 8 KiB raw bytes at a time,
+  ## refilled once the decoder took all of it. The byte after the mark comes
+  ## alone first, so the first decoded read holds it and the next read of
+  ## the stream.
   ##
   ## The rest works as in `searchFile`.
   resetFileState(searcher)

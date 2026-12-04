@@ -402,6 +402,33 @@ suite "encodings":
     check rows(searchFixture(fixture, "lines16be.txt", "needle", chunkSize = 5).hits) ==
       expected
 
+  test "a second UTF-16 byte order mark is dropped":
+    # Checked with rg 16.0.0: its decoder removes one more mark of the same
+    # byte order, so the line starts with `hit`.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("le2.txt", "\xFF\xFE" & utf16("hit\n", littleEndian = true))
+    discard fixture.file("be2.txt", "\xFE\xFF" & utf16("hit\n", littleEndian = false))
+    discard fixture.file("le3.txt", "\xFF\xFE\xFF\xFE" & utf16("hit\n", true))
+
+    check rows(searchFixture(fixture, "le2.txt", "^hit").hits) == @[(1, 0, "hit")]
+    check rows(searchFixture(fixture, "be2.txt", "^hit").hits) == @[(1, 0, "hit")]
+    # Only one more is dropped; the third mark stays as U+FEFF.
+    check rows(searchFixture(fixture, "le3.txt", "hit").hits) == @[
+      (1, 3, "\u{FEFF}hit")
+    ]
+
+  test "a lone lead surrogate cut at the end of a UTF-16 file is one U+FFFD":
+    # Checked with rg 16.0.0: a lead surrogate and the first byte of the next
+    # unit at the end become a single replacement character.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("tail.txt", "\xFF\xFEx\0\x00\xD8A")
+
+    check rows(searchFixture(fixture, "tail.txt", "x").hits) == @[(1, 0, "x\u{FFFD}")]
+
   test "a UTF-16 NUL makes the chunk binary":
     let fixture = newFixture()
     defer:

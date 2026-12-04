@@ -463,6 +463,32 @@ when defined(posix):
       check res.output ==
         "1:x\nbinary file matches (found \"\\0\" byte around offset 5002)\n"
 
+    test "a UTF-16 FIFO decodes 8 KiB of raw bytes at a time":
+      # Checked with rg 16.0.0: with no buffer in front of a FIFO, its reads
+      # decode at most 8 KiB of raw bytes, so line 1 ends its chunk before
+      # the NUL at raw byte 19810.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let text =
+        "hit\n" & ("a".repeat(99) & "\n").repeat(99) & "\0\n" &
+        ("a".repeat(99) & "\n").repeat(300) & "hit\n"
+      var data = "\xFF\xFE"
+      for c in text:
+        data.add c
+        data.add '\0'
+      let source = fixture.file("in.dat", data)
+      let fifo = fixture.fifo("pipe")
+      let writer = startProcess(
+        "/bin/sh", args = ["-c", "cat \"$1\" > \"$2\"", "sh", source, fifo]
+      )
+      defer:
+        writer.close()
+      let res = capture(fixture, ["-n", "hit", fifo])
+      check writer.waitForExit() == 0
+      check res.output ==
+        "1:hit\nbinary file matches (found \"\\0\" byte around offset 9904)\n"
+
   suite "cli standard input":
     # Checked with rg 16.0.0.
     test "a PATH of - searches standard input":
@@ -696,10 +722,9 @@ when defined(posix):
       check capture(fixture, ["-n", "hit", "-"], inFile).output ==
         "5:hit\nbinary file matches (found \"\\0\" byte around offset 80000)\n"
 
-    test "UTF-16 standard input reads 64 KiB of raw bytes first":
-      # Checked with rg 16.0.0: the NUL sits at raw byte 66002, past the
-      # first 64 KiB read, so every hit before it prints. rg's own UTF-16
-      # reads are not followed, but this file splits the same way.
+    test "UTF-16 standard input prints the hits of reads before the NUL's":
+      # Checked with rg 16.0.0: the NUL sits at raw byte 66002, and every
+      # hit in the reads before it prints.
       let fixture = newFixture()
       defer:
         fixture.remove()
@@ -741,6 +766,37 @@ when defined(posix):
         inFile.close()
       check capture(fixture, ["-n", "hit", "-"], inFile).output ==
         "1:hit\nbinary file matches (found \"\\0\" byte around offset 9904)\n"
+
+    test "UTF-16 standard input decodes 8 KiB of raw bytes at a time":
+      # Checked with rg 16.0.0: after the 8 KiB buffer, each read decodes at
+      # most 8 KiB of raw bytes, so the hit at raw byte 10002 ends its chunk
+      # before the NUL at 30010. A 64 KiB read would reach the NUL and hide it.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let pad = "a".repeat(99) & "\n"
+      let text = pad.repeat(50) & "hit\n" & pad.repeat(100) & "\0\n" & "hit\n"
+      var data = "\xFF\xFE"
+      for c in text:
+        data.add c
+        data.add '\0'
+      let input = fixture.file("in.dat", data)
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        "51:hit\nbinary file matches (found \"\\0\" byte around offset 15004)\n"
+
+    test "UTF-16 standard input drops a second byte order mark":
+      # Checked with rg 16.0.0.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let input = fixture.file("in.dat", "\xFF\xFE\xFF\xFEh\0i\0t\0\n\0")
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "^hit", "-"], inFile).output == "1:hit\n"
 
     test "without standard input - is a path":
       let fixture = newFixture()
