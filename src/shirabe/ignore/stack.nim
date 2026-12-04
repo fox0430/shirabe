@@ -716,8 +716,23 @@ type GlobalRules* = object ## The global ignore file, located and read once.
   diagnostics*: seq[string]
     ## Problems with the git config or the ignore file it names. The walk
     ## goes on without the rules that could not be read.
-  cost: RuleCost ## What `rules` count on a path inside a repository
+  bytes: int ## The bytes of the rule lines `loadRules` charged for the file
   path: string ## The file `rules` came from
+
+proc cost(global: GlobalRules): RuleCost =
+  ## What the rules count on a path inside a repository. Counted from the
+  ## rules themselves, so a value a caller builds is charged too. Rules read
+  ## from a file are charged the bytes they were read at; a value with no
+  ## file behind it, the bytes of its patterns written one line each.
+  if global.rules.isNone or global.rules.get.len == 0:
+    return
+  var bytes = global.bytes
+  if global.path.len == 0:
+    for pattern in global.rules.get.patterns:
+      bytes += pattern.text.len + ord(pattern.negated) + ord(pattern.dirOnly) + 1
+  RuleCost(
+    bytes: bytes, rules: global.rules.get.len, matcher: global.rules.get.matcherBytes
+  )
 
 proc loadGlobalRules*(
     env: EnvLookup = systemEnv(), windows: bool = platformWindows
@@ -735,7 +750,7 @@ proc loadGlobalRules*(
       used = RuleCost(),
     )
     result.rules = loaded.rules
-    result.cost = loaded.cost
+    result.bytes = loaded.cost.bytes
     result.path = resolved.path.get
 
 proc trimGitPathValue(value: string): string =
@@ -819,8 +834,13 @@ proc enterRepoGlobal(
     return true
   if overLimit(cost.total + global.cost):
     if arena == nil or not arena.globalOverReported.exchange(true):
-      problems.add "global ignore file over the limit for one path (" & limitText() &
-        "): '" & global.path & "'; left out in each repository it does not fit"
+      let named =
+        if global.path.len > 0:
+          ": '" & global.path & "'"
+        else:
+          ""
+      problems.add "global ignore file over the limit for one path (" & limitText() & ")" &
+        named & "; left out in each repository it does not fit"
     return false
   cost.git = global.cost
   true

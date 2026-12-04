@@ -1537,6 +1537,119 @@ suite "input limits":
     else:
       skip()
 
+  test "global rules a caller builds count against the limit too":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.gitDir(".git")
+      discard fixture.file(".ignore", "*.log\n" & "x\n".repeat(6_000))
+      discard fixture.file("a.log")
+      discard fixture.file("a.glob")
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      # As in the test above, but with no file behind the rules: they still
+      # take most of the path's rules.
+      let global =
+        GlobalRules(rules: some(parseIgnoreRules("*.glob\n" & "g\n".repeat(6_000))))
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        global = some(global),
+      )
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check ".ignore" in diagnostics[0]
+      check stack.match("a.glob", false) == imIgnored
+      check stack.match("a.log", false) == imNone
+    else:
+      skip()
+
+  test "global rules a caller builds over the limit are left out":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.gitDir(".git")
+      discard fixture.file("a.glob")
+
+      let previous = pathIgnoreRulesLimit
+      pathIgnoreRulesLimit = 10_000
+      defer:
+        pathIgnoreRulesLimit = previous
+
+      let global =
+        GlobalRules(rules: some(parseIgnoreRules("*.glob\n" & "g\n".repeat(12_000))))
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        global = some(global),
+      )
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "global ignore file over the limit for one path" in diagnostics[0]
+        check "''" notin diagnostics[0]
+      check stack.match("a.glob", false) == imNone
+    else:
+      skip()
+
+  test "a global ignore file that fits the limit exactly still applies":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # No newline after the last rule, so the file is charged one byte less
+      # than its patterns written one line each.
+      let content = "x\n".repeat(500) & "*.log"
+      let ignores = isolated.home / "my-ignore"
+      writeFile(ignores, content)
+      writeFile(
+        isolated.home / ".gitconfig",
+        "[core]\n\texcludesFile = " & configPath(ignores) & "\n",
+      )
+      discard fixture.gitDir(".git")
+      discard fixture.file("a.log")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = content.len
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("a.log", false) == imIgnored
+    else:
+      skip()
+
   test "a repository above the root is charged where the path enters it":
     when defined(shirabeTestHooks):
       let fixture = newFixture()
