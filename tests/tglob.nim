@@ -226,6 +226,51 @@ suite "ignore pattern matching":
     for ch in ['\v', '\f']:
       check not matchLine("sp[[:space:]]x", "sp" & ch & "x")
 
+  test "each POSIX class holds the bytes of git's sane_ctype":
+    proc inClass(name: string, ch: char): bool =
+      let alpha = ch in {'a' .. 'z', 'A' .. 'Z'}
+      let digit = ch in {'0' .. '9'}
+      let graph = ord(ch) > 32 and ord(ch) < 127
+      case name
+      of "alnum":
+        alpha or digit
+      of "alpha":
+        alpha
+      of "blank":
+        ch == ' ' or ch == '\t'
+      of "cntrl":
+        ord(ch) < 32 or ord(ch) == 127
+      of "digit":
+        digit
+      of "graph":
+        graph
+      of "lower":
+        ch >= 'a' and ch <= 'z'
+      of "print":
+        graph or ch == ' '
+      of "punct":
+        graph and not alpha and not digit
+      of "space":
+        ch in {' ', '\t', '\n', '\r'}
+      of "upper":
+        ch >= 'A' and ch <= 'Z'
+      of "xdigit":
+        digit or ch in {'a' .. 'f', 'A' .. 'F'}
+      else:
+        false
+
+    for name in [
+      "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
+      "space", "upper", "xdigit",
+    ]:
+      for ch in '\x01' .. '\xFF':
+        if ch == '/':
+          continue
+        let pattern = "x[[:" & name & ":]]"
+        if wildmatch(pattern, "x" & ch) != inClass(name, ch):
+          checkpoint name & " " & $ord(ch)
+          check wildmatch(pattern, "x" & ch) == inClass(name, ch)
+
   test "double star forms":
     check matchLine("**/gen", "gen")
     check matchLine("**/gen", "a/gen")
@@ -321,11 +366,10 @@ suite "ignore pattern matching":
     check matchLine("a/" & run & "/b", "a/b")
     check wildmatch(run & ".log", "x.log")
 
-  test "a long pattern's listed states match as its short tail does":
+  test "a long pattern matches as its short tail does":
     # A whole first segment in front of a short pattern and its path leaves
     # the verdict alone, but makes the pattern long enough that its states
-    # span many words of a `SparseSet`. The star keeps states live across the
-    # segment.
+    # span several words. The star keeps states live across the segment.
     var rng = initRand(20261205)
     const pieces = ["a", "b", "/", "*", "**", "**/", "?", "[ab]", "[!a]", "\\a"]
     const pathBytes = ['a', 'b', '/']
@@ -348,6 +392,204 @@ suite "ignore pattern matching":
         checkpoint head[150] & " head, " & pat & " against " & path
         check long == short
         break
+
+  test "the matcher agrees with a backtracking one":
+    # The reference tries every way through the pattern; it is slow, but
+    # plainly follows the rules: `*`, `?` and bracket expressions do not
+    # match `/`, a `**` at a segment boundary does, and a `**/` may also
+    # skip its slash before it has matched anything. The heads make the
+    # pattern span one, two to four, and more words of states.
+    proc refClass(
+        p: string, pi: int, ch: char
+    ): tuple[valid, matched: bool, next: int] =
+      # Asks the bracket expression at `p[pi]` about one byte, step by step
+      # as git's dowild does, without the set the matcher reads it into.
+      proc at(i: int): char =
+        if i < p.len:
+          p[i]
+        else:
+          '\0'
+
+      var i = pi + 1
+      var pc = at(i)
+      if pc == '^':
+        pc = '!'
+      let negated = pc == '!'
+      if negated:
+        inc i
+        pc = at(i)
+      var prev = '\0'
+      var matched = false
+      while true:
+        if pc == '\0':
+          return
+        if pc == '\\':
+          inc i
+          pc = at(i)
+          if pc == '\0':
+            return
+          matched = matched or ch == pc
+        elif pc == '-' and prev != '\0' and at(i + 1) != '\0' and at(i + 1) != ']':
+          inc i
+          pc = at(i)
+          if pc == '\\':
+            inc i
+            pc = at(i)
+            if pc == '\0':
+              return
+          matched = matched or (ch >= prev and ch <= pc)
+          pc = '\0'
+        elif pc == '[' and at(i + 1) == ':':
+          let s = i + 2
+          i = s
+          while at(i) != '\0' and at(i) != ']':
+            inc i
+          if at(i) == '\0':
+            return
+          if i - s - 1 < 0 or at(i - 1) != ':':
+            i = s - 2
+            pc = '['
+            matched = matched or ch == '['
+          else:
+            let name = p[s ..< i - 1]
+            let alpha = ch in {'a' .. 'z', 'A' .. 'Z'}
+            let digit = ch in {'0' .. '9'}
+            case name
+            of "alpha":
+              matched = matched or alpha
+            of "digit":
+              matched = matched or digit
+            of "punct":
+              matched =
+                matched or (ord(ch) > 32 and ord(ch) < 127 and not alpha and not digit)
+            else:
+              return
+            pc = '\0'
+        else:
+          matched = matched or ch == pc
+        prev = pc
+        inc i
+        pc = at(i)
+        if pc == ']':
+          break
+      (valid: true, matched: matched != negated and ch != '/', next: i + 1)
+
+    proc reference(p: string, pi: int, t: string, ti: int): bool =
+      if pi >= p.len:
+        return ti == t.len
+      case p[pi]
+      of '*':
+        var e = pi
+        while e < p.len and p[e] == '*':
+          inc e
+        let crosses = isStarStarAtSegmentBoundary(p, pi, e)
+        if crosses and e < p.len and p[e] == '/' and reference(p, e + 1, t, ti):
+          return true
+        var k = ti
+        while true:
+          if reference(p, e, t, k):
+            return true
+          if k >= t.len or (t[k] == '/' and not crosses):
+            return false
+          inc k
+      of '\\':
+        return
+          pi + 1 < p.len and ti < t.len and t[ti] == p[pi + 1] and
+          reference(p, pi + 2, t, ti + 1)
+      of '?':
+        return ti < t.len and t[ti] != '/' and reference(p, pi + 1, t, ti + 1)
+      of '[':
+        let cls = refClass(
+          p,
+          pi,
+          if ti < t.len:
+            t[ti]
+          else:
+            '\0',
+        )
+        return
+          cls.valid and ti < t.len and cls.matched and reference(p, cls.next, t, ti + 1)
+      else:
+        return ti < t.len and t[ti] == p[pi] and reference(p, pi + 1, t, ti + 1)
+
+    var rng = initRand(20261206)
+    const pieces = [
+      "a", "b", "/", "*", "**", "***", "**/", "/**/", "?", "[ab]", "[!a]", "[a-]",
+      "[[:alpha:]]", "\\a", "\\/", "**\\/", "**/**/", "[", "\\", "[]a]", "[!/]",
+      "[a-b-]", "[\\]a]", "[[:digit:]-]", "[[:punct:]]", "[[:bogus:]]", "[[:alpha]",
+      "[^-b]", "[\\a-\\b]",
+    ]
+    const pathBytes = ['a', 'b', '/', '-', ']', '[', '1', ':']
+    for round in 0 ..< 30_000:
+      let width = [0, 100, 300][rng.rand(2)]
+      var pat = repeat('?', width)
+      for _ in 0 .. rng.rand(10):
+        pat.add pieces[rng.rand(pieces.high)]
+      var path = repeat('x', width)
+      for _ in 0 .. rng.rand(20):
+        path.add pathBytes[rng.rand(pathBytes.high)]
+      let expected = reference(pat, 0, path, 0)
+      if wildmatch(pat, path) != expected:
+        checkpoint pat & " against " & path
+        check wildmatch(pat, path) == expected
+        break
+
+  test "a match within a budget is undecided or has the unlimited verdict":
+    # A budget short of the match's cost leaves it undecided or decided as
+    # it is without a limit, never the other way; one that covers the cost
+    # decides it and is charged the same. The heads make the pattern span
+    # one, two to four, and more words of states.
+    var rng = initRand(20261207)
+    const pieces = [
+      "a", "b", "/", "*", "**", "**/", "/**/", "?", "[ab]", "[!a]", "\\a", "**/**/",
+      "[[:alpha:]]",
+    ]
+    const pathBytes = ['a', 'b', '/']
+    for round in 0 ..< 20_000:
+      let width = [0, 100, 300][rng.rand(2)]
+      var line = repeat('?', width)
+      for _ in 0 .. rng.rand(10):
+        line.add pieces[rng.rand(pieces.high)]
+      let parsed = parseIgnoreLine(line)
+      if parsed.isNone:
+        continue
+      let pattern = parsed.get
+      var path = repeat('x', width)
+      for _ in 0 .. rng.rand(20):
+        path.add pathBytes[rng.rand(pathBytes.high)]
+      let isDir = rng.rand(1) == 1
+      var work = high(int)
+      let full = matchWithin(pattern, path, isDir, work)
+      let cost = high(int) - work
+      let budget = 1 + rng.rand(cost + 1)
+      work = budget
+      let limited = matchWithin(pattern, path, isDir, work)
+      let ok =
+        if budget >= cost:
+          limited == full and work == budget - cost
+        else:
+          limited == mvOutOfWork or limited == full
+      if not ok:
+        checkpoint line & " against " & path & " within " & $budget & " of " & $cost
+        check ok
+        break
+
+  test "a match's work follows the words of its states, not the live ones":
+    # Every `?` stays live along a long component, but a byte costs the
+    # pattern's two words of states, with each byte's mask built once.
+    let pattern = parseOk("**/" & repeat('?', 120) & "b")
+    let path = repeat(repeat('x', 250) & "/", 8) & "f"
+    var work = high(int)
+    check matchWithin(pattern, path, false, work) == mvNo
+    check high(int) - work < 6 * path.len
+
+  test "a long pattern whose states die early is read only as far as they go":
+    # The states die on the `.`, so only the first words of the pattern are
+    # read, beyond the one reading of the checks before the matcher.
+    let pattern = parseOk(repeat("[a-z]", 3200))
+    var work = high(int)
+    check matchWithin(pattern, "d/baz.nim", false, work) == mvNo
+    check high(int) - work < pattern.text.len + 2_000
 
   when defined(shirabeTestHooks):
     test "a long star run is scanned once":
@@ -372,43 +614,6 @@ suite "ignore pattern matching":
         check not wildmatch("*" & path, path)
       finally:
         matchWorkLimit = 0
-
-    test "listed states give the verdict and charge of the other sets":
-      # Short patterns keep their states in a word or a `StateSet`; the hook
-      # moves them to a `SparseSet`, which long patterns use.
-      var rng = initRand(20261204)
-      const pieces = ["a", "b", "/", "*", "**", "**/", "?", "[ab]", "[!a]", "\\a"]
-      const pathBytes = ['a', 'b', '/']
-      for round in 0 ..< 20_000:
-        var text = ""
-        for _ in 0 .. rng.rand(12):
-          text.add pieces[rng.rand(pieces.high)]
-        var path = ""
-        for _ in 0 .. rng.rand(24):
-          path.add pathBytes[rng.rand(pathBytes.high)]
-        let parsed = parseIgnoreLine(text)
-        if parsed.isNone:
-          continue
-        let budget =
-          if rng.rand(3) == 0:
-            rng.rand(200)
-          else:
-            high(int)
-        let isDir = rng.rand(1) == 0
-        var work = budget
-        let verdict = matchWithin(parsed.get, path, isDir, work)
-        sparseStates = true
-        var listedWork = budget
-        let listed =
-          try:
-            matchWithin(parsed.get, path, isDir, listedWork)
-          finally:
-            sparseStates = false
-        if listed != verdict or listedWork != work:
-          checkpoint text & " against " & path & " with budget " & $budget
-          check listed == verdict
-          check listedWork == work
-          break
 
     test "a path past the work budget is left undecided":
       # `x*` matches, but the rules after it, which are tried first, use up

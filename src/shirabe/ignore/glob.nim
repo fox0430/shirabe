@@ -1,6 +1,6 @@
 ## Parsing and matching of a single ignore pattern.
 
-import std/[bitops, options, strutils]
+import std/[options, strutils]
 
 type
   TailCheck = object ## A literal tail of a pattern, which must end any text it matches.
@@ -46,59 +46,55 @@ type
     mvYes ## The pattern matches
     mvOutOfWork ## The path's matcher work ran out before the pattern was decided
 
-  ClassResult = object
-    valid: bool
-    matched: bool
-    next: int
-
 proc byteAt(s: string, i: int): char =
   if i >= 0 and i < s.len:
     s[i]
   else:
     '\0'
 
-proc isAlpha(ch: char): bool =
-  ch in {'a' .. 'z', 'A' .. 'Z'}
-
-proc isDigit(ch: char): bool =
-  ch in {'0' .. '9'}
-
-proc classChar(name: string, ch: char): tuple[known, matched: bool] =
-  ## Matches one byte against a POSIX character class name.
+proc classNamed(name: string): tuple[known: bool, members: set[char]] =
+  ## The bytes of a POSIX character class name, or not known.
+  const
+    alpha = {'a' .. 'z', 'A' .. 'Z'}
+    digit = {'0' .. '9'}
+    graph = {'\x21' .. '\x7E'}
   result.known = true
   case name
   of "alnum":
-    result.matched = ch.isAlpha or ch.isDigit
+    result.members = alpha + digit
   of "alpha":
-    result.matched = ch.isAlpha
+    result.members = alpha
   of "blank":
-    result.matched = ch == ' ' or ch == '\t'
+    result.members = {' ', '\t'}
   of "cntrl":
-    result.matched = ch <= '\x1F' or ch == '\x7F'
+    result.members = {'\0' .. '\x1F', '\x7F'}
   of "digit":
-    result.matched = ch.isDigit
+    result.members = digit
   of "graph":
-    result.matched = ch in {'\x21' .. '\x7E'}
+    result.members = graph
   of "lower":
-    result.matched = ch in {'a' .. 'z'}
+    result.members = {'a' .. 'z'}
   of "print":
-    result.matched = ch in {'\x20' .. '\x7E'}
+    result.members = graph + {' '}
   of "punct":
-    result.matched = ch in {'\x21' .. '\x7E'} and not ch.isAlpha and not ch.isDigit
+    result.members = graph - alpha - digit
   of "space":
     # git's sane_ctype isspace: no vertical tab or form feed.
-    result.matched = ch in {' ', '\t', '\n', '\r'}
+    result.members = {' ', '\t', '\n', '\r'}
   of "upper":
-    result.matched = ch in {'A' .. 'Z'}
+    result.members = {'A' .. 'Z'}
   of "xdigit":
-    result.matched = ch.isDigit or ch in {'a' .. 'f', 'A' .. 'F'}
+    result.members = digit + {'a' .. 'f', 'A' .. 'F'}
   else:
     result.known = false
 
-proc matchClass(pattern: string, start: int, ch: char): ClassResult =
-  ## Matches `ch` against the bracket expression at `pattern[start]`.
-  ## An unterminated or malformed expression makes the whole match fail,
-  ## as it does in git.
+proc classSet(
+    pattern: string, start: int
+): tuple[valid: bool, members: set[char], next: int] =
+  ## Reads the bracket expression at `pattern[start]` into the bytes it
+  ## matches and the position just past it. It never matches `/`. An
+  ## unterminated or malformed expression is not valid and makes the whole
+  ## pattern fail, as it does in git.
   var i = start + 1
   var pc = byteAt(pattern, i)
   if pc == '^':
@@ -109,18 +105,17 @@ proc matchClass(pattern: string, start: int, ch: char): ClassResult =
     pc = byteAt(pattern, i)
 
   var prev = '\0'
-  var matched = false
+  var members: set[char]
   while true:
     if pc == '\0':
-      return ClassResult(valid: false)
+      return
     case pc
     of '\\':
       inc i
       pc = byteAt(pattern, i)
       if pc == '\0':
-        return ClassResult(valid: false)
-      if ch == pc:
-        matched = true
+        return
+      members.incl pc
     of '-':
       if prev != '\0' and byteAt(pattern, i + 1) != '\0' and
           byteAt(pattern, i + 1) != ']':
@@ -130,12 +125,12 @@ proc matchClass(pattern: string, start: int, ch: char): ClassResult =
           inc i
           pc = byteAt(pattern, i)
           if pc == '\0':
-            return ClassResult(valid: false)
-        if prev <= ch and ch <= pc:
-          matched = true
+            return
+        if prev <= pc:
+          members.incl {prev .. pc}
         pc = '\0'
-      elif ch == pc:
-        matched = true
+      else:
+        members.incl pc
     of '[':
       if byteAt(pattern, i + 1) == ':':
         let nameStart = i + 2
@@ -146,26 +141,22 @@ proc matchClass(pattern: string, start: int, ch: char): ClassResult =
             break
           inc i
         if pc == '\0':
-          return ClassResult(valid: false)
+          return
         if i - nameStart - 1 < 0 or byteAt(pattern, i - 1) != ':':
           # Not a class name; the `[` is an ordinary member.
           i = nameStart - 2
           pc = '['
-          if ch == pc:
-            matched = true
+          members.incl pc
         else:
-          let name = pattern[nameStart ..< i - 1]
-          let cls = classChar(name, ch)
-          if not cls.known:
-            return ClassResult(valid: false)
-          if cls.matched:
-            matched = true
+          let class = classNamed(pattern.substr(nameStart, i - 2))
+          if not class.known:
+            return
+          members.incl class.members
           pc = '\0'
-      elif ch == pc:
-        matched = true
+      else:
+        members.incl pc
     else:
-      if ch == pc:
-        matched = true
+      members.incl pc
 
     prev = pc
     inc i
@@ -174,23 +165,21 @@ proc matchClass(pattern: string, start: int, ch: char): ClassResult =
       inc i
       break
 
-  result.valid = true
-  result.next = i
-  result.matched = (matched != negated) and ch != '/'
+  if negated:
+    members = {'\0' .. '\xFF'} - members
+  result = (valid: true, members: members - {'/'}, next: i)
 
 proc classMembers*(pattern: string, start: int, members: var set[char]): int =
   ## Reads the bracket expression at `pattern[start]` into the bytes it
   ## matches and returns the position just past it, or -1 when it is
   ## malformed and so makes the whole pattern fail.
-  members = {}
-  for ch in '\1' .. '\xFF':
-    let cls = matchClass(pattern, start, ch)
-    if not cls.valid:
-      return -1
-    if cls.matched:
-      members.incl ch
-    result = cls.next
+  let cls = classSet(pattern, start)
+  if not cls.valid:
+    members = {}
+    return -1
   # `\0` is left out: no path holds one.
+  members = cls.members - {'\0'}
+  cls.next
 
 proc isStarStarAtSegmentBoundary*(pattern: string, start, after: int): bool =
   ## `start` is the first `*` of a run and `after` the position after it.
@@ -201,129 +190,11 @@ proc isStarStarAtSegmentBoundary*(pattern: string, start, after: int): bool =
   after >= pattern.len or pattern[after] == '/' or
     (pattern[after] == '\\' and byteAt(pattern, after + 1) == '/')
 
-const InlineWords = 8
-  ## A pattern whose states fit in this many words keeps them in a `StateSet`
-  ## on the stack. Eight words hold 512 states, which covers patterns up to
-  ## 255 bytes.
-
-type
-  StateSet = object
-    ## A set of matcher states; entry states are pattern positions and the
-    ## states after `pattern.len + 1` belong to stars that are consuming input.
-    nwords: int
-    words: array[InlineWords, uint64]
-
-  SparseSet = object
-    ## A `StateSet` for a longer pattern. A long pattern has few of its states
-    ## live at once, so the members are also listed, and a byte reads and
-    ## clears those instead of every word of the set.
-    bits: seq[uint64]
-    members: seq[int32]
-
-proc initSet(s: var StateSet, nwords: int) =
-  assert nwords <= InlineWords
-  s.nwords = nwords
-  for i in 0 ..< nwords:
-    s.words[i] = 0
-
-proc clear(s: var StateSet) =
-  for i in 0 ..< s.nwords:
-    s.words[i] = 0
-
-proc setBit(s: var StateSet, i: int) {.inline.} =
-  s.words[i shr 6] = s.words[i shr 6] or (1'u64 shl (i and 63))
-
-proc bitSet(s: StateSet, i: int): bool {.inline.} =
-  (s.words[i shr 6] and (1'u64 shl (i and 63))) != 0
-
-proc nextBit(s: StateSet, start: int): int =
-  ## The first set bit at or after `start`, or -1.
-  var w = start shr 6
-  if w >= s.nwords:
-    return -1
-  var bits = s.words[w] and (high(uint64) shl (start and 63))
-  while true:
-    if bits != 0:
-      return w * 64 + countTrailingZeroBits(bits)
-    inc w
-    if w >= s.nwords:
-      return -1
-    bits = s.words[w]
-
-proc isEmpty(s: StateSet): bool =
-  nextBit(s, 0) < 0
-
-proc initSet(s: var SparseSet, nwords: int) =
-  s.bits = newSeq[uint64](nwords)
-  s.members = @[]
-
-proc clear(s: var SparseSet) =
-  for i in s.members:
-    s.bits[i shr 6] = 0
-  s.members.setLen(0)
-
-proc bitSet(s: SparseSet, i: int): bool {.inline.} =
-  (s.bits[i shr 6] and (1'u64 shl (i and 63))) != 0
-
-proc setBit(s: var SparseSet, i: int) {.inline.} =
-  if not bitSet(s, i):
-    s.bits[i shr 6] = s.bits[i shr 6] or (1'u64 shl (i and 63))
-    s.members.add int32(i)
-
-proc isEmpty(s: SparseSet): bool =
-  s.members.len == 0
-
-proc clear(s: var uint64) {.inline.} =
-  s = 0
-
-proc setBit(s: var uint64, i: int) {.inline.} =
-  s = s or (1'u64 shl i)
-
-proc bitSet(s: uint64, i: int): bool {.inline.} =
-  (s and (1'u64 shl i)) != 0
-
-proc nextBit(s: uint64, start: int): int {.inline.} =
-  if start >= 64:
-    return -1
-  let bits = s and (high(uint64) shl start)
-  result =
-    if bits == 0:
-      -1
-    else:
-      countTrailingZeroBits(bits)
-
-proc isEmpty(s: uint64): bool =
-  s == 0
-
-template forStates(s: SparseSet, lo, hi: int, state, body: untyped) =
-  ## Runs `body` for each state in `lo ..< hi`, including those `body` adds.
-  ## Callers add states only above the one they are on or outside the range,
-  ## where this and the other sets' `forStates` visit the same states.
-  var at = 0
-  while at < s.members.len:
-    let state {.inject.} = int(s.members[at])
-    if state >= lo and state < hi:
-      body
-    inc at
-
-template forStates(s: StateSet | uint64, lo, hi: int, state, body: untyped) =
-  ## Runs `body` for each state in `lo ..< hi`, including those `body` adds
-  ## above the state it is on. A state added below it is not visited.
-  var next = nextBit(s, lo)
-  while next >= 0 and next < hi:
-    let state {.inject.} = next
-    body
-    next = nextBit(s, state + 1)
-
 when defined(shirabeTestHooks):
   var starRunScans* {.threadvar.}: int
     ## Characters read while scanning star runs, for tests.
 
   var bytesWalked* {.threadvar.}: int ## Text bytes the matcher looked at, for tests.
-
-  var sparseStates* {.threadvar.}: bool
-    ## Has the matcher keep every pattern's states in a `SparseSet`, so tests
-    ## can compare it with the other sets on short patterns.
 
 const StarRunLimit = 2
   ## A run of stars this long is the widest the matcher distinguishes; longer
@@ -335,9 +206,6 @@ proc starEnd(pattern: string, start: int): int =
     inc result
   when defined(shirabeTestHooks):
     starRunScans += result - start
-
-proc starCrossesSlash(pattern: string, start: int): bool =
-  isStarStarAtSegmentBoundary(pattern, start, starEnd(pattern, start))
 
 type TailVerdict = enum
   tvUnknown ## The tail is not a plain literal; leave the decision to the matcher
@@ -395,7 +263,7 @@ proc prefilterOf(pattern: string, start: int): Prefilter =
     of '\\':
       p += 2
     of '[':
-      let cls = matchClass(pattern, p, '\0')
+      let cls = classSet(pattern, p)
       if not cls.valid:
         result.never = true
         return
@@ -463,77 +331,442 @@ proc headStarts(pattern: string, start: int, text: string, tstart: int): TailVer
     inc t
   if t == text.len: tvYes else: tvNo
 
-proc closeEps[T](pattern: string, s: var T, work: var int) =
-  ## Adds the states reachable without consuming input. A star enters its
-  ## consuming state explicitly, so `**/` skips a segment only before it has
-  ## consumed anything. Each state visited takes a step of `work`.
+type
+  TokenKind = enum
+    tkByte ## One plain or escaped byte
+    tkAny ## `?`
+    tkClass ## A bracket expression
+    tkStar ## A run of stars
+
+  Token = object
+    kind: TokenKind
+    arg: int32
+      ## The byte of a `tkByte`, and for a `tkStar` its `starCrosses` and
+      ## `starSkips`
+    sameByte: int32 ## For a `tkByte`, the next one of the same byte, or -1
+
+  WordBits = object ## What the matcher needs of 64 tokens.
+    stars: uint64 ## The star tokens, which consume any byte but `/`
+    crossing: uint64 ## The stars that consume `/` too
+    runs: uint64 ## The tokens a state may pass over without input
+    anys: uint64 ## The `?` tokens
+    classFrom: int32 ## The first class at or after the word
+
+  ByteSlot = object
+    ## What a match has read and built for one byte. Entries left from an
+    ## older match carry a stamp other than the match's.
+    tokenStamp: uint32 ## Tells the two below of this match
+    firstToken: int32 ## The first `tkByte` of the byte
+    lastToken: int32 ## The last `tkByte` of the byte read so far
+    maskStamp: uint32 ## Tells the four below of this match
+    maskAt: int32 ## Where the mask of the byte starts in `vec`
+    maskBuilt: int32 ## Its words built
+    maskRoom: int32 ## Its words of room in `vec`
+    maskSeen: int32 ## The last `tkByte` of the byte in the words built, or -1
+
+  BitScratch = object
+    ## The part of a pattern a match has read, and buffers the matcher reuses
+    ## from one match to the next on a thread. The buffers only grow; the
+    ## counts say how much of them this match holds.
+    stamp: uint32 ## Tells the per-byte entries of this match from older ones
+    pos: int ## Where the pattern is read up to
+    done: bool ## The whole pattern is read
+    tokens: seq[Token]
+    count: int ## Tokens read
+    bits: seq[WordBits]
+    words: int ## Words read: one for each 64 tokens, and for the end state
+    classes: seq[set[char]] ## The members of each `tkClass`, in pattern order
+    classTokens: seq[int32] ## The token of each class
+    classCount: int
+    slots: array[char, ByteSlot]
+    vec: seq[uint64] ## The masks of the bytes
+    vecLen: int
+    entry, star: seq[uint64] ## The states, when they do not fit in registers
+
+const
+  starCrosses = 1'i32 ## The run is a `**` that matches `/` too
+  starSkips = 2'i32 ## The run is a `**/` that may also skip its slash
+  eagerWords = 4
+    ## The most words of states kept in registers. A pattern that surely fits
+    ## them is read whole before the match; a longer one is read as far as
+    ## its states reach.
+  keptScratch = 1 shl 14
+    ## The most tokens, or words of masks or classes, a thread keeps buffers
+    ## for after a match
+
+var bitScratch {.threadvar.}: BitScratch
+
+template room(buf: seq, n: int) =
+  if buf.len < n:
+    buf.setLen(max(n, 2 * buf.len))
+
+proc addToken(s: var BitScratch, kind: TokenKind, arg = 0'i32) {.inline.} =
+  room(s.tokens, s.count + 1)
+  s.tokens[s.count] = Token(kind: kind, arg: arg, sameByte: -1)
+  inc s.count
+
+proc addByte(s: var BitScratch, c: char) {.inline.} =
+  ## Adds a `tkByte` of `c`, linked after the last one of the same byte.
+  let t = int32(s.count)
+  s.addToken(tkByte, int32(c))
+  let slot = s.slots[c].addr
+  if slot.tokenStamp != s.stamp:
+    slot.tokenStamp = s.stamp
+    slot.firstToken = t
+  else:
+    s.tokens[slot.lastToken].sameByte = t
+  slot.lastToken = t
+
+proc addWord(s: var BitScratch, bits: WordBits) {.inline.} =
+  room(s.bits, s.words + 1)
+  s.bits[s.words] = bits
+  inc s.words
+
+proc readWord(s: var BitScratch, pattern: string, work: var int): bool =
+  ## Reads the next 64 tokens of the pattern, or what is left of it, and adds
+  ## their word, with a word for the end of the pattern if it starts one.
+  ## False when the pattern can match nothing: a lone backslash ends it or a
+  ## bracket expression is malformed. Every match goes through every token
+  ## but the slash a `**/` skips, so either one fails the whole pattern. The
+  ## bytes read are charged to `work`.
+  let first = s.words * 64
   let plen = pattern.len
-  forStates(s, plen + 1, high(int), m):
-    dec work
-    setBit(s, starEnd(pattern, m - (plen + 1)))
-  forStates(s, 0, plen, p):
-    dec work
-    if pattern[p] == '*':
+  let start = s.pos
+  var bits = WordBits(classFrom: int32(s.classCount))
+  var p = start
+  while s.count < first + 64 and p < plen:
+    let bit = 1'u64 shl (s.count - first)
+    case pattern[p]
+    of '*':
       let e = starEnd(pattern, p)
-      setBit(s, e)
-      if e < plen and pattern[e] == '/' and isStarStarAtSegmentBoundary(pattern, p, e):
-        setBit(s, e + 1)
+      var flags = 0'i32
+      bits.stars = bits.stars or bit
+      bits.runs = bits.runs or bit
+      if isStarStarAtSegmentBoundary(pattern, p, e):
+        flags = starCrosses
+        bits.crossing = bits.crossing or bit
+        if e < plen and pattern[e] == '/':
+          flags = flags or starSkips
+      s.addToken(tkStar, flags)
+      p = e
+    of '\\':
+      if p + 1 >= plen:
+        return false
+      s.addByte(pattern[p + 1])
+      p += 2
+    of '?':
+      bits.anys = bits.anys or bit
+      s.addToken(tkAny)
+      inc p
+    of '[':
+      let cls = classSet(pattern, p)
+      if not cls.valid:
+        return false
+      room(s.classes, s.classCount + 1)
+      room(s.classTokens, s.classCount + 1)
+      s.classes[s.classCount] = cls.members
+      s.classTokens[s.classCount] = int32(s.count)
+      inc s.classCount
+      s.addToken(tkClass)
+      p = cls.next
+    else:
+      let t = s.count
+      if pattern[p] == '/' and t > 0 and s.tokens[t - 1].kind == tkStar and
+          (s.tokens[t - 1].arg and starSkips) != 0:
+        # The slash of a `**/`.
+        bits.runs = bits.runs or bit
+      s.addByte(pattern[p])
+      inc p
+  work -= p - start
+  s.pos = p
+  s.done = p >= plen
+  s.addWord(bits)
+  if s.done and s.count == s.words * 64:
+    s.addWord(WordBits(classFrom: int32(s.classCount)))
+  true
 
-proc runNfa[T](
-    pattern: string, text: string, tstart: int, cur, nxt: var T, work: var int
+proc buildMask(s: var BitScratch, c: char, last: int, work: var int) {.noinline.} =
+  ## Builds the mask of the tokens other than stars that read `c` up to word
+  ## `last`. Each word built is charged to `work` for itself, the classes it
+  ## asks and the tokens of `c` it marks.
+  let slot = s.slots[c].addr
+  if slot.maskStamp != s.stamp:
+    slot.maskStamp = s.stamp
+    slot.maskBuilt = 0
+    slot.maskRoom = 0
+    slot.maskSeen = -1
+  var w = int(slot.maskBuilt)
+  if w <= last:
+    if last >= slot.maskRoom:
+      # Moves the mask to the end of `vec`, with room for the words read and
+      # at least twice its old room, so a mask that keeps growing is copied
+      # a few times, not once a word. The copy is charged to `work`.
+      let at = s.vecLen
+      let want = max(max(s.words, last + 1), 2 * int(slot.maskRoom))
+      room(s.vec, at + want)
+      work -= w
+      for j in 0 ..< w:
+        s.vec[at + j] = s.vec[int(slot.maskAt) + j]
+      s.vecLen = at + want
+      slot.maskAt = int32(at)
+      slot.maskRoom = int32(want)
+    let at = int(slot.maskAt)
+    var t =
+      if slot.maskSeen >= 0:
+        s.tokens[slot.maskSeen].sameByte
+      elif slot.tokenStamp == s.stamp:
+        slot.firstToken
+      else:
+        -1
+    while w <= last:
+      let first = w * 64
+      dec work
+      var m = 0'u64
+      if c != '/':
+        # `?` and bracket expressions do not match `/`.
+        m = s.bits[w].anys
+        let stop =
+          if w + 1 < s.words:
+            int(s.bits[w + 1].classFrom)
+          else:
+            s.classCount
+        work -= stop - int(s.bits[w].classFrom)
+        for k in int(s.bits[w].classFrom) ..< stop:
+          if c in s.classes[k]:
+            m = m or (1'u64 shl (int(s.classTokens[k]) - first))
+      while t >= 0 and t < first + 64:
+        dec work
+        m = m or (1'u64 shl (int(t) - first))
+        slot.maskSeen = t
+        t = s.tokens[t].sameByte
+      s.vec[at + w] = m
+      inc w
+    slot.maskBuilt = int32(w)
+
+proc maskFor(
+    s: var BitScratch, c: char, last: int, work: var int
+): ptr UncheckedArray[uint64] {.inline.} =
+  ## The mask of the tokens other than stars that read `c`, built up to word
+  ## `last` if this match has not built that far.
+  if s.slots[c].maskStamp != s.stamp or s.slots[c].maskBuilt <= last:
+    buildMask(s, c, last, work)
+  cast[ptr UncheckedArray[uint64]](s.vec[s.slots[c].maskAt].addr)
+
+template stepWord(eLoc, sLoc: untyped, maskW, stepW: uint64) =
+  # Moves the states of a word over a byte: a star in `stepW` consumes it,
+  # and a state before a token of `maskW` moves past the token. `carry`
+  # comes from the word below.
+  let e = eLoc
+  let moved = e and maskW
+  sLoc = (e or sLoc) and stepW
+  eLoc = (moved shl 1) or carry
+  carry = moved shr 63
+
+template closeWord(eLoc, sLoc: untyped, bits: WordBits) =
+  # Adds the states of a word reachable without input. A star is passed
+  # over, a `**/` also skips its slash when it is entered, and a star that
+  # has consumed input moves to the token after it. A state on a star
+  # carries along each run of tokens marked in `runs` and to the token after
+  # the run, which one addition does: the carry of the state's bit runs up
+  # the marked bits. The slash of a `**/` is marked, so a chain of them is
+  # one run, but no state starts on it, so a star that has consumed input
+  # does not skip it. `carry` and `shifted` come from the word below.
+  let e = eLoc
+  let x = e and bits.stars
+  let sum = bits.runs + x
+  let total = sum + carry
+  carry = uint64(sum < bits.runs) or uint64(total < sum)
+  let consumed = sLoc
+  eLoc = e or (total xor bits.runs) or x or (consumed shl 1) or shifted
+  shifted = consumed shr 63
+
+proc walkWords[W: static int](
+    s: var BitScratch, text: string, tstart: int, work: var int
 ): MatchVerdict =
-  ## Propagates the matcher states one text byte at a time. The work is bounded
-  ## by the product of the pattern and text lengths and no recursion is used, so
-  ## long `**/` chains neither exhaust the stack nor backtrack exponentially.
-  ## Each byte is charged to `work` for the words of the state set, each state
-  ## it advances or closes over and the bracket expressions those states
-  ## read. A `SparseSet` does not read every word, but is charged for them
-  ## all, so a match takes the same budget whichever set holds its states.
-  ## Once `work` runs out before a byte, the match is left undecided.
-  let plen = pattern.len
-  let words = (2 * plen + 1 + 63) shr 6
-  closeEps(pattern, cur, work)
+  ## Runs the states of a pattern read whole into `W` words over
+  ## `text[tstart .. ^1]`, as `runBits` describes, with the vectors in
+  ## registers.
+  var entry, star: array[W, uint64]
+  var bits: array[W, WordBits]
+  for j in 0 ..< W:
+    bits[j] = s.bits[j]
 
+  template closeRuns() =
+    block:
+      var carry {.inject.} = 0'u64
+      var shifted {.inject.} = 0'u64
+      for j in 0 ..< W:
+        closeWord(entry[j], star[j], bits[j])
+
+  entry[0] = 1
+  closeRuns()
+  var live = true
   for i in tstart ..< text.len:
     when defined(shirabeTestHooks):
       inc bytesWalked
     if work <= 0:
       return mvOutOfWork
-    work -= words
-    let c = text[i]
-    if isEmpty(cur):
+    work -= 2 * W
+    if not live:
       # No state is left, so no later byte can bring a match back.
       break
-    clear(nxt)
-    forStates(cur, 0, plen, p):
-      dec work
-      case pattern[p]
-      of '*':
-        if starCrossesSlash(pattern, p) or c != '/':
-          setBit(nxt, plen + 1 + p)
-      of '\\':
-        if p + 1 < plen and pattern[p + 1] == c:
-          setBit(nxt, p + 2)
-      of '?':
-        if c != '/':
-          setBit(nxt, p + 1)
-      of '[':
-        let cls = matchClass(pattern, p, c)
-        work -= (if cls.valid: cls.next else: plen) - p
-        if cls.valid and cls.matched:
-          setBit(nxt, cls.next)
-      else:
-        if pattern[p] == c:
-          setBit(nxt, p + 1)
-    forStates(cur, plen + 1, high(int), m):
-      dec work
-      let star = m - (plen + 1)
-      if starCrossesSlash(pattern, star) or c != '/':
-        setBit(nxt, m)
-    swap(cur, nxt)
-    closeEps(pattern, cur, work)
+    let c = text[i]
+    let mask = maskFor(s, c, W - 1, work)
+    let slash = c == '/'
+    var carry = 0'u64
+    var any = 0'u64
+    for j in 0 ..< W:
+      stepWord(
+        entry[j],
+        star[j],
+        mask[j],
+        if slash:
+          bits[j].crossing
+        else:
+          bits[j].stars,
+      )
+      any = any or star[j] or entry[j]
+    live = any != 0
+    closeRuns()
 
-  if bitSet(cur, plen): mvYes else: mvNo
+  let t = s.count
+  if (entry[t shr 6] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
+
+proc walkLazy(
+    s: var BitScratch, pattern: string, text: string, tstart: int, work: var int
+): MatchVerdict =
+  ## As `walkWords`, for a pattern too long for registers. A byte steps only
+  ## the words up to the highest live state and the one after it, and the
+  ## pattern is read only as far as those words, so a match whose states
+  ## die early costs little of a long pattern. A byte is charged for the
+  ## words it steps; a carry that runs a `**/` chain up past them is not,
+  ## since the words it leaves states in are charged from the next byte on.
+  var held = 0 ## Words of `s.entry` and `s.star` in use
+
+  template hold() =
+    room(s.entry, s.words)
+    room(s.star, s.words)
+    for j in held ..< s.words:
+      s.entry[j] = 0
+      s.star[j] = 0
+    held = s.words
+
+  template grow() =
+    if not readWord(s, pattern, work):
+      return mvNo
+    hold()
+
+  hold()
+  var hi = 0 ## The highest word that may hold a state
+
+  template closeRuns(lim: int) =
+    # As far as `lim`, and on while a carry runs up the words.
+    block:
+      var carry {.inject.} = 0'u64
+      var shifted {.inject.} = 0'u64
+      var j = 0
+      hi = -1
+      while j <= lim or (carry or shifted) != 0:
+        if j >= held:
+          grow()
+        closeWord(s.entry[j], s.star[j], s.bits[j])
+        if (s.entry[j] or s.star[j]) != 0:
+          hi = j
+        inc j
+
+  s.entry[0] = 1
+  closeRuns(0)
+  for i in tstart ..< text.len:
+    when defined(shirabeTestHooks):
+      inc bytesWalked
+    if work <= 0:
+      return mvOutOfWork
+    if hi < 0:
+      # No state is left, so no later byte can bring a match back.
+      break
+    while hi + 1 >= held and not s.done:
+      grow()
+    let lim = min(hi + 1, held - 1)
+    work -= 2 * (lim + 1)
+    let c = text[i]
+    let mask = maskFor(s, c, hi, work)
+    let slash = c == '/'
+    var carry = 0'u64
+    for j in 0 .. lim:
+      stepWord(
+        s.entry[j],
+        s.star[j],
+        (if j <= hi: mask[j] else: 0'u64),
+        if slash:
+          s.bits[j].crossing
+        else:
+          s.bits[j].stars,
+      )
+    closeRuns(lim)
+
+  if not s.done:
+    # The end of the pattern is past every state.
+    return mvNo
+  let t = s.count
+  if (s.entry[t shr 6] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
+
+proc runBits(
+    pattern: string, pstart: int, text: string, tstart: int, work: var int
+): MatchVerdict =
+  ## Matches `pattern[pstart .. ^1]` against `text[tstart .. ^1]` with the
+  ## states of all the tokens of the pattern in the bits of a few words, so a
+  ## byte of text costs the words, not the states that are live. There is
+  ## no recursion and no backtracking, so long `**/` chains neither exhaust
+  ## the stack nor take exponential time. The pattern is read into tokens a
+  ## word at a time, as far as the states reach, and the mask of the tokens
+  ## that read a byte is built for those words the first time the byte is
+  ## read. Reading is charged to `work` for the pattern bytes, each byte of
+  ## text for the words of the two state vectors it steps, and each word of
+  ## a mask for itself, the classes it asks and the tokens it marks. Once
+  ## `work` runs out before a byte, the match is undecided.
+  template s(): untyped =
+    bitScratch
+
+  inc s.stamp
+  if s.stamp == 0:
+    for c in '\0' .. '\xFF':
+      s.slots[c].tokenStamp = 0
+      s.slots[c].maskStamp = 0
+    s.stamp = 1
+  s.pos = pstart
+  s.done = false
+  s.count = 0
+  s.words = 0
+  s.classCount = 0
+  s.vecLen = 0
+
+  var ok = readWord(s, pattern, work)
+  if ok and not s.done and pattern.len - s.pos < eagerWords * 64 - s.count:
+    # Each byte left is at most one token, so the pattern and its end fit
+    # the registers.
+    while ok and not s.done:
+      ok = readWord(s, pattern, work)
+  result =
+    if not ok:
+      mvNo
+    elif not s.done:
+      walkLazy(s, pattern, text, tstart, work)
+    else:
+      case s.words
+      of 1:
+        walkWords[1](s, text, tstart, work)
+      of 2:
+        walkWords[2](s, text, tstart, work)
+      of 3:
+        walkWords[3](s, text, tstart, work)
+      of 4:
+        walkWords[4](s, text, tstart, work)
+      else:
+        walkLazy(s, pattern, text, tstart, work)
+  if s.tokens.len > keptScratch or s.classes.len * 4 > keptScratch or
+      s.vec.len > keptScratch or s.entry.len > keptScratch:
+    # A long pattern's buffers are let go rather than held by the thread.
+    s = BitScratch(stamp: s.stamp)
 
 proc collapseStarRuns(pattern: string): string =
   ## Copies `pattern`, replacing runs of more than two stars by `**`. A run
@@ -549,7 +782,7 @@ proc collapseStarRuns(pattern: string): string =
         result.add pattern[i + 1]
       i += 2
     of '[':
-      let cls = matchClass(pattern, i, '\0')
+      let cls = classSet(pattern, i)
       if not cls.valid:
         result.add '['
         inc i
@@ -621,28 +854,7 @@ proc matchNfa(
       collapseStarRuns(pattern)
     else:
       pattern
-  let plen = pat.len
-  let nwords = ((2 * plen + 1) + 63) shr 6
-  var sparse = nwords > InlineWords
-  when defined(shirabeTestHooks):
-    sparse = sparse or sparseStates
-  if sparse:
-    var cur, nxt: SparseSet
-    initSet(cur, nwords)
-    initSet(nxt, nwords)
-    setBit(cur, pstart)
-    result = runNfa(pat, text, tstart, cur, nxt, work)
-  elif 2 * plen < 64:
-    # Patterns this short fit their whole state set in one machine word.
-    var cur = 1'u64 shl pstart
-    var nxt: uint64
-    result = runNfa(pat, text, tstart, cur, nxt, work)
-  else:
-    var cur, nxt: StateSet
-    initSet(cur, nwords)
-    initSet(nxt, nwords)
-    setBit(cur, pstart)
-    result = runNfa(pat, text, tstart, cur, nxt, work)
+  runBits(pat, pstart, text, tstart, work)
 
 proc matchNfa(
     pattern: string, pstart: int, text: string, tstart: int, work: var int
@@ -702,7 +914,7 @@ proc collapseStarStarSegments(text: string): string =
         result.add text[i + 1]
       i += 2
     of '[':
-      let cls = matchClass(text, i, '\0')
+      let cls = classSet(text, i)
       if not cls.valid:
         result.add '['
         inc i
