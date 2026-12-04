@@ -796,7 +796,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
 
     proc searchOneFile(
         rootDir, dir: RootDirHandle,
-        name, absPath, path: string,
+        name, path: string,
         found: var seq[Hit],
         problems: var seq[string],
         maxHits = 0,
@@ -808,6 +808,21 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     ): SearchStatus {.gcsafe.} =
       ## Searches one file below the directory the walk opened when it is
       ## known, and below the walk root otherwise.
+      # On POSIX a known directory or root opens the file by its handle and
+      # the absolute path goes unread, so it is joined only when an open
+      # needs it: the join normalizes the path, a cost on every file. This
+      # mirrors the open choice in `searchFileBody`, which never follows a
+      # link for these two calls. The NUL check there then sees `path` but
+      # not the root; the walk refuses a root holding a NUL before it lists
+      # a file.
+      let absPath =
+        when defined(posix):
+          if dir != noRootDirHandle or rootDir != noRootDirHandle:
+            ""
+          else:
+            s.root / path
+        else:
+          s.root / path
       if dir != noRootDirHandle:
         searchFileAt(
           searcher,
@@ -868,7 +883,6 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
             rootDir,
             dir,
             name,
-            s.root / path,
             path,
             extra,
             probeDiags,
@@ -887,7 +901,6 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         rootDir,
         dir,
         name,
-        s.root / path,
         path,
         hits,
         diagnostics,
