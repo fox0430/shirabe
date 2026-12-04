@@ -544,6 +544,34 @@ when defined(posix):
       check capture(fixture, ["-n", "hit", "-"], inFile).output ==
         "1:hit 1\nbinary file matches (found \"\\0\" byte around offset 100006)\n"
 
+    test "standard input ends with a note about a NUL after its last match":
+      # Checked with rg 16.0.0: a printed match and a later NUL chunk end the
+      # output with a note, though no match comes after that NUL. A FIFO as
+      # PATH does the same; a mapped file looks past 64 KiB only in matches.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let lines = "x".repeat(99) & "\n"
+      let source = fixture.file("in.dat", "hit\n" & lines.repeat(1000) & "\0\n")
+      let note =
+        "1:hit\nbinary file matches (found \"\\0\" byte around offset 100004)\n"
+      var inFile = open(source)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output == note
+
+      let fifo = fixture.fifo("pipe")
+      let writer = startProcess(
+        "/bin/sh", args = ["-c", "cat \"$1\" > \"$2\"", "sh", source, fifo]
+      )
+      defer:
+        writer.close()
+      check capture(fixture, ["-n", "hit", fifo]).output == note
+      check writer.waitForExit() == 0
+
+      when not defined(macosx):
+        check capture(fixture, ["-n", "hit", source]).output == "1:hit\n"
+
     test "standard input keeps the lines of its first 8 KiB before a NUL chunk":
       # Checked with rg 16.0.0, whose first read of standard input is 8 KiB:
       # the lines before 8192 print and the NUL at 9200 ends the input with a
@@ -1408,7 +1436,13 @@ suite "cli search":
 
     let res = capture(output, ["-n", "hit", before])
     check res.code == 0
-    check res.output == "1:hit\n"
+    when defined(macosx):
+      # Read in chunks, it still ends with a note about the NUL after its
+      # last match, as rg 16.0.0 --no-mmap does.
+      check res.output ==
+        "1:hit\nbinary file matches (found \"\\0\" byte around offset 70005)\n"
+    else:
+      check res.output == "1:hit\n"
 
     let bothRes = capture(output, ["-n", "hit", both])
     check bothRes.code == 0
