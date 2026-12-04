@@ -128,6 +128,19 @@ type
     wtsStopped ## The shared stop flag stopped the team
     wtsFailed ## An error stopped the team
 
+  WalkSlot = object
+    ## The queue of one job, behind its own lock so that a job pushes and
+    ## takes its own tasks without the team lock. The job takes its newest
+    ## directory; others steal the oldest.
+    lock: Lock
+    files: Deque[WalkTask] ## Files to visit, before any directory
+    dirs: Deque[WalkTask] ## Directories to read
+    queuedPaths: int ## The paths of the tasks in `files`
+    queuedHere: Atomic[int]
+      ## The tasks in `files` and `dirs`, kept with them under `lock`, for a
+      ## job that looks for one to steal without taking every lock
+    pad: array[64, byte] ## Keeps the next slot's lock off this cache line
+
   WalkTeamShared = object
     lock: Lock
     cond: Cond
@@ -146,33 +159,45 @@ type
     undecidedReported: Atomic[bool]
       ## A path the matchers ran out of work on was reported
     workers: int
-    slotTaken: ptr UncheckedArray[bool] ## Deques that belong to a job
-    deques: ptr UncheckedArray[Deque[WalkTask]]
+    slotTaken: ptr UncheckedArray[bool] ## Slots that belong to a job
+    slots: ptr UncheckedArray[WalkSlot]
     queueFiles: bool
       ## Files are work of their own that any job takes, for a visitor that
       ## does much more than record a path
     batchFiles: bool
       ## A job takes the files of one directory together, for a visitor that
       ## opens them below the directory
-    files: Deque[string]
-      ## Files no job has taken yet. Jobs take these before they read another
-      ## directory, so the queue does not grow with the tree.
     waiting: int ## Jobs that wait for work
     signalled: int
       ## Waiting jobs that a signal was sent to and that have not taken the
       ## lock back yet, so a later `wakeWaiting` does not count them again
     parked: int ## Optional jobs that left and were not resumed
-    processing: int
-      ## Jobs that read a directory. A job that only visits a file is not
-      ## counted: it makes no work for the others.
     done: bool
       ## No task is queued and no job is left to make one. Jobs may still
       ## visit the files they took.
+    pad: array[64, byte] ## Keeps the counts below off the lock's cache line
+    counts: Atomic[int64]
+      ## The queued tasks in the low 32 bits and the directories that jobs
+      ## read (`dirUnit` each) above them. A job that queues tasks adds them
+      ## before they can be taken, and a job takes a task off before it
+      ## counts it as taken, so the queued part never falls below the tasks
+      ## that are there. Once it is 0 it stays 0: only a job that reads a
+      ## directory queues tasks.
+    pad2: array[64, byte]
+      ## Keeps the counts below, which jobs read after each task and seldom
+      ## change, off the line of `counts`, which changes with each task
+    wakeable: Atomic[int]
+      ## `waiting - signalled`, kept with them under `lock`, so a job that
+      ## queued tasks takes the lock only when a job waits for them. A job
+      ## counts itself here before it looks at `counts` one last time, and a
+      ## job that queues adds to `counts` before it reads this, so one of the
+      ## two sees the other.
+    parkedNow: Atomic[int] ## `parked`, kept the same way
 
   WalkTeam* = object
     ## Move-only shared work-stealing state of a parallel walk. Jobs take
-    ## the newest directory from their own deque and steal the oldest from
-    ## another's.
+    ## their own files first, then the newest directory from their own slot,
+    ## and steal the oldest from another's.
     shared: ptr WalkTeamShared
 
 proc destroyWalkTeam*(team: var WalkTeam) {.raises: [].}
@@ -192,6 +217,11 @@ when defined(shirabeTestHooks):
     ## for tests.
 
 const
+  dirUnit = 1'i64 shl 32
+    ## A directory a job reads, in `WalkTeamShared.counts`. 64 bits wide on
+    ## every target, as `counts` is.
+  queuedMask = dirUnit - 1
+
   publishFiles = 16 ## Files a job lists before it offers them to the others.
 
   maxBatchFiles = 16
@@ -201,8 +231,9 @@ const
   defaultListingHead = 4096
 
   maxQueuedFiles = 32 * 1024
-    ## A job that lists a directory while this many files are queued visits
-    ## its files itself, so one huge directory is not held in memory whole.
+    ## A job that lists a directory while its share of this many files is
+    ## queued on its slot visits its files itself, so one huge directory is
+    ## not held in memory whole.
 
 when defined(shirabeTestHooks):
   var listingHead* = defaultListingHead
@@ -1108,12 +1139,12 @@ when defined(gcDestructors):
     shared.workers = count
     shared.queueFiles = queueFiles
     shared.batchFiles = batchFiles
-    shared.files = initDeque[string]()
-    shared.deques = cast[ptr UncheckedArray[Deque[WalkTask]]](allocShared0(
-      sizeof(Deque[WalkTask]) * count
-    ))
+    shared.slots =
+      cast[ptr UncheckedArray[WalkSlot]](allocShared0(sizeof(WalkSlot) * count))
     for i in 0 ..< count:
-      shared.deques[i] = initDeque[WalkTask]()
+      initLock(shared.slots[i].lock)
+      shared.slots[i].files = initDeque[WalkTask]()
+      shared.slots[i].dirs = initDeque[WalkTask]()
     shared.slotTaken =
       cast[ptr UncheckedArray[bool]](allocShared0(sizeof(bool) * count))
     WalkTeam(shared: shared)
@@ -1184,10 +1215,11 @@ proc destroyWalkTeam*(team: var WalkTeam) {.raises: [].} =
     return
   team.shared = nil
   for i in 0 ..< s.workers:
-    s.deques[i] = default(Deque[WalkTask])
-  s.files = default(Deque[string])
+    s.slots[i].files = default(Deque[WalkTask])
+    s.slots[i].dirs = default(Deque[WalkTask])
+    deinitLock(s.slots[i].lock)
   closeRootDir(s.rootDir)
-  deallocShared(s.deques)
+  deallocShared(s.slots)
   deallocShared(s.slotTaken)
   freeIgnoreArena(s.arena)
   s.root = ""
@@ -1210,53 +1242,149 @@ proc wakeWalkTeam*(team: ptr WalkTeam) =
     withLock s.lock:
       broadcast s.cond
 
-proc popTask(s: ptr WalkTeamShared, slot: int, task: var WalkTask): bool =
-  ## Takes a queued file (or, with `batchFiles`, the files of one directory
-  ## together), otherwise the newest directory of this job, and otherwise
-  ## steals the oldest of another. A batch is bounded so a file that takes
-  ## long holds back no more than its own directory's next few files. The
-  ## caller holds `s.lock`.
-  if s.files.len > 0:
-    let first = s.files.popFirst()
-    var paths = @[first]
-    if s.batchFiles:
-      let dir = parentDir(first)
-      while paths.len < maxBatchFiles and s.files.len > 0 and
-          parentDir(s.files[0]) == dir:
-        paths.add s.files.popFirst()
-      task = WalkTask(relDir: dir, files: paths)
-    else:
-      task = WalkTask(relDir: parentDir(first), files: paths)
-    return true
-  if s.deques[slot].len > 0:
-    task = s.deques[slot].popLast()
-    return true
-  for step in 1 ..< s.workers:
-    let other = (slot + step) mod s.workers
-    if s.deques[other].len > 0:
-      task = s.deques[other].popFirst()
-      return true
-  false
+proc halting(s: ptr WalkTeamShared): bool =
+  s.cancelled.load() or s.failed.load() or (s.stop != nil and s.stop[].load())
 
 proc queuedTasks(s: ptr WalkTeamShared): int =
-  ## The caller holds `s.lock`.
-  result = s.files.len
-  for i in 0 ..< s.workers:
-    result += s.deques[i].len
+  int(s.counts.load() and queuedMask)
 
-proc hasTasks(s: ptr WalkTeamShared): bool =
-  if s.files.len > 0:
-    return true
-  for i in 0 ..< s.workers:
-    if s.deques[i].len > 0:
-      return true
+proc readingDirs(s: ptr WalkTeamShared): int =
+  int(s.counts.load() shr 32)
 
-proc endIfDrained(s: ptr WalkTeamShared) =
-  ## Ends the walk when no task is queued and no job reads a directory, so
-  ## none can appear. The caller holds `s.lock`.
-  if s.processing == 0 and not s.done and not hasTasks(s):
+proc takenDelta(task: WalkTask): int64 =
+  ## What taking `task` off a queue adds to `counts`: a directory is then
+  ## read, while a job that only visits files makes no work for the others.
+  if task.files.len == 0:
+    dirUnit - 1
+  else:
+    -1
+
+proc noteLengths(slot: var WalkSlot) =
+  ## The caller holds `slot.lock` and changed its queues.
+  slot.queuedHere.store(slot.files.len + slot.dirs.len, moRelaxed)
+
+proc takeFrom(slot: var WalkSlot, task: var WalkTask, own: bool): bool =
+  ## Takes the oldest files of `slot`, otherwise a directory: the newest for
+  ## its own job, the oldest for a job that steals. The caller holds
+  ## `slot.lock` and counts the task as taken.
+  if slot.files.len > 0:
+    task = slot.files.popFirst()
+    slot.queuedPaths -= task.files.len
+  elif slot.dirs.len > 0:
+    task =
+      if own:
+        slot.dirs.popLast()
+      else:
+        slot.dirs.popFirst()
+  else:
+    return false
+  noteLengths(slot)
+  true
+
+proc stealTask(s: ptr WalkTeamShared, slot: int, task: var WalkTask): int64 =
+  ## Takes the oldest files of another job, otherwise its oldest directory,
+  ## and returns `counts` after that; -1 when there is none. Files queued
+  ## on another slot do not go before a directory of a nearer one: each job
+  ## takes its own files first, so they pile up only while it lists a large
+  ## directory, and looking through every slot for them first took files
+  ## their jobs were about to take and held back the reading (32 jobs on a
+  ## 1.4 GB tree: 52 -> 57 ms).
+  if queuedTasks(s) == 0:
+    return -1
+  for step in 1 ..< s.workers:
+    let other = addr s.slots[(slot + step) mod s.workers]
+    if other.queuedHere.load(moRelaxed) == 0:
+      continue
+    withLock other.lock:
+      if takeFrom(other[], task, own = false):
+        return s.counts.fetchAdd(takenDelta(task)) + takenDelta(task)
+  -1
+
+proc popTask(
+    s: ptr WalkTeamShared, slot: int, task: var WalkTask, drained: var bool
+): bool =
+  ## Takes this job's oldest files, otherwise its newest directory, and
+  ## otherwise steals from another job. `drained` tells that this took the
+  ## last task while no job reads a directory, so the walk is over once the
+  ## caller visits the files.
+  var after = -1'i64
+  let own = addr s.slots[slot]
+  withLock own.lock:
+    if takeFrom(own[], task, own = true):
+      after = s.counts.fetchAdd(takenDelta(task)) + takenDelta(task)
+  if after < 0:
+    after = stealTask(s, slot, task)
+  drained = after == 0
+  after >= 0
+
+proc endDrained(s: ptr WalkTeamShared) =
+  ## Ends the walk: no task is queued and no job reads a directory, so none
+  ## can appear. The caller holds `s.lock`.
+  if not s.done:
     s.done = true
     broadcast s.cond
+
+proc syncIdle(s: ptr WalkTeamShared) =
+  ## Copies the counts of idle jobs for the jobs that read them without the
+  ## lock. The caller holds `s.lock` and calls this after it changes them.
+  s.wakeable.store(s.waiting - s.signalled)
+  s.parkedNow.store(s.parked)
+
+proc pushTasks(
+    s: ptr WalkTeamShared,
+    slot: int,
+    dirs, files: var seq[WalkTask],
+    finished: int64,
+    take: bool,
+    next: var WalkTask,
+): tuple[halted, taken: bool, after: int64] =
+  ## Queues `dirs` and `files` on this job's slot, adds `finished` to
+  ## `counts` for the directory the job finished, and with `take` takes the
+  ## job's next task from its slot, all in one turn of the slot's lock and
+  ## one change of `counts`. Leaves the seqs empty and returns whether it
+  ## took a task, and `counts` after. A team that is halting queues nothing
+  ## and changes nothing: `halted` tells the caller to end it.
+  let own = addr s.slots[slot]
+  var delta = int64(dirs.len + files.len) + finished
+  withLock own.lock:
+    # Under the lock: `dropTasks` takes it after the flags are set, so a
+    # task queued here is either dropped or never queued.
+    if halting(s):
+      result.halted = true
+      return
+    for dir in dirs.mitems:
+      own.dirs.addLast move(dir)
+    for task in files.mitems:
+      own.queuedPaths += task.files.len
+      own.files.addLast move(task)
+    if take and takeFrom(own[], next, own = true):
+      result.taken = true
+      delta += takenDelta(next)
+    else:
+      noteLengths(own[])
+    # Under the lock, so no job takes a task before it is counted.
+    result.after = s.counts.fetchAdd(delta) + delta
+  dirs.setLen(0)
+  files.setLen(0)
+
+proc fileTasks(
+    s: ptr WalkTeamShared, files: var seq[string], tasks: var seq[WalkTask]
+) =
+  ## Turns `files`, all of one directory, into tasks: batches with
+  ## `batchFiles`, otherwise one per file. Leaves the seq empty.
+  if files.len == 0:
+    return
+  let dir = parentDir(files[0])
+  if s.batchFiles:
+    var at = 0
+    while at < files.len:
+      let stop = min(at + maxBatchFiles, files.len)
+      tasks.add WalkTask(relDir: dir, files: files[at ..< stop])
+      at = stop
+  else:
+    for file in files.mitems:
+      tasks.add WalkTask(relDir: dir, files: @[move(file)])
+  files.setLen(0)
 
 proc raised(signal: WalkSignal): bool =
   signal != nil and signal[].load()
@@ -1269,6 +1397,7 @@ proc unpark(s: ptr WalkTeamShared, taken: int): int =
     return 0
   result = clamp(queuedTasks(s) - taken, 0, s.parked)
   s.parked -= result
+  syncIdle(s)
 
 proc unparkResumed(s: ptr WalkTeamShared): int =
   ## Counts the left jobs to resume once the pause flag is lowered. Each job
@@ -1284,7 +1413,7 @@ proc resumeWalkTeam*(team: ptr WalkTeam): int =
     result = unparkResumed(team.shared)
 
 proc takeSlot(s: ptr WalkTeamShared): tuple[slot: int, owned: bool] =
-  ## Picks a free deque. Past `workers` jobs the last one is shared. The
+  ## Picks a free slot. Past `workers` jobs the last one is shared. The
   ## caller holds `s.lock`.
   for i in 0 ..< s.workers:
     if not s.slotTaken[i]:
@@ -1294,9 +1423,16 @@ proc takeSlot(s: ptr WalkTeamShared): tuple[slot: int, owned: bool] =
 
 proc dropTasks(s: ptr WalkTeamShared) =
   ## Discards the queued work. The caller holds `s.lock`.
+  var dropped = 0
   for i in 0 ..< s.workers:
-    s.deques[i] = default(Deque[WalkTask])
-  s.files = default(Deque[string])
+    let slot = addr s.slots[i]
+    withLock slot.lock:
+      dropped += slot.files.len + slot.dirs.len
+      slot.files = default(Deque[WalkTask])
+      slot.dirs = default(Deque[WalkTask])
+      slot.queuedPaths = 0
+      noteLengths(slot[])
+  discard s.counts.fetchSub(int64(dropped))
 
 proc wakeWaiting(s: ptr WalkTeamShared, tasks: int): int {.discardable.} =
   ## Wakes a waiting job for each new task and returns their number. Jobs
@@ -1305,13 +1441,14 @@ proc wakeWaiting(s: ptr WalkTeamShared, tasks: int): int {.discardable.} =
   assert s.signalled <= s.waiting
   result = clamp(tasks, 0, s.waiting - s.signalled)
   s.signalled += result
+  syncIdle(s)
   for _ in 0 ..< result:
     signal s.cond
 
 proc wakeForNew(s: ptr WalkTeamShared, added: int, takeNext, resume: bool): int =
   ## Wakes waiting jobs for `added` tasks that the caller queued, one of
-  ## which it takes itself when `takeNext`, and counts the left jobs to
-  ## resume when `resume`. The caller holds `s.lock`.
+  ## which it already took itself when `takeNext`, and counts the left jobs
+  ## to resume when `resume`. The caller holds `s.lock`.
   wakeWaiting(
     s,
     if takeNext:
@@ -1320,13 +1457,37 @@ proc wakeForNew(s: ptr WalkTeamShared, added: int, takeNext, resume: bool): int 
       added,
   )
   # Each job that a signal is waking, by this call or an earlier one, takes
-  # a queued task, and so does this job. A paused team resumes no job, so
-  # the count need not tell whether this job takes one.
+  # a queued task. This job's own is no longer queued.
   if resume:
-    result = unpark(s, s.signalled + 1)
+    result = unpark(s, s.signalled)
 
-proc halting(s: ptr WalkTeamShared): bool =
-  s.cancelled.load() or s.failed.load() or (s.stop != nil and s.stop[].load())
+proc wakeForPushed(s: ptr WalkTeamShared, added: int, takeNext, resume: bool): int =
+  ## Does what `wakeForNew` does for tasks the caller queued on its slot, and
+  ## takes `s.lock` for it only when a job waits or, with `resume`, left.
+  if added == 0:
+    return 0
+  if s.wakeable.load() == 0 and (not resume or s.parkedNow.load() == 0):
+    return 0
+  withLock s.lock:
+    result = wakeForNew(s, added, takeNext, resume)
+
+proc haltTeam(s: ptr WalkTeamShared, taskRaised: bool): WalkStatus =
+  ## Ends the team after a task that did not complete: it failed when the
+  ## task raised or another job failed it, stopped when the stop flag is
+  ## raised, and is cut otherwise. The caller holds `s.lock`.
+  if taskRaised or s.failed.load():
+    s.failed.store(true)
+    s.state = wtsFailed
+    result = wsFailed
+  elif s.stop != nil and s.stop[].load():
+    s.state = wtsStopped
+    result = wsStopped
+  else:
+    s.cancelled.store(true)
+    s.state = wtsCut
+    result = wsCut
+  dropTasks(s)
+  broadcast s.cond
 
 proc visitHere(
     s: ptr WalkTeamShared,
@@ -1365,20 +1526,25 @@ proc offerFiles(
   ## the queue is full, and leaves the seq empty. Before it visits any, it
   ## queues `children`, so they do not wait for a large file. Returns false
   ## when the walk should stop.
+  if halting(s):
+    return false
   var queued = false
-  withLock s.lock:
-    if s.state != wtsStarted:
+  let own = addr s.slots[slot]
+  withLock own.lock:
+    queued = own.queuedPaths < max(maxQueuedFiles div s.workers, publishFiles)
+  var tasks, none: seq[WalkTask]
+  var unused: WalkTask
+  var added = 0
+  if queued:
+    fileTasks(s, files, tasks)
+    added = tasks.len
+    if pushTasks(s, slot, none, tasks, 0, false, unused).halted:
       return false
-    if s.files.len < maxQueuedFiles:
-      wakeWaiting(s, files.len)
-      for file in files.mitems:
-        s.files.addLast move(file)
-      queued = true
-    else:
-      wakeWaiting(s, children.len)
-      for child in children.mitems:
-        s.deques[slot].addLast move(child)
-      children.setLen(0)
+  else:
+    added = children.len
+    if pushTasks(s, slot, children, none, 0, false, unused).halted:
+      return false
+  discard wakeForPushed(s, added, takeNext = false, resume = false)
   if not queued and not visitHere(s, relDir, files, visit, visitBatch):
     return false
   files.setLen(0)
@@ -1570,7 +1736,10 @@ proc startWalk(
         s.done = true
         s.state = wtsStarted
       else:
-        s.deques[slot].addLast WalkTask(relDir: "", stack: move(stack))
+        withLock s.slots[slot].lock:
+          s.slots[slot].dirs.addLast WalkTask(relDir: "", stack: move(stack))
+          noteLengths(s.slots[slot])
+          discard s.counts.fetchAdd(1)
         s.state = wtsStarted
       broadcast s.cond
   except CatchableError as error:
@@ -1640,6 +1809,7 @@ proc runWalkJob*(
       if s.initializing:
         if optional:
           inc s.parked
+          syncIdle(s)
           return wsLeft
         wait(s.cond, s.lock)
       else:
@@ -1652,8 +1822,9 @@ proc runWalkJob*(
 
   var status = wsDone
   var idled = idle == nil
-  # The task this job took while it handed over the last one's results, so
-  # that one lock turn ends a directory and starts the next.
+  # The task this job took from its slot while it queued the last one's
+  # results, so that one turn of the slot's lock ends a task and starts the
+  # next.
   var next: WalkTask
   var haveNext = false
   while true:
@@ -1686,30 +1857,44 @@ proc runWalkJob*(
             break
           if optional and raised(s.pause):
             inc s.parked
+            syncIdle(s)
             status = wsLeft
             break
-          if popTask(s, slot, task):
-            if task.files.len == 0:
-              inc s.processing
-            else:
-              # This may be the last file: the waiting jobs then end now, not
-              # when it is visited.
-              endIfDrained(s)
+          var drained = false
+          if popTask(s, slot, task, drained):
+            if drained:
+              # This was the last file: the waiting jobs end now, not when
+              # it is visited.
+              endDrained(s)
             haveTask = true
             break
-          if s.processing == 0:
-            endIfDrained(s)
+          if s.counts.load() == 0:
+            endDrained(s)
             break
           if not idled:
             callIdle = true
             break
           if optional:
             # The others may be stuck in the file system, so this job does not
-            # hold its worker for work that may never come.
+            # hold its worker for work that may never come. It counts itself
+            # left before it looks again, so a job that queues a task now
+            # either resumes it or is seen here.
             inc s.parked
+            syncIdle(s)
+            if queuedTasks(s) > 0:
+              dec s.parked
+              syncIdle(s)
+              continue
             status = wsLeft
             break
+          # Counted before the last look, so a job that queues a task now
+          # either wakes this one or is seen here.
           inc s.waiting
+          syncIdle(s)
+          if queuedTasks(s) > 0:
+            dec s.waiting
+            syncIdle(s)
+            continue
           wait(s.cond, s.lock)
           dec s.waiting
           # A job woken by a broadcast or spuriously may take the count of
@@ -1718,6 +1903,7 @@ proc runWalkJob*(
           # resumed for nothing, but no wake is lost.
           if s.signalled > 0:
             dec s.signalled
+          syncIdle(s)
     if callIdle:
       # Outside the lock, so look for work again before waiting.
       idled = true
@@ -1758,47 +1944,48 @@ proc runWalkJob*(
     except CatchableError as error:
       taskRaised = true
       diagnostics.add "internal error while walking: " & error.msg
+    let finished =
+      if task.files.len == 0:
+        -dirUnit
+      else:
+        0'i64
     var resumed = 0
     # A completed task leaves the team started and not stopped, cut or
-    # failed, so this job takes its next task in the same lock turn without
-    # the checks above. An optional job that the pause asks to leave goes
-    # back to them.
-    var takeNext = false
-    withLock s.lock:
-      if completed and s.state == wtsStarted and not s.cancelled.load() and
-          not s.failed.load() and (s.stop == nil or not s.stop[].load()):
-        takeNext = not (optional and raised(s.pause))
-        let added = children.len + files.len
-        for child in children.mitems:
-          s.deques[slot].addLast move(child)
-        for file in files.mitems:
-          s.files.addLast move(file)
-        # This job takes one of the new tasks itself, so no waiting job is
-        # woken for it.
-        resumed = wakeForNew(s, added, takeNext, resume != nil)
-      else:
-        completed = false
-        if taskRaised or s.failed.load():
-          s.failed.store(true)
-          s.state = wtsFailed
-          status = wsFailed
-        elif s.stop != nil and s.stop[].load():
-          s.state = wtsStopped
-          status = wsStopped
-        else:
-          s.cancelled.store(true)
-          s.state = wtsCut
-          status = wsCut
-        dropTasks(s)
-        broadcast s.cond
+    # failed, so this job queues its results and takes its next task without
+    # the team lock. An optional job that the pause asks to leave goes back
+    # to the checks above.
+    var queued = false
+    var pushed: tuple[halted, taken: bool, after: int64]
+    var added = 0
+    let takeNext = not (optional and raised(s.pause))
+    if completed and not halting(s):
+      var tasks: seq[WalkTask]
+      fileTasks(s, files, tasks)
+      added = children.len + tasks.len
+      pushed = pushTasks(s, slot, children, tasks, finished, takeNext, next)
+      queued = not pushed.halted
+    if queued:
+      haveNext = pushed.taken
+      var after = pushed.after
+      if takeNext and not haveNext:
+        let stolen = stealTask(s, slot, next)
+        if stolen >= 0:
+          haveNext = true
+          after = stolen
+      if after == 0:
+        # The last task, and it holds files or there was none.
+        withLock s.lock:
+          endDrained(s)
+      # This job takes one of the new tasks itself, so no waiting job is
+      # woken for it.
+      resumed = wakeForPushed(s, added, takeNext, resume != nil)
+    else:
+      completed = false
       children.setLen(0)
-      if task.files.len == 0:
-        dec s.processing
-      if takeNext and popTask(s, slot, next):
-        haveNext = true
-        if next.files.len == 0:
-          inc s.processing
-      endIfDrained(s)
+      withLock s.lock:
+        status = haltTeam(s, taskRaised)
+        if s.counts.fetchAdd(finished) + finished == 0:
+          endDrained(s)
     if resumed > 0:
       try:
         resume(resumed)
@@ -1811,6 +1998,7 @@ proc runWalkJob*(
         withLock s.lock:
           # The jobs that `unpark` counted were not started.
           s.parked += resumed
+          syncIdle(s)
           if s.state == wtsStarted and not s.done:
             s.failed.store(true)
             s.state = wtsFailed
@@ -1818,8 +2006,14 @@ proc runWalkJob*(
             broadcast s.cond
           if s.state != wtsStarted:
             if haveNext:
-              if next.files.len == 0:
-                dec s.processing
+              # A directory it took is no longer read.
+              let back =
+                if next.files.len == 0:
+                  -dirUnit
+                else:
+                  0'i64
+              if s.counts.fetchAdd(back) + back == 0:
+                endDrained(s)
               next = default(WalkTask)
               haveNext = false
             status =
@@ -1842,10 +2036,10 @@ when defined(shirabeTestHooks):
     ## Reports the directories that jobs took and did not finish.
     if team.shared != nil:
       withLock team.shared.lock:
-        result = team.shared.processing
+        result = readingDirs(team.shared)
 
   proc takenSlots*(team: WalkTeam): int =
-    ## Reports the deques that running jobs own.
+    ## Reports the slots that running jobs own.
     if team.shared != nil:
       withLock team.shared.lock:
         for i in 0 ..< team.shared.workers:
@@ -1882,18 +2076,20 @@ when defined(shirabeTestHooks):
     if team.shared != nil:
       let s = team.shared
       withLock s.lock:
-        let queued = s.files.len
+        # Only counted: no job takes a task while `s.lock` is held here
+        # without finding it in a slot first.
+        var added = 0
         let left = s.parked
         s.parked = parked
         for n in counts:
-          for _ in 0 ..< n:
-            s.files.addLast ""
+          # The job takes one of its tasks before it wakes others.
+          let queued = max(n - 1, 0)
+          discard s.counts.fetchAdd(queued)
+          added += queued
           result.add wakeForNew(s, n, takeNext = true, resume = true)
-          if s.files.len > queued:
-            discard s.files.popLast()
-        while s.files.len > queued:
-          discard s.files.popLast()
+        discard s.counts.fetchSub(added)
         s.parked = left
+        syncIdle(s)
 
   proc signalResuming*(
       team: WalkTeam, tasks: int, parked: int
@@ -1906,16 +2102,14 @@ when defined(shirabeTestHooks):
     if team.shared != nil:
       let s = team.shared
       withLock s.lock:
-        let queued = s.files.len
         let left = s.parked
         s.parked = parked
-        for _ in 0 ..< tasks:
-          s.files.addLast ""
+        discard s.counts.fetchAdd(tasks)
         result.woken = wakeWaiting(s, tasks)
         result.resumed = unparkResumed(s)
-        while s.files.len > queued:
-          discard s.files.popLast()
+        discard s.counts.fetchSub(tasks)
         s.parked = left
+        syncIdle(s)
 
   proc countSignalled*(team: WalkTeam, jobs: int) =
     ## Counts `jobs` more waiting jobs that a signal is waking, with no job
@@ -1925,6 +2119,7 @@ when defined(shirabeTestHooks):
       withLock team.shared.lock:
         team.shared.waiting += jobs
         team.shared.signalled += jobs
+        syncIdle(team.shared)
 
   proc parkedJobs*(team: WalkTeam): int =
     ## Reports the optional jobs that left and were not resumed.
