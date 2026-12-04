@@ -106,6 +106,22 @@ suite "cli parsing":
     check parseArgs(["--files", "--no-ignore-dot"]).walk.ignoreFiles ==
       allIgnoreSources - {isDotIgnore}
 
+  test "ignore file forms":
+    check parseArgs(["--files"]).walk.ignoreFilePaths.len == 0
+    let opts =
+      parseArgs(["--files", "--ignore-file", "a", "--no-ignore", "--ignore-file=b"])
+    check opts.walk.ignoreFilePaths == @["a", "b"]
+    check opts.walk.ignoreFiles.len == 0
+    # As in rg, --no-ignore-files drops every --ignore-file, even a later one.
+    check parseArgs(["--files", "--ignore-file", "a", "--no-ignore-files"]).walk.ignoreFilePaths.len ==
+      0
+    check parseArgs(["--files", "--no-ignore-files", "--ignore-file", "a"]).walk.ignoreFilePaths.len ==
+      0
+    expect CliError:
+      discard parseArgs(["--files", "--ignore-file"])
+    expect CliError:
+      discard parseArgs(["--files", "--ignore-file-case-insensitive"])
+
   test "multiple ignore flags":
     let opts = parseArgs(["--files", "--no-ignore-dot", "--no-ignore-vcs"])
     check opts.walk.ignoreFiles.len == 0
@@ -954,6 +970,41 @@ suite "cli files":
       prefix & "keep.txt\n"
     check capture(output, ["--files", "--sort", "path", "--no-ignore", tree.root]).output ==
       prefix & "drop.txt\n" & prefix & "keep.txt\n"
+
+  test "honors a named ignore file, and warns of one it cannot read":
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    discard tree.gitDir()
+    discard tree.file(".gitignore", "!keep.log\n")
+    discard tree.file("a.log")
+    discard tree.file("keep.log")
+    discard tree.file("b.txt")
+    let named = output.file("named-ignore", "*.log\n")
+
+    let prefix = rootPrefix(tree.root)
+    var res =
+      capture(output, ["--files", "--sort", "path", "--ignore-file", named, tree.root])
+    check res.code == QuitSuccess
+    check res.output == prefix & "b.txt\n" & prefix & "keep.log\n"
+    check res.error == ""
+    # --no-ignore leaves the named file in effect, as in rg.
+    res = capture(
+      output,
+      ["--files", "--sort", "path", "--no-ignore", "--ignore-file", named, tree.root],
+    )
+    check res.output == prefix & "b.txt\n"
+
+    let missing = output.path("missing-ignore")
+    res = capture(
+      output, ["--files", "--sort", "path", "--ignore-file", missing, tree.root]
+    )
+    check res.code == QuitSuccess
+    check res.output == prefix & "a.log\n" & prefix & "b.txt\n" & prefix & "keep.log\n"
+    check "warning: unable to read '" & missing & "'" in res.error
 
   test "an ignore file over 8 MiB is a warning, not a failure":
     let tree = newFixture()

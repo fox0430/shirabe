@@ -51,6 +51,15 @@ type
       ## Once any glob includes paths, a file that none matches is dropped; a
       ## directory that none matches is left to the ignore files and the
       ## hidden flag, so the walk still looks for files below it.
+    ignoreFilePaths*: seq[string]
+      ## More ignore files to honor, in gitignore syntax, as rg's and fd's
+      ## `--ignore-file` take them, whatever `ignoreFiles` holds. Their
+      ## patterns count from the root, in and out of repositories. A later
+      ## file wins over an earlier one, and every other ignore file wins over
+      ## them. A relative path is resolved from the current directory when
+      ## the walk starts; one that cannot be read is reported and left out.
+      ## A named FIFO is waited on until a writer opens it, as rg does, and
+      ## `stop` does not end that wait.
 
   WalkVisitor* = proc(path: string): bool {.closure, gcsafe.}
     ## Receives each file path relative to the walk root, with OS
@@ -976,7 +985,13 @@ proc walkParsed*(
     rootDir = noRootDirHandle
     return wsStopped
   var stack = newIgnoreStack(
-    root, opts.ignoreFiles, diagnostics, env, global = global, warn = warn
+    root,
+    opts.ignoreFiles,
+    diagnostics,
+    env,
+    global = global,
+    warn = warn,
+    ignoreFilePaths = opts.ignoreFilePaths,
   )
   defer:
     closeIgnoreStack(stack)
@@ -1539,6 +1554,7 @@ proc startWalk(
       global = global,
       arena = s.arena,
       warn = warn,
+      ignoreFilePaths = s.opts.ignoreFilePaths,
     )
     if stopped(s):
       return

@@ -59,7 +59,7 @@ Walk options:
                         to PATH, not to the working directory as in rg
       --sort <KIND>     Sort paths in traversal order: 'none' or 'path'
   -0, --null            Terminate each path with a NUL byte
-      --no-ignore       Do not respect any ignore files
+      --no-ignore       Do not respect any ignore files but --ignore-file ones
       --no-ignore-vcs   Do not respect .gitignore, .git/info/exclude or
                         global git ignore files
       --no-ignore-exclude
@@ -67,6 +67,12 @@ Walk options:
       --no-ignore-global
                         Do not respect global git ignore files
       --no-ignore-dot   Do not respect .ignore or .rgignore
+      --ignore-file <FILE>
+                        Also respect the gitignore rules in FILE, below every
+                        other ignore file; repeatable, and a later FILE wins.
+                        --no-ignore keeps them. Their patterns are relative to
+                        PATH, not to the working directory as in rg
+      --no-ignore-files Do not respect any --ignore-file, even a later one
 
   -h, --help            Print this help and exit
       --version         Print the version and exit
@@ -157,6 +163,7 @@ proc parseArgs*(args: openArray[string]): CliOptions =
   result.search.maxLineBytes = high(int)
   var positional: seq[string]
   var optionsEnded = false
+  var noIgnoreFiles = false
   var i = 0
 
   while i < args.len:
@@ -224,6 +231,16 @@ proc parseArgs*(args: openArray[string]): CliOptions =
       result.walk.ignoreFiles.excl isGitGlobal
     elif arg == "--no-ignore-dot":
       result.walk.ignoreFiles.excl isDotIgnore
+    elif arg == "--ignore-file":
+      if i >= args.len:
+        raise newException(CliError, "option '--ignore-file' requires a value")
+      result.walk.ignoreFilePaths.add args[i]
+      inc i
+    elif arg.startsWith("--ignore-file="):
+      result.walk.ignoreFilePaths.add arg["--ignore-file=".len .. ^1]
+    elif arg == "--no-ignore-files":
+      # As in rg, this drops every --ignore-file, even one that comes later.
+      noIgnoreFiles = true
     elif arg == "-F" or arg == "--fixed-strings":
       result.search.fixed = true
     elif arg == "-i" or arg == "--ignore-case":
@@ -247,6 +264,8 @@ proc parseArgs*(args: openArray[string]): CliOptions =
     else:
       raise newException(CliError, "unknown option: '" & arg & "'")
 
+  if noIgnoreFiles:
+    result.walk.ignoreFilePaths = @[]
   if result.help or result.version:
     # Both print and exit, whatever PATTERN and PATH say, as in rg.
     return

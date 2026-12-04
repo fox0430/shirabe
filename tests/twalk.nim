@@ -412,6 +412,8 @@ proc rgArgs(opts: WalkOptions): seq[string] =
     result.add "--no-ignore"
   for glob in opts.globs:
     result.add "--glob=" & glob
+  for path in opts.ignoreFilePaths:
+    result.add "--ignore-file=" & path
 
 template checkAgainstRg(isolated, root: untyped, opts = defaultWalkOptions()) =
   ## A template, not a proc, so the checks inside `checkPaths` mark the test
@@ -2554,6 +2556,44 @@ suite "walk batch":
         check false
 
 suite "walk against rg":
+  test "named ignore files agree with rg on one job and on a team":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let first = isolated.root / "first-ignore"
+    let second = isolated.root / "second-ignore"
+    writeFile(first, "*.log\nbuild/\n/top.txt\n")
+    writeFile(second, "!keep.log\n")
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "b.txt\n")
+    for path in [
+      "top.txt", "a.txt", "b.txt", "a.log", "keep.log", "sub/top.txt", "sub/c.log",
+      "build/x.txt", "nested/d.log",
+    ]:
+      discard fixture.file(path)
+    discard fixture.gitDir("nested/.git")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFilePaths = @[first, second]
+    let wanted = ["a.txt", "keep.log", nativePath("sub/top.txt")]
+    # A team reads the process's global git ignore file; leave it out.
+    var teamOpts = opts
+    teamOpts.ignoreFiles.excl isGitGlobal
+    var team = runTeamWalk(fixture.root, teamOpts).paths
+    team.sort()
+    checkPaths(team, wanted)
+    opts.sorted = true
+    checkPaths(runWalk(isolated, fixture.root, opts).paths, wanted)
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, opts)
+      opts.sorted = false
+      checkAgainstRg(isolated, fixture.root, opts)
+      opts.ignoreFiles = {}
+      checkAgainstRg(isolated, fixture.root, opts)
+
   test "random trees agree with rg":
     if not hasRg():
       skip()

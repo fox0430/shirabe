@@ -53,6 +53,9 @@ type
     matcher: int ## `matcherBytes` of the rules
 
   PathCost = object ## What a path counts against the limits: the rules in effect on it.
+    named: RuleCost
+      ## The files the caller named. They apply to every path, so every path
+      ## counts them first.
     dot: RuleCost ## `.ignore` and `.rgignore` files along the path
     git: RuleCost
       ## The global file, `info/exclude` and `.gitignore` files of the
@@ -78,12 +81,15 @@ type
       ## The global rules fit the path's limits where it entered the
       ## repository, so they apply in it
 
-  RulesBox = object ## The global ignore file, shared by every stack of a walk.
+  RulesBox = object
+    ## An ignore file read once for a walk and shared by every stack of it:
+    ## the global file, or a file the caller named.
     rules: IgnoreRules
     cost: RuleCost
-      ## What the file counts. Its rules apply only inside a repository, so
-      ## a path counts them only below one.
+      ## What the file counts. The global file's rules apply only inside a
+      ## repository, so a path counts them only below one.
     path: string ## The file, for a message when it does not fit a path
+    next: ptr RulesBox ## The next weaker named file
 
   IgnoreArena* = object
     ## Every node the stacks of a walk allocate. Stacks and the walk team
@@ -101,14 +107,14 @@ type
       ## Levels a stack left and no one points at, ready to fill again.
     repos: seq[ptr RepoNode]
     freeRepos: seq[ptr RepoNode] ## Repositories a stack left, kept like `freeLevels`.
-    globals: seq[ptr RulesBox]
+    boxes: seq[ptr RulesBox]
     globalOverReported: Atomic[bool]
       ## The global file did not fit a path and was reported; it is reported
       ## once a walk, not at every repository.
     when not defined(gcDestructors):
       keptLevels: seq[ref LevelNode]
       keptRepos: seq[ref RepoNode]
-      keptGlobals: seq[ref RulesBox]
+      keptBoxes: seq[ref RulesBox]
 
   IgnoreStack* = object
     ## The ignore state at one directory. A copy shares the nodes of its
@@ -125,6 +131,8 @@ type
     rootLevel: ptr LevelNode
     repoTop: ptr RepoNode
     globalRules: ptr RulesBox
+    namedRules: ptr RulesBox
+      ## The strongest file the caller named; `next` leads to weaker ones
     cost: PathCost ## Rules in effect along the path to `top`
     nextGeneration: int
     arena: ptr IgnoreArena
@@ -142,7 +150,7 @@ proc `+=`(a: var RuleCost, b: RuleCost) {.inline.} =
   a.matcher += b.matcher
 
 proc total(cost: PathCost): RuleCost {.inline.} =
-  cost.dot + cost.git
+  cost.named + cost.dot + cost.git
 
 when defined(windows):
   proc isSep(ch: char): bool =
@@ -350,7 +358,7 @@ else:
   proc deallocArena(arena: ptr IgnoreArena) =
     arena.keptLevels = @[]
     arena.keptRepos = @[]
-    arena.keptGlobals = @[]
+    arena.keptBoxes = @[]
     GC_unref(cast[ref IgnoreArena](arena))
 
 proc newIgnoreArena*(shared = false): ptr IgnoreArena =
@@ -381,15 +389,16 @@ proc freeIgnoreArena*(arena: ptr IgnoreArena) =
     repo.base = PathBase()
     repo.exclude = IgnoreRules()
     freeNode(repo)
-  for box in arena.globals:
+  for box in arena.boxes:
     box.rules = IgnoreRules()
     box.path = ""
+    box.next = nil
     freeNode(box)
   arena.levels = @[]
   arena.freeLevels = @[]
   arena.repos = @[]
   arena.freeRepos = @[]
-  arena.globals = @[]
+  arena.boxes = @[]
   deinitLock(arena.lock)
   deallocArena(arena)
 
@@ -401,6 +410,10 @@ when defined(shirabeTestHooks):
   proc levelCount*(arena: ptr IgnoreArena): int =
     ## Reports how many levels an arena holds.
     if arena == nil: 0 else: arena.levels.len
+
+  proc isActive*(stack: IgnoreStack): bool =
+    ## Reports whether a stack matches paths at all.
+    stack.active
 
   proc repoCount*(stack: IgnoreStack): int =
     ## Reports how many repositories a stack's arena holds.
@@ -424,6 +437,7 @@ proc releaseStack(stack: var IgnoreStack) =
   stack.rootLevel = nil
   stack.repoTop = nil
   stack.globalRules = nil
+  stack.namedRules = nil
   stack.cost = PathCost()
   stack.nextGeneration = 0
   stack.arena = nil
@@ -446,6 +460,7 @@ proc `=copy`(dest: var IgnoreStack, src: IgnoreStack) =
   dest.rootLevel = src.rootLevel
   dest.repoTop = src.repoTop
   dest.globalRules = src.globalRules
+  dest.namedRules = src.namedRules
   dest.cost = src.cost
   dest.nextGeneration = src.nextGeneration
   dest.arena = src.arena
@@ -498,10 +513,10 @@ proc allocRepo(arena: ptr IgnoreArena, parent: ptr RepoNode): ptr RepoNode =
     result.parent = parent
     arena.repos.add result
 
-proc allocGlobalRules(arena: ptr IgnoreArena): ptr RulesBox =
+proc allocRulesBox(arena: ptr IgnoreArena): ptr RulesBox =
   withLock arena.lock:
-    result = newNode(RulesBox, arena.keptGlobals)
-    arena.globals.add result
+    result = newNode(RulesBox, arena.keptBoxes)
+    arena.boxes.add result
 
 const
   maxIgnoreFileBytes = 8 * 1024 * 1024
@@ -527,18 +542,36 @@ proc readTextFile(
     noFollow = false,
     maxBytes = maxIgnoreFileBytes,
     overLimit = "",
+    named = false,
 ): Option[string] =
   ## Reads at most `maxBytes` of a regular file. Anything else at the path,
-  ## and with `noFollow` a link, is skipped silently. A file that holds more
-  ## than `maxBytes` is skipped with `overLimit`, or with a message of its
-  ## own when that is empty. The read stops at the limit, so a caller that
+  ## and with `noFollow` a link, is skipped silently, unless the caller
+  ## `named` the file: then nothing there or a directory is reported as
+  ## unreadable too, and a FIFO or a device is read as well. A file that
+  ## holds more than `maxBytes` is skipped with `overLimit`, or with a
+  ## message of its own when that is empty. The read stops at the limit, so a caller that
   ## has little room left does not read a whole file to learn it does not fit.
   var file: File
   var error: OSErrorCode
-  case openRegularFile(path, noFollow, file, error)
+  case openRegularFile(path, noFollow, file, error, special = named)
   of openOk:
     discard
-  of openMissing, openSymlink, openDirectory, openNotRegular:
+  of openMissing:
+    if named:
+      var reason = osErrorMsg(error).strip(leading = false)
+      if reason.len == 0:
+        reason = "not found"
+      diagnostics.add "unable to read '" & path & "': " & reason
+    return none(string)
+  of openDirectory:
+    if named:
+      diagnostics.add "unable to read '" & path & "': it is a directory"
+    return none(string)
+  of openNotRegular:
+    if named:
+      diagnostics.add "unable to read '" & path & "': not a regular file"
+    return none(string)
+  of openSymlink:
     return none(string)
   of openFailed:
     var reason = osErrorMsg(error).strip(leading = false)
@@ -623,12 +656,17 @@ type LoadedRules = object
   cost: RuleCost ## What the rules count along the path; zero if none loaded
 
 proc loadRules(
-    path: string, skipSymlink: bool, diagnostics: var seq[string], used: RuleCost
+    path: string,
+    skipSymlink: bool,
+    diagnostics: var seq[string],
+    used: RuleCost,
+    named = false,
 ): LoadedRules =
   ## Reads and parses an ignore file, charging it to `used`, the rules
   ## already in effect along the path. A file that would take the path past
   ## its limits is dropped like an unreadable one. A file with no rules
-  ## counts for nothing; it holds nothing that applies.
+  ## counts for nothing; it holds nothing that applies. `named` is passed on
+  ## to `readTextFile`.
   let budget = max(0, ignoreBytesLimit() - used.bytes)
   let content = readTextFile(
     path,
@@ -638,6 +676,7 @@ proc loadRules(
     maxBytes = min(maxIgnoreFileBytes, budget),
     overLimit = (if budget < maxIgnoreFileBytes: limitMessage(path)
     else: ""),
+    named = named,
   )
   if content.isNone:
     return
@@ -927,6 +966,7 @@ proc newIgnoreStack*(
     global: Option[GlobalRules] = none(GlobalRules),
     arena: ptr IgnoreArena = nil,
     warn: IgnoreWarning = nil,
+    ignoreFilePaths: openArray[string] = [],
 ): IgnoreStack =
   ## Reads the ignore files above `root` and enters `root` itself. All paths
   ## are canonicalized first, so a symlinked root uses its real parents.
@@ -935,13 +975,21 @@ proc newIgnoreStack*(
   ## nor the ignore file is read again. Problems with ignore files go to
   ## `warn`, as in `pushDir`.
   ##
+  ## `ignoreFilePaths` names more ignore files, as rg's `--ignore-file` does,
+  ## whatever `ignoreFiles` holds. Their patterns count from `root`, in and
+  ## out of repositories, and lose to every other ignore file; a later file
+  ## wins over an earlier one. A relative path is resolved from the current
+  ## directory. One that cannot be read, a missing one included, is reported
+  ## and left out. A named FIFO is waited on until a writer opens it, as rg
+  ## does, and nothing stops that wait.
+  ##
   ## `arena` lets a caller keep the nodes alive for longer, as a parallel
   ## walk does. Without it the stack owns an arena reference; copies retain
   ## it, and the last destruction or `closeIgnoreStack` releases it. Under
   ## a memory manager other than ORC and ARC, the stack and its copies stay
   ## on the thread that created the arena.
   result.ignoreFiles = ignoreFiles
-  result.active = ignoreFiles != {}
+  result.active = ignoreFiles != {} or ignoreFilePaths.len > 0
   result.arena = arena
   if not result.active:
     retainArena(result.arena)
@@ -993,6 +1041,29 @@ proc newIgnoreStack*(
   var problems: seq[string]
   result.nextGeneration = 1
 
+  # The named files apply to every path, so every path counts them first, in
+  # the order given. The chain starts at the last one, the strongest.
+  for path in ignoreFilePaths:
+    if path.contains('\0'):
+      problems.add "unable to read '" & path & "': the path contains a NUL byte"
+      continue
+    let loaded =
+      loadRules(path, skipSymlink = false, problems, result.cost.total, named = true)
+    if loaded.rules.isSome and loaded.rules.get.len > 0:
+      let box = allocRulesBox(result.arena)
+      box.rules = loaded.rules.get
+      box.next = result.namedRules
+      result.namedRules = box
+    result.cost.named += loaded.cost
+  if ignoreFiles == {} and result.namedRules == nil:
+    # No named file gave a rule, so the stack has nothing to match, as one
+    # with no ignore files at all.
+    reportProblems(problems, diagnostics, warn)
+    result.active = false
+    result.root = root
+    ready = true
+    return
+
   # The global file is read once here. A path counts it from where it
   # enters a repository, the only place its rules apply (see `pushDir`).
   if isGitGlobal in ignoreFiles:
@@ -1003,7 +1074,7 @@ proc newIgnoreStack*(
       loaded = loadGlobalRules(env, windows)
       problems.add loaded.diagnostics
     if loaded.rules.isSome:
-      let box = allocGlobalRules(result.arena)
+      let box = allocRulesBox(result.arena)
       box.rules = loaded.rules.get
       box.cost = loaded.cost
       box.path = loaded.path
@@ -1098,8 +1169,9 @@ proc matchRules(
 
 proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
   ## Decides a path by source strength first and depth second: `.rgignore`,
-  ## `.ignore`, `.gitignore`, `info/exclude`, then the global file. `path`
-  ## is relative to the root and may use native separators, like `pushDir`.
+  ## `.ignore`, `.gitignore`, `info/exclude`, the global file, then the
+  ## files the caller named, the last one first. `path` is relative to the
+  ## root and may use native separators, like `pushDir`.
   ## One work budget covers all the files; a path that runs out of it before
   ## a file decides it is `imUndecided`.
   if stack == nil or not stack.active:
@@ -1147,6 +1219,14 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
       )
       if verdict != imNone:
         return verdict
+
+  var box = stack.namedRules
+  while box != nil:
+    let verdict =
+      matchRules(stack, addr box.rules, PathBase(kind: bkRoot), path, view, isDir, work)
+    if verdict != imNone:
+      return verdict
+    box = box.next
 
   imNone
 
