@@ -133,6 +133,18 @@ type
     stream: bool
       ## Read with one system call at a time, so a line is searched as soon
       ## as it arrives instead of once a whole chunk has.
+    bufferSize: int
+      ## Above zero, a stream is read through a buffer of this size, as
+      ## Rust reads standard input.
+    ahead: string ## Bytes the buffer read and has not handed on
+    aheadPos: int
+    peeked: string
+      ## A stream's first bytes, read to look for a byte order mark and not
+      ## handed on yet.
+    utf16First: bool ## The first read after a stream's UTF-16 mark is to come
+    utf16Rest: int
+      ## What is left of a UTF-16 stream's first read after the buffer's
+      ## bytes were handed on alone.
 
   BufferOutcome = enum
     boFinished
@@ -351,20 +363,83 @@ proc readChunk(
       if errno != EINTR:
         raise newException(IOError, $strerror(errno))
 
+proc readBuffered(
+    source: var ChunkReader, dest: pointer, size: int, atEof: var bool
+): int =
+  ## One read of a stream, or of a file as `readChunk` reads it. With a
+  ## `bufferSize` it works as Rust's `BufReader`, which rg's standard input
+  ## goes through: bytes left in the buffer are handed on alone, and an
+  ## empty buffer is filled by one read of its size when less is asked for.
+  ## A larger request reads the stream directly.
+  atEof = false
+  if source.aheadPos < source.ahead.len:
+    result = min(size, source.ahead.len - source.aheadPos)
+    copyMem(dest, addr source.ahead[source.aheadPos], result)
+    source.aheadPos += result
+    return
+  if size >= source.bufferSize:
+    return readChunk(source, dest, size, atEof)
+  source.ahead.setLen(source.bufferSize)
+  let n = readChunk(source, addr source.ahead[0], source.bufferSize, atEof)
+  source.ahead.setLen(n)
+  result = min(size, n)
+  if result > 0:
+    copyMem(dest, addr source.ahead[0], result)
+  source.aheadPos = result
+
+proc peekBom(source: var ChunkReader) =
+  ## Reads a stream's first three bytes, or fewer at its end, and drops a
+  ## byte order mark among them, as rg does. A UTF-16 one switches the
+  ## decoding. What is left is handed on by the next read alone.
+  source.first = false
+  source.peeked.setLen(3)
+  var n = 0
+  var atEof = false
+  while n < 3:
+    let got = readBuffered(source, addr source.peeked[n], 3 - n, atEof)
+    if got == 0:
+      break
+    n += got
+  # An end seen here is not kept: the next read asks again, as rg 16 does,
+  # so a terminal takes one more end of file.
+  source.peeked.setLen(n)
+  let p = source.peeked
+  if n >= 3 and p[0] == '\xEF' and p[1] == '\xBB' and p[2] == '\xBF':
+    source.peeked.setLen(0)
+    source.bom = true
+  elif n >= 2 and
+      (p[0] == '\xFF' and p[1] == '\xFE' or p[0] == '\xFE' and p[1] == '\xFF'):
+    source.littleEndian = p[0] == '\xFF'
+    source.encoding = if source.littleEndian: encUtf16LE else: encUtf16BE
+    source.peeked = p[2 .. ^1]
+    source.bom = true
+    source.utf16First = true
+
 proc readInto(
     source: var ChunkReader, buffer: var string, size: int, atEof, nulFound: var bool
 ) =
   ## Appends one read to `buffer`, decoded to UTF-8. `nulFound` tells that the
   ## new bytes hold a NUL, which makes the chunk binary and unsearchable.
-  if source.encoding == encRaw:
+  if source.first and source.stream:
+    peekBom(source)
+  if source.stream and source.encoding == encRaw:
+    let offset = buffer.len
+    if source.peeked.len > 0:
+      # rg's first read after its byte order mark check returns the checked
+      # bytes alone, so a newline among them ends the first chunk.
+      let n = min(size, source.peeked.len)
+      buffer.add source.peeked[0 ..< n]
+      source.peeked.delete(0 ..< n)
+      atEof = false
+    else:
+      buffer.growUninit(offset + size)
+      let n = readBuffered(source, addr buffer[offset], size, atEof)
+      buffer.setLen(offset + n)
+    nulFound = indexOfByte(buffer, '\0', offset, buffer.len) >= 0
+  elif source.encoding == encRaw:
     let offset = buffer.len
     buffer.growUninit(offset + size)
-    var n = readChunk(source, addr buffer[offset], size, atEof)
-    if source.first and source.stream:
-      # As rg does, a stream is read until three bytes or its end before it
-      # is checked for a byte order mark.
-      while n < 3 and n < size and not atEof:
-        n += readChunk(source, addr buffer[offset + n], size - n, atEof)
+    let n = readChunk(source, addr buffer[offset], size, atEof)
     buffer.setLen(offset + n)
     var start = offset
     if source.first:
@@ -380,10 +455,54 @@ proc readInto(
         switchToUtf16(source, buffer, offset, littleEndian = false, atEof)
         source.bom = true
     nulFound = indexOfByte(buffer, '\0', start, buffer.len) >= 0
-  else:
+  elif not source.stream:
     source.raw.setLen(size)
     let n = readChunk(source, addr source.raw[0], size, atEof)
     source.raw.setLen(n)
+    var decoded: string
+    decodeUtf16(source.raw, source.littleEndian, atEof, source.decoder, decoded)
+    nulFound = indexOfByte(decoded, '\0', 0, decoded.len) >= 0
+    buffer.add decoded
+  else:
+    # rg decodes UTF-16 from reads of its own, which are not followed here:
+    # a UTF-16 stream reads `size` raw bytes at a time, as sb did before.
+    # The first read counts the mark and starts with the bytes the mark
+    # check took, so it ends where one read of `size` from the start would,
+    # unless a full buffer splits it as below.
+    let first = source.utf16First
+    source.utf16First = false
+    var want = max(
+      if first:
+        size - 2
+      else:
+        size,
+      source.peeked.len,
+    )
+    if source.utf16Rest > 0:
+      want = source.utf16Rest
+      source.utf16Rest = 0
+    source.raw.setLen(want)
+    var have = source.peeked.len
+    if have > 0:
+      copyMem(addr source.raw[0], addr source.peeked[0], have)
+      source.peeked.setLen(0)
+    let taken = min(want - have, source.ahead.len - source.aheadPos)
+    if taken > 0:
+      copyMem(addr source.raw[have], addr source.ahead[source.aheadPos], taken)
+      source.aheadPos += taken
+      have += taken
+    # A full buffer stands for the start of a longer read, which the next
+    # call goes on with; one that came back short ended where that read
+    # would have. The buffer's bytes are handed on as a read of their own,
+    # so lines that have arrived are searched without waiting for the rest,
+    # and a newline among them ends the first chunk for the NUL rule, as
+    # rg 16 ends it on standard input.
+    if first and taken > 0 and have < want and source.ahead.len == source.bufferSize:
+      source.utf16Rest = want - have
+    elif have < want and taken == 0:
+      have += readChunk(source, addr source.raw[have], want - have, atEof)
+    atEof = have == 0
+    source.raw.setLen(have)
     var decoded: string
     decodeUtf16(source.raw, source.littleEndian, atEof, source.decoder, decoded)
     nulFound = indexOfByte(decoded, '\0', 0, decoded.len) >= 0
@@ -734,30 +853,48 @@ proc searchOpened(
     flush: HitFlusher,
     flushAt, flushBytes: int,
     stream = false,
+    bufferSize = 0,
 ): SearchStatus =
   ## Reads and searches an open file in chunks, or a `stream` one read at a
   ## time. Windows reads a file through `file`; a stream, and every file on
-  ## POSIX, is read through `fd`.
+  ## POSIX, is read through `fd`. A positive `bufferSize` reads a stream
+  ## through a buffer of that size.
+  ##
+  ## A stream is read as rg fills its line buffer: each read asks for the
+  ## room left in a buffer of `capacity` bytes, the carried tail included,
+  ## and a full buffer without a newline grows to three times its size. The
+  ## capacity is kept from one chunk to the next.
   let baseChunkSize =
     when defined(shirabeTestHooks):
       (if testChunkSize > 0: testChunkSize else: defaultChunkSize)
     else:
       defaultChunkSize
 
-  var source =
-    ChunkReader(file: file, fd: fd, encoding: encRaw, first: true, stream: stream)
+  var source = ChunkReader(
+    file: file,
+    fd: fd,
+    encoding: encRaw,
+    first: true,
+    stream: stream,
+    bufferSize: bufferSize,
+  )
+  # One buffer serves every chunk, so a capacity grown by a long line is not
+  # allocated again for each later chunk.
+  var bytes = ""
   var carry = ""
   var lineBase = 1
   var atEof = false
   var streamPos = 0
+  var capacity = baseChunkSize
   # A line's terminator is not part of the limit, and under `crlf` its `\r`
   # is not either.
   let lineSlack = if searcher.crlf: 2 else: 1
   while not atEof:
     if stop != nil and stop[].load():
       return ssStopped
-    var bytes = move(carry)
-    carry = ""
+    bytes.setLen(carry.len)
+    if carry.len > 0:
+      copyMem(addr bytes[0], addr carry[0], carry.len)
     let chunkStart = streamPos
     var readSize = baseChunkSize
     var searchLen = 0
@@ -769,7 +906,17 @@ proc searchOpened(
         reportLongLine(path, diagnostics)
         return ssDone
       var nulFound = false
-      let request = min(readSize, room)
+      # A UTF-16 stream keeps the doubling reads below.
+      let lineBuffer = stream and source.encoding == encRaw
+      if lineBuffer and bytes.len >= capacity and capacity <= high(int) div 3:
+        capacity *= 3
+      let request = min(
+        if lineBuffer:
+          capacity - bytes.len
+        else:
+          readSize,
+        room,
+      )
       when defined(shirabeTestHooks):
         if testRecordReads and testReadCount < testReadSizes.len:
           testReadSizes[testReadCount] = request
@@ -810,17 +957,25 @@ proc searchOpened(
       if firstNl >= 0:
         searchLen = rfind(bytes, '\n') + 1
         break
-      # A stream may return less than it was asked for, so its read grows
-      # only once a line has outgrown it.
-      if (not stream or bytes.len >= readSize) and readSize <= high(int) div 2:
+      # A file's read doubles until the line ends. A UTF-16 stream may return
+      # less than it was asked for, so its read grows only once a line has
+      # outgrown it. Other streams grow the line buffer above.
+      let grows = not stream or source.encoding != encRaw and bytes.len >= readSize
+      if grows and readSize <= high(int) div 2:
         readSize *= 2
     var nextLine = lineBase
     streamPos = chunkStart + searchLen
     # The matcher may only see complete lines: it would read the carried tail
     # as a line that ends with the buffer, find a match there, and the same
     # line would be searched again in the next chunk.
-    if not atEof and searchLen < bytes.len:
-      carry = bytes[searchLen .. ^1]
+    let tail =
+      if atEof:
+        0
+      else:
+        bytes.len - searchLen
+    carry.setLen(tail)
+    if tail > 0:
+      copyMem(addr carry[0], addr bytes[searchLen], tail)
     bytes.setLen(searchLen)
     if searchLen > 0:
       case searchBuffer(
@@ -1043,6 +1198,7 @@ proc searchStream*(
     flush: HitFlusher = nil,
     flushAt = 0,
     flushBytes = 0,
+    bufferSize = 0,
 ): SearchStatus =
   ## Searches what is left to read of `file`, such as standard input, and
   ## leaves it open. `path` is what each hit and each diagnostic names.
@@ -1050,6 +1206,21 @@ proc searchStream*(
   ## The file's descriptor is read directly, one system call at a time, so a
   ## line from a pipe is searched as soon as it arrives. Bytes that Nim's
   ## buffered calls already took from `file` are not seen.
+  ##
+  ## The reads follow rg's, since each read that brings a newline ends a
+  ## chunk for the NUL rule and so decides which lines print before a NUL.
+  ## The first three bytes are read alone to look for a byte order mark and
+  ## handed on as a read of their own. Then each read asks for the room left
+  ## in a 64 KiB buffer that holds the carried tail of the last chunk, and
+  ## the buffer grows to three times its size when a line fills it. A
+  ## positive `bufferSize` puts a buffer of that size in front of `file`, as
+  ## Rust's standard input has one of 8 KiB: it hands on what it holds
+  ## alone, and fills itself with one read when less than its size is asked
+  ## for. A UTF-16 stream skips the line buffer and does not follow rg's
+  ## reads: it reads 64 KiB of raw bytes at a time, doubling for a long
+  ## line, as files do. The first of them counts the two mark bytes, and
+  ## with `bufferSize` what the buffer holds is handed on as a read of its
+  ## own before the rest, so it ends the first chunk.
   ##
   ## The rest works as in `searchFile`.
   resetFileState(searcher)
@@ -1072,4 +1243,5 @@ proc searchStream*(
     flushAt,
     flushBytes,
     stream = true,
+    bufferSize = bufferSize,
   )

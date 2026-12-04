@@ -407,7 +407,7 @@ when defined(posix):
       check searched.output.len == 0
       check searched.error.len == 0
 
-    test "a FIFO as PATH is read as standard input is":
+    test "a FIFO as PATH is read as a stream":
       # Checked with rg 16.0.0, which reads a FIFO in chunks instead of
       # mapping it, so a NUL past its first 64 KiB still ends it.
       let fixture = newFixture()
@@ -427,6 +427,25 @@ when defined(posix):
       check res.output ==
         "1:hit 1\nbinary file matches (found \"\\0\" byte around offset 100006)\n"
       check res.error.len == 0
+
+    test "a FIFO's first three bytes are a read of their own":
+      # Checked with rg 16.0.0, which reads three bytes of a FIFO to look for
+      # a byte order mark and hands them on alone.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let source =
+        fixture.file("in.dat", "x\n" & ("a".repeat(99) & "\n").repeat(50) & "\0\nx\n")
+      let fifo = fixture.fifo("pipe")
+      let writer = startProcess(
+        "/bin/sh", args = ["-c", "cat \"$1\" > \"$2\"", "sh", source, fifo]
+      )
+      defer:
+        writer.close()
+      let res = capture(fixture, ["-n", "x", fifo])
+      check writer.waitForExit() == 0
+      check res.output ==
+        "1:x\nbinary file matches (found \"\\0\" byte around offset 5002)\n"
 
   suite "cli standard input":
     # Checked with rg 16.0.0.
@@ -524,6 +543,160 @@ when defined(posix):
         inFile.close()
       check capture(fixture, ["-n", "hit", "-"], inFile).output ==
         "1:hit 1\nbinary file matches (found \"\\0\" byte around offset 100006)\n"
+
+    test "standard input keeps the lines of its first 8 KiB before a NUL chunk":
+      # Checked with rg 16.0.0, whose first read of standard input is 8 KiB:
+      # the lines before 8192 print and the NUL at 9200 ends the input with a
+      # note. As PATH, the same file is binary from the start.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      var data = ""
+      var expected = ""
+      for i in 0 ..< 92:
+        if i mod 10 == 0:
+          data.add "hit" & "a".repeat(96) & "\n"
+          if data.len <= 8192:
+            expected.add $(i + 1) & ":hit" & "a".repeat(96) & "\n"
+        else:
+          data.add "a".repeat(99) & "\n"
+      let input = fixture.file("in.dat", data & "\0\nhit\n")
+      let note = "binary file matches (found \"\\0\" byte around offset 9200)\n"
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      let res = capture(fixture, ["-n", "hit", "-"], inFile)
+      check res.code == QuitSuccess
+      check res.output == expected & note
+      check res.error.len == 0
+      check expected.count('\n') == 9
+      check capture(fixture, ["-n", "hit", input]).output == note
+
+    test "standard input reads a long first line on into 64 KiB":
+      # Checked with rg 16.0.0: the first read finds no newline in its 8 KiB,
+      # so the next one asks for the rest of the 64 KiB buffer (57344 bytes).
+      # The first chunk ends before the hit at 69000, which shares the NUL's
+      # chunk and is not printed.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      var data = "a".repeat(9999) & "\n"
+      while data.len < 69000:
+        data.add "a".repeat(99) & "\n"
+      data.add "hit" & "a".repeat(96) & "\n"
+      while data.len < 74500:
+        data.add "a".repeat(99) & "\n"
+      let input = fixture.file("in.dat", data & "\0\nhit\n")
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        "binary file matches (found \"\\0\" byte around offset 74500)\n"
+
+    test "standard input counts the carried line against the 64 KiB buffer":
+      # Checked with rg 16.0.0: the first 8 KiB end 92 bytes into a line, so
+      # the second read asks for 65536 - 92 bytes and its chunk ends at
+      # 73600, before the line with the NUL. A full 64 KiB read would reach
+      # the NUL and hide the hit on line 700.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      var data = ""
+      for i in 1 .. 736:
+        if i == 1 or i == 700:
+          data.add "hit" & "a".repeat(96) & "\n"
+        else:
+          data.add "a".repeat(99) & "\n"
+      let input = fixture.file("in.dat", data & "a".repeat(50) & "\0\nhit\n")
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      let hitLine = "hit" & "a".repeat(96) & "\n"
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        "1:" & hitLine & "700:" & hitLine &
+        "binary file matches (found \"\\0\" byte around offset 73650)\n"
+
+    test "standard input's first three bytes are a read of their own":
+      # Checked with rg 16.0.0: it reads three bytes to look for a byte order
+      # mark and hands them on alone, so the newline among them ends the
+      # first chunk and line 1 prints before the NUL's chunk.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let input =
+        fixture.file("in.dat", "x\n" & ("a".repeat(99) & "\n").repeat(50) & "\0\nx\n")
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "x", "-"], inFile).output ==
+        "1:x\nbinary file matches (found \"\\0\" byte around offset 5002)\n"
+
+    test "standard input goes through an 8 KiB buffer":
+      # Checked with rg 16.0.0: once the carried line passes 57344 bytes,
+      # the room left asks for less than 8 KiB, so the buffer reads 8 KiB and
+      # hands on only the room. The next read takes the rest of those 8 KiB
+      # alone, which ends the chunk at 78001, before the NUL at 80000.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      var data = ""
+      for stop in [9, 6000, 10000, 76999]:
+        data.add "a".repeat(stop - data.len) & "\n"
+      data.add "hit\n"
+      data.add "a".repeat(78000 - data.len) & "\n"
+      data.add "a".repeat(80000 - data.len) & "\0\nhit\n"
+      let input = fixture.file("in.dat", data)
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        "5:hit\nbinary file matches (found \"\\0\" byte around offset 80000)\n"
+
+    test "UTF-16 standard input reads 64 KiB of raw bytes first":
+      # Checked with rg 16.0.0: the NUL sits at raw byte 66002, past the
+      # first 64 KiB read, so every hit before it prints. rg's own UTF-16
+      # reads are not followed, but this file splits the same way.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      var text = ""
+      var expected = ""
+      for i in 0 ..< 330:
+        let line = (if i mod 30 == 0: "hit" else: "aaa") & "a".repeat(96)
+        text.add line & "\n"
+        if i mod 30 == 0:
+          expected.add $(i + 1) & ":" & line & "\n"
+      text.add "\0\nhit\n"
+      var data = "\xFF\xFE"
+      for c in text:
+        data.add c
+        data.add '\0'
+      let input = fixture.file("in.dat", data)
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        expected & "binary file matches (found \"\\0\" byte around offset 33000)\n"
+
+    test "UTF-16 standard input ends its first chunk at the 8 KiB buffer":
+      # Checked with rg 16.0.0: the NUL sits at raw byte 19810, past the
+      # 8 KiB buffer, so the hit in the buffer prints before the note.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let text =
+        "hit\n" & ("a".repeat(99) & "\n").repeat(99) & "\0\n" &
+        ("a".repeat(99) & "\n").repeat(300) & "hit\n"
+      var data = "\xFF\xFE"
+      for c in text:
+        data.add c
+        data.add '\0'
+      let input = fixture.file("in.dat", data)
+      var inFile = open(input)
+      defer:
+        inFile.close()
+      check capture(fixture, ["-n", "hit", "-"], inFile).output ==
+        "1:hit\nbinary file matches (found \"\\0\" byte around offset 9904)\n"
 
     test "without standard input - is a path":
       let fixture = newFixture()

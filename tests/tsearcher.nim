@@ -410,6 +410,30 @@ suite "binary":
     check outcome.status == ssDone
     check rows(outcome.hits) == @[(2, 0, "bar")]
 
+  test "bufferSize ends a stream's first chunk early":
+    # Each read of a stream is a chunk for the NUL rule, so a hit before the
+    # first read's end stands when a later chunk holds the NUL.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let input = fixture.file(
+      "late.dat", "hit\n" & ("x".repeat(99) & "\n").repeat(90) & "\0\nhit\n"
+    )
+    for (bufferSize, expected) in [(0, 0), (8192, 1)]:
+      var file = open(input)
+      defer:
+        file.close()
+      var searcher = newSearcher(defaultSearchOptions("hit"))
+      var hits: seq[Hit]
+      var diagnostics: seq[string]
+      check searchStream(
+        searcher, file, "<stdin>", hits, diagnostics, bufferSize = bufferSize
+      ) == ssDone
+      check searcher.binaryStopped
+      check searcher.binaryOffset == 9004
+      check hits.len == expected
+      check diagnostics.len == 0
+
   test "a stop at a NUL chunk is reported with its offset":
     let fixture = newFixture()
     defer:
@@ -987,7 +1011,11 @@ when defined(posix):
     doAssert close(job.fd) == 0
 
   proc searchPipe(
-      pieces: seq[string], pause: int, closeAfter = 0, stopAtFirst = false
+      pieces: seq[string],
+      pause: int,
+      closeAfter = 0,
+      stopAtFirst = false,
+      bufferSize = 0,
   ): tuple[status: SearchStatus, hits: seq[Hit], bom: bool, elapsed: Duration] =
     ## Searches a pipe for "hit" while a thread writes `pieces` into it,
     ## `pause` milliseconds apart, and closes it `closeAfter` milliseconds
@@ -1016,7 +1044,14 @@ when defined(posix):
     var diagnostics: seq[string]
     let start = getMonoTime()
     result.status = searchStream(
-      searcher, reader, "<stdin>", hits, diagnostics, flush = flush, flushAt = 1
+      searcher,
+      reader,
+      "<stdin>",
+      hits,
+      diagnostics,
+      flush = flush,
+      flushAt = 1,
+      bufferSize = bufferSize,
     )
     result.elapsed = getMonoTime() - start
     found.add hits
@@ -1034,6 +1069,23 @@ when defined(posix):
       check res.elapsed < initDuration(milliseconds = 1000)
       check res.hits.len == 1
       check res.hits[0].line == 2
+      check res.hits[0].text == "hit"
+
+    test "a UTF-16 line that fills the buffer is searched before more comes":
+      # The 8 KiB buffer comes back full, so the first read would go on to
+      # 64 KiB; the buffer's lines are searched before that read waits.
+      var data = "\xFF\xFE"
+      for c in "hit\n":
+        data.add c
+        data.add '\0'
+      while data.len < 8192:
+        data.add "a\0"
+      let res = searchPipe(
+        @[data], pause = 0, closeAfter = 2000, stopAtFirst = true, bufferSize = 8192
+      )
+      check res.status == ssStopped
+      check res.elapsed < initDuration(milliseconds = 1000)
+      check res.hits.len == 1
       check res.hits[0].text == "hit"
 
     test "a line cut across reads is searched whole":
@@ -1058,8 +1110,10 @@ when defined(posix):
 
     test "a stream line grows the read past its first chunk":
       when defined(shirabeTestHooks):
-        # With four-byte reads, the first full read leaves the line open, so
-        # the stream doubles the read instead of asking for four bytes again.
+        # With a four-byte buffer, the first read hands on the three bytes of
+        # the byte order mark check and the next asks for the one byte left.
+        # The full buffer leaves the line open, so it grows to 12 and the
+        # next read asks for the 8 bytes left instead of four again.
         let previous = testChunkSize
         testChunkSize = 4
         testReadCount = 0
@@ -1071,9 +1125,10 @@ when defined(posix):
         check res.status == ssDone
         check res.hits.len == 1
         check res.hits[0].text == "xxxxxxxxhit"
-        check testReadCount >= 2
+        check testReadCount >= 3
         check testReadSizes[0] == 4
-        check testReadSizes[1] > testReadSizes[0]
+        check testReadSizes[1] == 1
+        check testReadSizes[2] == 8
       else:
         skip()
 
