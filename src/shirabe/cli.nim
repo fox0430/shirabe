@@ -23,6 +23,10 @@ const
 
   maxAutoThreads* = 12 ## The most threads `-j 0` picks, the same limit as rg's.
 
+  stdinBufferSize = 8 * 1024
+    ## The buffer Rust puts in front of standard input, which rg reads
+    ## through.
+
   usageText* = """Usage: sb --files [OPTIONS] [PATH]
        sb [OPTIONS] PATTERN [PATH]
 
@@ -480,8 +484,9 @@ proc searchOneFile(
   # rg maps a regular file into memory unless it starts with a byte order
   # mark, and then looks for a NUL only in its first 64 KiB. Other files it
   # reads in chunks and checks each of them. On macOS it never maps a file.
-  # A FIFO, a device or a socket named as PATH is read as standard input is,
-  # so a line is searched as soon as it arrives.
+  # A FIFO, a device or a socket named as PATH is read as a stream, one read
+  # at a time, so a line is searched as soon as it arrives. Unlike standard
+  # input, it is read without an 8 KiB buffer in front.
   var regular = false
   var special = false
   if input == nil:
@@ -527,6 +532,10 @@ proc searchOneFile(
   # One hit at a time, so a line from a chunk before the first NUL is
   # already printed when the file turns out to be binary.
   if input != nil:
+    # rg reads standard input through an 8 KiB buffer, so its first chunk
+    # ends in the first 8 KiB when they hold a newline: a line printed from
+    # it stays printed when a later chunk holds a NUL. A FIFO given as PATH
+    # is read without that buffer.
     discard searchStream(
       searcher,
       input,
@@ -537,6 +546,7 @@ proc searchOneFile(
       allowBinary = true,
       flush = flush,
       flushAt = 1,
+      bufferSize = stdinBufferSize,
     )
   elif special:
     var file: File
