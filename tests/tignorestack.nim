@@ -1202,6 +1202,176 @@ suite "input limits":
     else:
       skip()
 
+  test "an ignore file of comments fits whatever room the path has left":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # The comments alone are more bytes than the whole limit, but a file
+      # with no rules counts for nothing.
+      discard fixture.file(".ignore", "*.log\n")
+      discard fixture.file("sub/.ignore", "# note\n".repeat(20_000))
+      discard fixture.file("sub/deep/.ignore", "*.json\n")
+      discard fixture.file("sub/a.log")
+      discard fixture.file("sub/deep/c.json")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      stack.pushDir("sub", diagnostics)
+      stack.pushDir("sub/deep", diagnostics)
+      check diagnostics.len == 0
+      check stack.match("sub/a.log", false) == imIgnored
+      check stack.match("sub/deep/c.json", false) == imIgnored
+    else:
+      skip()
+
+  test "only an ignore file's rule lines count against the path":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # The comments are more bytes than the whole limit; the one rule beside
+      # them is all the file counts, so its rules are kept.
+      discard fixture.file(".ignore", "# note\n".repeat(20_000) & "*.tmp\n")
+      discard fixture.file("a.tmp")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("a.tmp", false) == imIgnored
+    else:
+      skip()
+
+  test "a rule line's trailing spaces do not count against the path":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # The parser drops the spaces, so the line counts only its pattern.
+      discard fixture.file(".ignore", "*.o" & " ".repeat(200_000) & "\n")
+      discard fixture.file("a.o")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 0
+      check stack.match("a.o", false) == imIgnored
+    else:
+      skip()
+
+  test "an ignore file dropped for the path's limit says only that":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # The nested file's rules overrun the room left. Its too-long line is
+      # not reported on its own, since the whole file is dropped.
+      discard fixture.file(".ignore", "z\n".repeat(30_000))
+      discard fixture.file(
+        "sub/.ignore", "x".repeat(5000) & "\n" & "z\n".repeat(30_000) & "*.tmp\n"
+      )
+      discard fixture.file("sub/b.tmp")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      stack.pushDir("sub", diagnostics)
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+      check stack.match("sub/b.tmp", false) == imNone
+    else:
+      skip()
+
+  test "an ignore file over the size limit says so when the path has less room":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      # The path has far less than 8 MiB left; the file is too large for any
+      # path, and the message says that rather than blaming the path.
+      discard fixture.file(".ignore", "*.log\n" & "#".repeat(8 * 1024 * 1024))
+      discard fixture.file("a.log")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+      )
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "ignore file too large" in diagnostics[0]
+        check "over 8 MiB" in diagnostics[0]
+        check "for one path" notin diagnostics[0]
+      check stack.match("a.log", false) == imNone
+    else:
+      skip()
+
   test "ignore files over the path's rule limit only drop their rules":
     when defined(shirabeTestHooks):
       let fixture = newFixture()

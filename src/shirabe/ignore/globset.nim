@@ -32,15 +32,34 @@ proc parseIgnoreRules*(content: string): IgnoreRules =
   IgnoreRules(patterns: parseIgnoreFile(content))
 
 proc parseIgnoreRulesAtMost*(
+    content: string,
+    limit: int,
+    maxLineBytes: int,
+    tooLongLines: var int,
+    maxRuleBytes: int,
+    ruleBytes: var int,
+): Option[IgnoreRules] =
+  ## Parses an ignore file unless it holds more than `limit` rules or its
+  ## rule lines come to more than `maxRuleBytes`, summed in `ruleBytes`, as
+  ## `parseIgnoreFileAtMost` counts them. Lines longer than `maxLineBytes`
+  ## are skipped and counted in `tooLongLines`.
+  var rules: IgnoreRules
+  if parseIgnoreFileAtMost(
+    content, limit, rules.patterns, maxLineBytes, tooLongLines, maxRuleBytes, ruleBytes
+  ):
+    some(rules)
+  else:
+    none(IgnoreRules)
+
+proc parseIgnoreRulesAtMost*(
     content: string, limit: int, maxLineBytes: int, tooLongLines: var int
 ): Option[IgnoreRules] =
   ## Parses an ignore file unless it holds more than `limit` rules. Lines
   ## longer than `maxLineBytes` are skipped and counted in `tooLongLines`.
-  var rules: IgnoreRules
-  if parseIgnoreFileAtMost(content, limit, rules.patterns, maxLineBytes, tooLongLines):
-    some(rules)
-  else:
-    none(IgnoreRules)
+  var ruleBytes = 0
+  parseIgnoreRulesAtMost(
+    content, limit, maxLineBytes, tooLongLines, high(int), ruleBytes
+  )
 
 proc parseIgnoreRulesAtMost*(content: string, limit: int): Option[IgnoreRules] =
   ## Parses an ignore file unless it holds more than `limit` rules.

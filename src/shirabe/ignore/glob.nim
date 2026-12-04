@@ -872,15 +872,20 @@ proc parseIgnoreFileAtMost*(
     patterns: var seq[IgnorePattern],
     maxLineBytes: int,
     tooLongLines: var int,
+    maxRuleBytes: int,
+    ruleBytes: var int,
 ): bool =
   ## Parses the bytes of an ignore file into an empty `patterns`. A UTF-8 BOM
   ## at the very start is skipped, and bytes that are not valid UTF-8 are
   ## kept as they are. Returns false, with the parse stopped, once the file
-  ## holds more than `limit` patterns. A line longer than `maxLineBytes`,
-  ## counted up to a NUL and without a trailing CR or the trailing spaces the
-  ## parser drops, is skipped and counted in `tooLongLines`. A comment is
-  ## never counted as too long.
+  ## holds more than `limit` patterns, or once the lines that make them come
+  ## to more than `maxRuleBytes`. Those bytes are summed in `ruleBytes`, each
+  ## line counted as the line cap counts it, with its newline; blank lines,
+  ## comments and skipped lines count for nothing. A line longer than `maxLineBytes`, counted up to a NUL and
+  ## without a trailing CR or the trailing spaces the parser drops, is skipped
+  ## and counted in `tooLongLines`. A comment is never counted as too long.
   tooLongLines = 0
+  ruleBytes = 0
   var start = 0
   if content.len >= 3 and content[0] == '\xEF' and content[1] == '\xBB' and
       content[2] == '\xBF':
@@ -906,7 +911,8 @@ proc parseIgnoreFileAtMost*(
     else:
       let parsed = parseIgnoreLine(content[i ..< lineEnd])
       if parsed.isSome:
-        if patterns.len >= limit:
+        ruleBytes += cappedBytes(content, i, lineLen) + ord(lineEnd < content.len)
+        if patterns.len >= limit or ruleBytes > maxRuleBytes:
           return false
         patterns.add parsed.get
     i = lineEnd + 1
@@ -917,8 +923,10 @@ proc parseIgnoreFileAtMost*(
 ): bool =
   ## Parses the bytes of an ignore file into an empty `patterns`, as the
   ## line-limited overload does without a line limit.
-  var tooLongLines = 0
-  parseIgnoreFileAtMost(content, limit, patterns, high(int), tooLongLines)
+  var tooLongLines, ruleBytes = 0
+  parseIgnoreFileAtMost(
+    content, limit, patterns, high(int), tooLongLines, high(int), ruleBytes
+  )
 
 proc parseIgnoreFile*(content: string): seq[IgnorePattern] =
   ## Parses the bytes of an ignore file, as `parseIgnoreFileAtMost` does

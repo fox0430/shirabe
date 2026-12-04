@@ -540,17 +540,13 @@ proc readTextFile(
     diagnostics: var seq[string],
     what = "file",
     noFollow = false,
-    maxBytes = maxIgnoreFileBytes,
-    overLimit = "",
     named = false,
 ): Option[string] =
-  ## Reads at most `maxBytes` of a regular file. Anything else at the path,
+  ## Reads a regular file of at most `maxIgnoreFileBytes`. Anything else at the path,
   ## and with `noFollow` a link, is skipped silently, unless the caller
   ## `named` the file: then nothing there or a directory is reported as
   ## unreadable too, and a FIFO or a device is read as well. A file that
-  ## holds more than `maxBytes` is skipped with `overLimit`, or with a
-  ## message of its own when that is empty. The read stops at the limit, so a caller that
-  ## has little room left does not read a whole file to learn it does not fit.
+  ## holds more is skipped and reported.
   var file: File
   var error: OSErrorCode
   case openRegularFile(path, noFollow, file, error, special = named)
@@ -583,12 +579,9 @@ proc readTextFile(
     close(file)
   var content: string
   try:
-    if not readAllAtMost(file, maxBytes, content):
-      if overLimit.len > 0:
-        diagnostics.add overLimit
-      else:
-        diagnostics.add what & " too large: '" & path & "' (over " & bytesText(maxBytes) &
-          "); skipped"
+    if not readAllAtMost(file, maxIgnoreFileBytes, content):
+      diagnostics.add what & " too large: '" & path & "' (over " &
+        bytesText(maxIgnoreFileBytes) & "); skipped"
       return none(string)
   except IOError as error:
     diagnostics.add "unable to read '" & path & "': " & error.msg
@@ -597,7 +590,9 @@ proc readTextFile(
 
 const
   maxPathIgnoreBytes = 64 * 1024 * 1024
-    ## Most bytes of ignore files whose rules one path may have in effect.
+    ## Most bytes of rule lines one path may have in effect, as
+    ## `parseIgnoreFileAtMost` counts them; blank lines and comments do not
+    ## count.
     ## The limits belong to a path, not to a walk, so every walker applies
     ## the same rules to the same path.
   maxPathIgnoreRules = 1_000_000
@@ -664,41 +659,40 @@ proc loadRules(
 ): LoadedRules =
   ## Reads and parses an ignore file, charging it to `used`, the rules
   ## already in effect along the path. A file that would take the path past
-  ## its limits is dropped like an unreadable one. A file with no rules
-  ## counts for nothing; it holds nothing that applies. `named` is passed on
-  ## to `readTextFile`.
-  let budget = max(0, ignoreBytesLimit() - used.bytes)
+  ## its limits is dropped like an unreadable one. Only the lines that make
+  ## rules count against the path: blank lines and comments hold nothing
+  ## that applies, so a file of them alone counts for nothing. The file is
+  ## read up to the size limit of any one file, but the parse stops as soon
+  ## as its rules overrun the rule count or bytes the path has left, so a
+  ## path with no such room does not build rules only to drop them. The
+  ## wildcard pattern limit is checked only once the rules are built.
+  ## `named` is passed on to `readTextFile`.
   let content = readTextFile(
-    path,
-    diagnostics,
-    what = "ignore file",
-    noFollow = skipSymlink,
-    maxBytes = min(maxIgnoreFileBytes, budget),
-    overLimit = (if budget < maxIgnoreFileBytes: limitMessage(path)
-    else: ""),
-    named = named,
+    path, diagnostics, what = "ignore file", noFollow = skipSymlink, named = named
   )
   if content.isNone:
     return
-  let room = max(0, ignoreRulesLimit() - used.rules)
-  var tooLongLines = 0
-  let rules =
-    parseIgnoreRulesAtMost(content.get, room, maxIgnoreLineBytes, tooLongLines)
-  if tooLongLines > 0:
-    diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
-      path & "'; " & $tooLongLines & " line(s) skipped"
+  var tooLongLines, ruleBytes = 0
+  let rules = parseIgnoreRulesAtMost(
+    content.get,
+    max(0, ignoreRulesLimit() - used.rules),
+    maxIgnoreLineBytes,
+    tooLongLines,
+    max(0, ignoreBytesLimit() - used.bytes),
+    ruleBytes,
+  )
   if rules.isNone:
     diagnostics.add limitMessage(path)
     return
-  if rules.get.len == 0:
-    result.rules = rules
-    return
-  let cost = RuleCost(
-    bytes: content.get.len, rules: rules.get.len, matcher: rules.get.matcherBytes
-  )
+  let cost =
+    RuleCost(bytes: ruleBytes, rules: rules.get.len, matcher: rules.get.matcherBytes)
   if overLimit(used + cost):
     diagnostics.add limitMessage(path)
     return
+  # Only for a file that is kept: when it is dropped, its lines all go.
+  if tooLongLines > 0:
+    diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
+      path & "'; " & $tooLongLines & " line(s) skipped"
   result.cost = cost
   result.rules = rules
 
@@ -858,10 +852,11 @@ proc pushDir*(
   ## With `skipEmpty`, a directory that adds no rules of its own is not
   ## recorded, so a caller that never pops it keeps only the levels that
   ## matter. An ignore file or git file that cannot be read, is over 8 MiB,
-  ## or would take the rules in effect on the path past 64 MiB, a million
-  ## rules or 16 KiB of wildcard patterns only drops its rules; the message
-  ## goes to `warn`, or to `diagnostics` without one. `present` holds the names the directory's
-  ## listing showed; the others are not looked for.
+  ## or would take the rules in effect on the path past 64 MiB of rule
+  ## lines, a million rules or 16 KiB of wildcard patterns only drops its
+  ## rules; the message goes to `warn`, or to `diagnostics` without one.
+  ## `present` holds the names the directory's listing showed; the others
+  ## are not looked for.
   if not stack.active:
     return
   let relSlash = slashForm(rel)
