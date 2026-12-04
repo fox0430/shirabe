@@ -1,7 +1,7 @@
 ## Exercises `import shirabe` the way the usage examples do, so the facade
 ## stays usable and the handle types remain nameable.
 
-import std/[algorithm, os, unittest]
+import std/[algorithm, os, strutils, unittest]
 import shirabe
 import support/[fixture, modulesurface, processenv, publicsurface]
 
@@ -154,6 +154,44 @@ suite "facade":
     check hit.textStart == 1
     check hit.truncated
     check hit.ending == leCrLf
+
+  test "honors named ignore files on every thread and warns of a missing one":
+    let fixture = newFixture()
+    let side = newFixture()
+    try:
+      discard fixture.file("a.txt", "alpha\n")
+      discard fixture.file("b.log", "alpha\n")
+      discard fixture.file("sub/c.log", "alpha\n")
+      let named = side.file("named-ignore", "*.log\n")
+      let missing = side.path("missing-ignore")
+      let pool: Pool = newPool(3)
+      for sorted in [false, true]:
+        checkpoint "sorted: " & $sorted
+        var opts = defaultWalkOptions()
+        opts.sorted = sorted
+        opts.ignoreFilePaths = @[missing, named]
+        block:
+          var run = startFiles(pool, fixture.root, opts, 0)
+          check takeAll(run) == @[nativePath("a.txt")]
+          check run.state() == rsDone
+          check run.diagnostics().len == 0
+          let warnings = run.warnings()
+          check warnings.len == 1
+          if warnings.len == 1:
+            check warnings[0].startsWith("unable to read '" & missing & "'")
+          check run.settle(1_000)
+        block:
+          var run =
+            startSearch(pool, fixture.root, opts, SearchOptions(pattern: "alpha"))
+          let hits = takeAll(run)
+          check hits.len == 1
+          if hits.len == 1:
+            check hits[0].path == nativePath("a.txt")
+          check run.warnings().len == 1
+          check run.settle(1_000)
+    finally:
+      fixture.remove()
+      side.remove()
 
   test "raises GlobError from the facade":
     let pool: Pool = newPool(1)

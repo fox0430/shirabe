@@ -11,6 +11,7 @@ Oniguruma-compatible regex engine, so no external tools are needed.
 
 - `.gitignore`, `.git/info/exclude`, the global git ignore file, `.ignore` and
   `.rgignore`; the git ones apply only inside a git repository
+- Ignore files the caller names, as rg's and fd's `--ignore-file` take them
 - The global ignore file is found as git finds it, from `core.excludesFile` in
   the system and global git config, honoring `GIT_CONFIG_SYSTEM`,
   `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_GLOBAL`; includes and the repository's
@@ -40,6 +41,10 @@ the config files left unread (see Features) and the glob limits (see Options):
   such limit. A path whose matching runs out of its work budget is treated as
   matching no ignore rule, so a directory a rule such as `node_modules/` would
   prune may be walked. The first such path of a walk is reported.
+- The patterns of `ignoreFilePaths` (the CLI's `--ignore-file`) count from the
+  root; rg and fd count them from the process's current directory. The two
+  agree when no `PATH` is given or it is `.`, and on patterns with no `/`
+  other than a trailing one, such as `*.log` or `node_modules/`.
 - A relative `core.excludesFile`, `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_GLOBAL` is
   resolved from the process's current directory; git resolves it from the top
   of its working tree. rg resolves `core.excludesFile` as shirabe does.
@@ -199,6 +204,7 @@ unassigned `result`, an array element) honors no ignore file.
 | `ignoreFiles` | `allIgnoreSources` | Ignore files to honor: a set of `isGit`, `isGitExclude`, `isGitGlobal` and `isDotIgnore` |
 | `sorted` | `false` | Walk in the order of rg's `--sort path`, on one thread |
 | `globs` | `@[]` | Paths to include, or with a leading `!` exclude, as rg's `--glob` takes them |
+| `ignoreFilePaths` | `@[]` | More gitignore files to honor, as rg's and fd's `--ignore-file` take them |
 
 `globs` are gitignore patterns matched against the path relative to the root;
 the last match decides, ahead of the ignore files and the hidden flag. Once any
@@ -213,6 +219,16 @@ patterns are refused too. A path whose glob matching runs out of its work
 budget is left to the ignore files and the hidden flag. A glob rg would refuse
 (an unclosed `[` or `{`, a reversed range, invalid UTF-8) makes `startFiles`
 and `startSearch` raise `GlobError` before any work starts.
+
+`ignoreFilePaths` apply whatever `ignoreFiles` holds, in and out of
+repositories, and their patterns count from the root. Every other ignore file
+wins over them, and a later one wins over an earlier one; `globs` and the
+hidden flag treat their rules as those of any ignore file. A relative path is
+resolved from the process's current directory when the walk starts, and `~`
+is not expanded. A FIFO or a device is read like a file, so `<(...)` and
+`/dev/null` work. A file that cannot be read, a missing one included, is a
+warning. The CLI reads none of them for a file `PATH` or standard input.
+Every path counts them first against the limits above.
 
 | `SearchOptions` | Default | Meaning |
 | --- | --- | --- |

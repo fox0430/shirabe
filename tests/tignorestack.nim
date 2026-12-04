@@ -1,6 +1,6 @@
 ## Compares the layered ignore stack with rg and fixed fixtures.
 
-import std/[algorithm, options, os, random, sets, strtabs, strutils, unittest]
+import std/[algorithm, options, os, osproc, random, sets, strtabs, strutils, unittest]
 import shirabe/ignore/stack
 import shirabe/ignore/[glob, globset]
 import support/[fixture, gitignore, oracle]
@@ -15,10 +15,20 @@ proc tableLookup(env: StringTableRef): EnvLookup =
       none(string)
 
 proc newTestStack(
-    isolated: IsolatedEnv, root: string, sources: set[IgnoreSource] = allIgnoreSources
+    isolated: IsolatedEnv,
+    root: string,
+    sources: set[IgnoreSource] = allIgnoreSources,
+    named: seq[string] = @[],
 ): IgnoreStack =
   var diagnostics: seq[string]
-  newIgnoreStack(root, sources, diagnostics, tableLookup(isolated.env), windows = false)
+  newIgnoreStack(
+    root,
+    sources,
+    diagnostics,
+    tableLookup(isolated.env),
+    windows = false,
+    ignoreFilePaths = named,
+  )
 
 proc collectFiles(
     stack: var IgnoreStack,
@@ -60,19 +70,23 @@ proc stackFiles(
     root: string,
     showHidden = false,
     sources: set[IgnoreSource] = allIgnoreSources,
+    named: seq[string] = @[],
 ): seq[string] =
   var diagnostics: seq[string]
-  var stack = newTestStack(isolated, root, sources)
+  var stack = newTestStack(isolated, root, sources, named)
   collectFiles(stack, root, "", showHidden, diagnostics, result)
   result.sort()
 
 template checkFiles(
-    isolated, root, expected: untyped, showHidden = false, sources = allIgnoreSources
+    isolated, root, expected: untyped,
+    showHidden = false,
+    sources = allIgnoreSources,
+    named: seq[string] = @[],
 ) =
   ## A template, not a proc: `check` only marks the test failed where the
   ## test's status variable is in scope.
   block:
-    let actual = stackFiles(isolated, root, showHidden, sources)
+    let actual = stackFiles(isolated, root, showHidden, sources, named)
     var wanted = newSeq[string](expected.len)
     for i in 0 ..< expected.len:
       wanted[i] = expected[i]
@@ -87,14 +101,21 @@ template checkAgainstRg(
     showHidden = false,
     sources = allIgnoreSources,
     checkAncestors = true,
+    named: seq[string] = @[],
 ) =
   ## A template, not a proc: `check` only marks the test failed where the
-  ## test's status variable is in scope.
+  ## test's status variable is in scope. rg runs in `root`, so it counts the
+  ## patterns of `named` from there as the stack does.
   block:
-    let actual = stackFiles(isolated, root, showHidden, sources)
+    let sourceSet: set[IgnoreSource] = sources
+    let actual = stackFiles(isolated, root, showHidden, sourceSet, named)
     var args: seq[string]
     if showHidden:
       args.add "--hidden"
+    if sourceSet == {}:
+      args.add "--no-ignore"
+    for path in named:
+      args.add "--ignore-file=" & path
     var expected = rgFiles(isolated, root, args, checkAncestors)
     # rg lists native paths; the stack takes `/` separated ones.
     when defined(windows):
@@ -1738,5 +1759,272 @@ suite "matcher work per path":
       # directory, even when its prefix differs.
       let sibling = repeat('e', 100) & "/x"
       check stack.match(sibling, false) == imUndecided
+    else:
+      skip()
+
+suite "named ignore files":
+  test "named files lose to every other source":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "g.txt\n")
+    let named = isolated.root / "named-ignore"
+    writeFile(named, "*.log\n!a.txt\n!g.txt\n!i.txt\n!r.txt\n!x.txt\n")
+
+    discard fixture.gitDir(".git", infoExclude = "x.txt\n")
+    discard fixture.file(".gitignore", "!keep.log\na.txt\n")
+    discard fixture.file(".ignore", "i.txt\n!dot.log\n")
+    discard fixture.file(".rgignore", "r.txt\n")
+    for path in [
+      "a.txt", "b.txt", "g.txt", "i.txt", "r.txt", "x.txt", "drop.log", "dot.log",
+      "keep.log",
+    ]:
+      discard fixture.file(path)
+
+    checkFiles(
+      isolated, fixture.root, ["b.txt", "dot.log", "keep.log"], named = @[named]
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, named = @[named])
+
+  test "a later named file wins over an earlier one":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let first = isolated.root / "first-ignore"
+    let second = isolated.root / "second-ignore"
+    writeFile(first, "*.txt\n")
+    writeFile(second, "!a.txt\n")
+    for path in ["a.txt", "b.txt", "c.log"]:
+      discard fixture.file(path)
+
+    checkFiles(isolated, fixture.root, ["a.txt", "c.log"], named = @[first, second])
+    checkFiles(isolated, fixture.root, ["c.log"], named = @[second, first])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, named = @[first, second])
+      checkAgainstRg(isolated, fixture.root, named = @[second, first])
+
+  test "named files apply in and out of repositories":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let named = isolated.root / "named-ignore"
+    writeFile(named, "*.log\n")
+    discard fixture.gitDir("repo/.git")
+    discard fixture.gitDir("repo/nested/.git")
+    for path in ["a.log", "keep.txt", "repo/b.log", "repo/nested/c.log"]:
+      discard fixture.file(path)
+
+    checkFiles(isolated, fixture.root, ["keep.txt"], named = @[named])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, named = @[named])
+
+  test "named patterns count from the root":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let named = isolated.root / "named-ignore"
+    writeFile(named, "/top.txt\nsub/deep.txt\n")
+    for path in ["top.txt", "sub/top.txt", "sub/deep.txt", "other/sub/deep.txt"]:
+      discard fixture.file(path)
+
+    checkFiles(
+      isolated, fixture.root, ["other/sub/deep.txt", "sub/top.txt"], named = @[named]
+    )
+    # From `sub`, `/top.txt` is its own top.txt and `sub/deep.txt` names
+    # nothing. rg, which runs in the root, agrees.
+    checkFiles(isolated, fixture.path("sub"), ["deep.txt"], named = @[named])
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, named = @[named])
+      checkAgainstRg(isolated, fixture.path("sub"), named = @[named])
+
+  test "named files apply with every source off, before the hidden flag":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let named = isolated.root / "named-ignore"
+    writeFile(named, "build/\n!build/keep.txt\n!.shown\n*.log\n")
+    discard fixture.gitDir(".git")
+    discard fixture.file(".gitignore", "b.txt\n")
+    for path in [".shown", ".other", "a.log", "b.txt", "build/x.txt", "build/keep.txt"]:
+      discard fixture.file(path)
+
+    let stack = newTestStack(isolated, fixture.root, {}, @[named])
+    check stack.match("a.log", false) == imIgnored
+    check stack.match("build", true) == imIgnored
+    check stack.match("b.txt", false) == imNone
+    check not stack.shouldSkip(".shown", false, hidden = true)
+    check stack.shouldSkip(".other", false, hidden = true)
+    checkFiles(
+      isolated, fixture.root, [".shown", "b.txt"], sources = {}, named = @[named]
+    )
+    if hasRg():
+      checkAgainstRg(isolated, fixture.root, sources = {}, named = @[named])
+
+  test "a named file that cannot be read is reported and left out":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    let good = isolated.root / "good-ignore"
+    let missing = isolated.root / "missing-ignore"
+    let comments = isolated.root / "comment-ignore"
+    writeFile(good, "*.log\n")
+    writeFile(comments, "# nothing\n")
+    let named = @[missing, good, isolated.home, "bad\0path", comments]
+
+    var diagnostics: seq[string]
+    var stack = newIgnoreStack(
+      fixture.root,
+      allIgnoreSources,
+      diagnostics,
+      tableLookup(isolated.env),
+      windows = false,
+      ignoreFilePaths = named,
+    )
+    check diagnostics.len == 3
+    if diagnostics.len == 3:
+      check diagnostics[0].startsWith("unable to read '" & missing & "': ")
+      check diagnostics[1] == "unable to read '" & isolated.home & "': it is a directory"
+      check "the path contains a NUL byte" in diagnostics[2]
+    check stack.match("a.log", false) == imIgnored
+    check stack.match("a.txt", false) == imNone
+
+    # A copy keeps the named rules after the original lets go of them.
+    var copy = stack
+    closeIgnoreStack(stack)
+    check copy.match("a.log", false) == imIgnored
+
+  test "named files that give no rule leave the stack inactive":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      let comments = isolated.root / "comment-ignore"
+      writeFile(comments, "# nothing\n")
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        ignoreFilePaths = @[isolated.root / "missing-ignore", comments],
+      )
+      defer:
+        closeIgnoreStack(stack)
+      check diagnostics.len == 1
+      check not stack.isActive
+      check stack.match("a.log", false) == imNone
+
+  test "a named FIFO or device is read, as rg reads them":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    var named = @[when defined(windows): "NUL" else: "/dev/null"]
+    when not defined(windows):
+      # A FIFO, as `--ignore-file <(...)` passes, waits for its writer.
+      let fifo = isolated.root / "fifo-ignore"
+      doAssert mkfifo(fifo.cstring, 0o600) == 0
+      named.add fifo
+      let writer =
+        startProcess("/bin/sh", args = ["-c", "printf '*.log\\n' > \"$1\"", "sh", fifo])
+
+    var diagnostics: seq[string]
+    var stack = newIgnoreStack(
+      fixture.root,
+      allIgnoreSources,
+      diagnostics,
+      tableLookup(isolated.env),
+      windows = false,
+      ignoreFilePaths = named,
+    )
+    defer:
+      closeIgnoreStack(stack)
+    when not defined(windows):
+      check writer.waitForExit() == 0
+      writer.close()
+    check diagnostics.len == 0
+    when not defined(windows):
+      check stack.match("a.log", false) == imIgnored
+    check stack.match("a.txt", false) == imNone
+
+  test "named files count first against the path's limits":
+    when defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      let named = isolated.root / "named-ignore"
+      let big = isolated.root / "big-ignore"
+      writeFile(named, "z\n".repeat(30_000) & "*.log\n")
+      writeFile(big, "z\n".repeat(60_000) & "*.json\n")
+      discard fixture.file(".ignore", "z\n".repeat(30_000) & "*.tmp\n")
+
+      let previous = pathIgnoreBytesLimit
+      pathIgnoreBytesLimit = 100_000
+      defer:
+        pathIgnoreBytesLimit = previous
+
+      # The named file fits and is counted first, so the root's `.ignore`
+      # is the one that takes the path past the limit.
+      var diagnostics: seq[string]
+      var stack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        ignoreFilePaths = [named],
+      )
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check ".ignore" in diagnostics[0]
+      check stack.match("a.log", false) == imIgnored
+      check stack.match("b.tmp", false) == imNone
+
+      # A named file over the limit on its own only drops its rules.
+      diagnostics.setLen(0)
+      var bigStack = newIgnoreStack(
+        fixture.root,
+        {isDotIgnore},
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        ignoreFilePaths = [big],
+      )
+      check diagnostics.len == 1
+      if diagnostics.len == 1:
+        check "over the limit for one path" in diagnostics[0]
+        check big in diagnostics[0]
+      check bigStack.match("c.json", false) == imNone
+      check bigStack.match("b.tmp", false) == imIgnored
     else:
       skip()

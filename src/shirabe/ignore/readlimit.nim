@@ -184,14 +184,22 @@ elif defined(windows):
     openHandle(data, file, error)
 
 proc openRegularFile*(
-    path: string, noFollow: bool, file: var File, error: var OSErrorCode
+    path: string,
+    noFollow: bool,
+    file: var File,
+    error: var OSErrorCode,
+    special = false,
 ): OpenOutcome =
   ## Opens `path` for reading only when it is a regular file. With
   ## `noFollow`, a path whose last component is a link is refused. The type
   ## is checked on the opened handle, so a FIFO put at the path is never
-  ## waited on.
+  ## waited on. With `special`, anything but a directory is opened too, as
+  ## for a file the caller named: a FIFO then waits for a writer, and a
+  ## device such as `/dev/null` or `NUL` is read like a file.
   when defined(posix):
-    var flags = O_RDONLY or O_CLOEXEC or O_NONBLOCK
+    var flags = O_RDONLY or O_CLOEXEC
+    if not special:
+      flags = flags or O_NONBLOCK
     if noFollow:
       flags = flags or O_NOFOLLOW
     var fd: cint
@@ -229,13 +237,14 @@ proc openRegularFile*(
     if S_ISDIR(info.st_mode):
       discard posix.close(fd)
       return openDirectory
-    if not S_ISREG(info.st_mode):
+    if not special and not S_ISREG(info.st_mode):
       discard posix.close(fd)
       return openNotRegular
-    # A regular file ignores O_NONBLOCK on reads; clear it for the reader.
-    let current = fcntl(fd, F_GETFL)
-    if current >= 0:
-      discard fcntl(fd, F_SETFL, current and not O_NONBLOCK)
+    if not special:
+      # A regular file ignores O_NONBLOCK on reads; clear it for the reader.
+      let current = fcntl(fd, F_GETFL)
+      if current >= 0:
+        discard fcntl(fd, F_SETFL, current and not O_NONBLOCK)
     if not open(file, FileHandle(fd), fmRead):
       error = osLastError()
       discard posix.close(fd)
@@ -247,6 +256,18 @@ proc openRegularFile*(
     # Windows has no FIFOs at file paths, so checking first leaves no wait.
     if dirExists(path):
       return openDirectory
+    if special:
+      # A device such as NUL is not a file to fileExists, so try the open.
+      errno = 0
+      setLastError(0)
+      if open(file, path):
+        return openOk
+      error = crtOsError(errno)
+      if error.int32 == 0:
+        error = OSErrorCode(ERROR_FILE_NOT_FOUND)
+      if error.int32 in missingErrors:
+        return openMissing
+      return openFailed
     if not fileExists(path):
       error = OSErrorCode(ERROR_FILE_NOT_FOUND)
       return openMissing
