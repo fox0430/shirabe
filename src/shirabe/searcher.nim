@@ -600,6 +600,15 @@ proc charEndAt(bytes: string, at, limit: int): int =
   while result < limit and result - at < 4 and isContinuation(bytes[result]):
     inc result
 
+proc copyBytes(bytes: string, start, stop: int): string =
+  ## The bytes from `start` up to `stop`, copied in one block. A slice copies
+  ## them one at a time with a bound check on each, and `substr` does the
+  ## same before Nim 2.2.4.
+  assert 0 <= start and start <= stop and stop <= bytes.len
+  result = newString(stop - start)
+  if stop > start:
+    copyMem(addr result[0], unsafeAddr bytes[start], stop - start)
+
 proc makeText(
     bytes: string, lineStart, contentEnd, matchStart, matchEnd, cap: int
 ): tuple[text: string, textStart: int, truncated: bool] =
@@ -608,11 +617,11 @@ proc makeText(
   ## character of a non-empty match stays in the text when the cap fits it.
   let contentLen = contentEnd - lineStart
   if contentLen <= cap:
-    return (bytes[lineStart ..< contentEnd], 0, false)
+    return (copyBytes(bytes, lineStart, contentEnd), 0, false)
   if matchStart - lineStart < cap:
     let stop = cutBefore(bytes, lineStart + cap, lineStart)
     if matchEnd == matchStart or stop > matchStart:
-      return (bytes[lineStart ..< stop], 0, true)
+      return (copyBytes(bytes, lineStart, stop), 0, true)
     # The cap splits the match's first character and the head cut ends
     # before it, so fall through to a window that holds that character.
   let firstCharEnd = charEndAt(bytes, matchStart, contentEnd)
@@ -621,7 +630,7 @@ proc makeText(
   start = cutAfter(bytes, start, matchStart)
   var stop = min(contentEnd, start + cap)
   stop = cutBefore(bytes, stop, start)
-  (bytes[start ..< stop], start - lineStart, true)
+  (copyBytes(bytes, start, stop), start - lineStart, true)
 
 proc searchBuffer(
     searcher: var Searcher,
