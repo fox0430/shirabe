@@ -12,7 +12,7 @@ import support/[fixture, oracle, processenv, rgsearch, searchrun]
 type TableCase = tuple[pattern: string, fixed: bool, caseMode: CaseMode]
 
 const
-  mayDiffer = ["midcr.txt", "bin/nul-65536.bin", "bin/nul-late.bin", "bin/three.bin"]
+  mayDiffer = ["midcr.txt"]
     ## The edge-case files built to fall under an exclusion. Any other
     ## file kept out of a comparison means an exclusion hides a difference.
 
@@ -176,6 +176,16 @@ proc buildEdgeTree(fixture: Fixture) =
   discard fixture.file("bin/nul-65536.bin", nulAt(65536))
   discard fixture.file("bin/nul-late.bin", nulAt(200_000))
   discard fixture.file("bin/three.bin", "\nalpha\n\0")
+  # A NUL just past rg's second read, which counts the carried tail in its
+  # 64 KiB, and one just past 64 KiB of text after a byte order mark.
+  discard fixture.file(
+    "bin/carry.bin",
+    ("alpha" & "x".repeat(93) & "\n").repeat(1324)[0 ..< 131040] & "\0\n",
+  )
+  discard fixture.file(
+    "bin/bom.bin",
+    "\xEF\xBB\xBF" & ("alpha" & "y".repeat(94) & "\n").repeat(656)[0 ..< 65534] & "\0\n",
+  )
   discard fixture.file(".hidden.txt", "alpha\n")
   discard fixture.file(".ignore", "skipped.txt\n")
   discard fixture.file("skipped.txt", "alpha\n")
@@ -281,10 +291,10 @@ suite "comparison rules":
   test "files kept out as a whole":
     let plain = RgCase(pattern: "alpha")
     let crlf = RgCase(pattern: "alpha", crlf: true)
-    check exclusion(nulAt(65536), plain) == "the first NUL is past the first 64 KiB"
+    # A file's chunks end where rg's do, so a raw NUL anywhere is compared.
+    check exclusion(nulAt(65536), plain) == ""
     check exclusion(nulAt(65535), plain) == ""
-    check exclusion("\nalpha\n\0", plain) ==
-      "a NUL in the first chunk and a line ending in the first 3 bytes"
+    check exclusion("\nalpha\n\0", plain) == ""
     check exclusion("alpha\n\0", plain) == ""
     check exclusion("\nalpha\n", plain) == ""
     check exclusion(utf16("a\0b", littleEndian = true), plain) == "UTF-16 with a NUL"

@@ -33,12 +33,6 @@ type
       ## Differing files, or `path:line` for single lines, kept out
 
 const
-  firstChunk* = 64 * 1024
-    ## rg's first buffer and shirabe's first chunk cover the same bytes.
-    ## Past them the two cut the stream differently (rg refills its buffer up
-    ## to its size, shirabe reads a whole chunk after the carried line), so a
-    ## NUL after them can end the search at different lines.
-
   insideCrlfLineEnd* = "rg matched inside the CRLF line end"
   strayContinuationBoundary* = "rg put \\B past a stray continuation byte"
     ## The reasons given for single lines kept out by `compareHits`.
@@ -89,9 +83,11 @@ proc shirabeHits*(
   drain(run, timeoutMs = timeoutMs)
 
 proc triples*(hits: openArray[Hit]): seq[RgHit] =
-  ## The hits as rg reports them: the column turns 1-based.
+  ## The hits as rg reports them: the column turns 1-based. A binary stop
+  ## is rg's warning, not a `match` message, so it is left out.
   for hit in hits:
-    result.add (hit.path, hit.line, hit.column + 1)
+    if hit.kind == hkMatch:
+      result.add (hit.path, hit.line, hit.column + 1)
 
 proc hasInlineFold(pattern: string): bool =
   ## Whether a flag group turns folding on: `(?i)`, `(?si)`, `(?i:...)`. An
@@ -288,16 +284,6 @@ proc exclusion*(bytes: string, c: RgCase): string =
     # stops depends on the piece.
     if utf16HasNul(bytes):
       return "UTF-16 with a NUL"
-  else:
-    let nul = bytes.find('\0')
-    if nul >= firstChunk:
-      return "the first NUL is past the first 64 KiB"
-    if nul >= 0:
-      # rg's first read returns three bytes, and a line that ends in them is
-      # searched before the NUL is seen.
-      let newline = bytes.find('\n')
-      if newline >= 0 and newline < 3:
-        return "a NUL in the first chunk and a line ending in the first 3 bytes"
   if c.crlf and hasCarriageReturnInLine(searchedText(bytes)):
     return "a carriage return inside a line under crlf"
   ""
