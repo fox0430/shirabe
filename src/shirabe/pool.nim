@@ -972,6 +972,9 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     ## The path of the file being searched, for `flush` to name in the parts
     ## it hands over. Points at the argument of `searchOneAt` while it runs,
     ## and is nil otherwise.
+  var started = false
+    ## The search of the file `searchWith` was given started, so the
+    ## searcher's counts and binary stop are that file's.
   var searcher: Searcher
   var compiled = false
   var streaming = false
@@ -994,6 +997,9 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       if batch.len == 0 and diags.len == 0:
         # A call for counted lines, which hold no text; it still tells the
         # file to stop when another job cut or stopped the run.
+        when defined(shirabeTestHooks):
+          if partFault.load() and filePath[].endsWith("fault.txt"):
+            raise newException(ValueError, "injected")
         return not s.core.stopFlag.load()
       if not s.inline and not streaming and batch.len < streamHits:
         # Called for the text alone. The other jobs would wait for the rest
@@ -1144,6 +1150,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
             return pushDiagnostics(s, id, diagnostics)
           return not s.core.stopFlag.load()
       filePath = addr path
+      started = true
       defer:
         filePath = nil # `path` ends with this call.
       let status = searchOneFile(
@@ -1185,6 +1192,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       ## reported and leaves the rest of the tree to be searched.
       if s.core.stopFlag.load():
         return false
+      started = false
       try:
         if not compiled:
           searcher = newSearcher(s.searchOpts)
@@ -1193,10 +1201,17 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       except CatchableError as error:
         # The searcher may be left halfway, so the next file gets a new one.
         # The push also gives the queue back if a part of the file went out.
+        # What the file found before the error goes out as at its end: its
+        # lines, or under `countLines` its count, and its binary stop. Before
+        # the search started, the searcher still holds the last file's.
         compiled = false
         streaming = false
         diagnostics.add "internal error while searching " & path & ": " & error.msg
-        var group = linesGroup(path, hits)
+        var group =
+          if started:
+            fileEnd(path)
+          else:
+            linesGroup(path, hits)
         result = pushHits(s, id, group, diagnostics)
       finally:
         releaseHeld()
