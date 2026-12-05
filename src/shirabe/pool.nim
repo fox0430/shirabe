@@ -76,9 +76,10 @@ const
   queueBatches = 32 ## Path batches kept in a run until the caller drains them.
 
   queueHits = 32 * hitBatchSize
-    ## Hits kept in a run until the caller drains them. The push that reaches
-    ## this many goes in whole, so the queue may hold `streamHits` more. Hits
-    ## are counted, not batches, as a batch holds up to `streamHits` of them.
+    ## Hits kept in a run until the caller drains them; a group without lines
+    ## counts as one. The push that reaches this many goes in whole, so the
+    ## queue may hold `streamHits` more. Hits are counted, not batches, as a
+    ## batch holds up to `streamHits` of them.
 
   queueTextBytes = queueHits * defaultMaxLineBytes
     ## Text of the hits kept in a run, for lines past the default length. The
@@ -139,6 +140,23 @@ type
     rsCut ## Stopped at the caller's limit with more work left
     rsStopped ## `stop` was called; queued results are still handed out
 
+  FileHits* = object
+    ## Hits of one file that a search run hands over together. A file may
+    ## come in several groups in a row: a job hands a long file over in
+    ## parts, and `take` splits a group at its limit. A group whose `path`
+    ## differs from the one before starts the next file.
+    path*: string ## Relative to the search root, OS separators
+    lines*: seq[LineHit] ## In line order; empty under `countLines`
+    count*: int
+      ## The matching lines the group stands for: `lines.len`, or under
+      ## `countLines` the file's number of them
+    binaryStop*: bool
+      ## The file's next chunk held a NUL, so its search stopped there and
+      ## kept the hits before it, as rg warns that it stopped searching a
+      ## binary file after a match. Only a file's last group sets it, and
+      ## that group may hold no lines.
+    nulOffset*: int ## When `binaryStop` is set, the offset of the NUL in the read stream
+
   JobKind = enum
     jkFiles ## A file listing; its run cannot progress without it
     jkFilesHelp ## Walks part of the same listing; the run can finish without it
@@ -196,7 +214,14 @@ type
     queueHead: int
       ## First result in `queue[0]` not handed out yet. Taking a part of a
       ## large batch advances it instead of copying the rest.
-    queued: int ## Results in the queue that are not handed out yet
+    lineHead: int
+      ## Lines handed out already of a search's group at `queueHead`: `take`
+      ## splits a group at its limit and leaves the rest in place.
+    lastWeight: int ## What `queue[^1]` of a search counts for, for `appendGroup`
+    queued: int
+      ## What the results in the queue that are not handed out yet count
+      ## for: one for each path, and for each line of a search's group, or
+      ## one for a group without lines
     queuedBytes: int ## Text of the hits among them
     diagnostics: seq[string]
     warnings: seq[string]
@@ -226,11 +251,12 @@ type
     shared: ptr FilesRunShared
 
   SearchRunShared = object
-    core: RunCore[Hit]
+    core: RunCore[FileHits]
     maxHits: int
     kept: Atomic[int]
-      ## Hits put in the queue so far, handed out ones included. Written
-      ## under the core lock and read without it to size a file's search.
+      ## Matching lines put in the queue so far, handed out ones included.
+      ## Written under the core lock and read without it to size a file's
+      ## search.
     owner: int
       ## The job that handed over a part of a file and owes the rest, or
       ## zero. Under the core lock. Until it hands the rest over, no other
@@ -265,6 +291,8 @@ proc destroyCore[T](core: ptr RunCore[T]) =
   # payload, which `deallocShared` does not free.
   core.queue = @[]
   core.queueHead = 0
+  core.lineHead = 0
+  core.lastWeight = 0
   core.queued = 0
   core.queuedBytes = 0
   core.diagnostics = @[]
@@ -378,43 +406,105 @@ proc settleCore[T](core: ptr RunCore[T], timeoutMs: int): bool =
       return false
     sleep(1)
 
-proc textBytes(hits: openArray[Hit]): int =
-  for hit in hits:
+proc textBytes(lines: openArray[LineHit]): int =
+  for hit in lines:
     result += hit.text.len
 
+proc textBytes(groups: openArray[FileHits]): int =
+  for group in groups:
+    result += textBytes(group.lines)
+
+proc weight(group: FileHits): int =
+  ## What a group counts for in `take` and in the queue's bounds: its lines,
+  ## or one when it holds none, as a count or a binary stop alone does.
+  max(1, group.lines.len)
+
+proc batchWeight(batch: seq[string]): int =
+  batch.len
+
+proc batchWeight(batch: seq[FileHits]): int =
+  for group in batch:
+    result += weight(group)
+
+proc exactLines(hits: var seq[LineHit]): seq[LineHit] =
+  ## Moves `hits` into a seq of their exact size and leaves `hits` empty
+  ## with its room. Handed over whole, a job's seq would grow again from
+  ## empty for each part of a file, and the queue would hold its spare room.
+  if hits.len == 0:
+    return
+  result = newSeqOfCap[LineHit](hits.len)
+  for hit in hits.mitems:
+    result.add move(hit)
+  hits.setLen(0)
+
+proc takePart(core: ptr RunCore[FileHits], taken: var seq[FileHits], room: int): int =
+  ## Moves the group at `queueHead` to `taken`, or only its first `room`
+  ## lines when it has more, and tells what that counts for. The part split
+  ## off takes a copy of the path, and the rest keeps the binary stop.
+  template group(): untyped =
+    core.queue[0][core.queueHead]
+
+  let left = group.lines.len - core.lineHead
+  if left > room:
+    var part = FileHits(path: group.path, count: room)
+    part.lines = newSeqOfCap[LineHit](room)
+    for i in core.lineHead ..< core.lineHead + room:
+      part.lines.add move(group.lines[i])
+    group.count -= room
+    core.lineHead += room
+    taken.add move(part)
+    return room
+  if core.lineHead == 0:
+    result = weight(group)
+    taken.add move(group)
+  else:
+    var rest = FileHits(
+      path: move(group.path),
+      count: group.count,
+      binaryStop: group.binaryStop,
+      nulOffset: group.nulOffset,
+    )
+    rest.lines = newSeqOfCap[LineHit](left)
+    for i in core.lineHead ..< group.lines.len:
+      rest.lines.add move(group.lines[i])
+    taken.add move(rest)
+    core.lineHead = 0
+    result = left
+  inc core.queueHead
+
 proc takeCore[T](core: ptr RunCore[T], max: int): seq[T] =
-  ## Hands out up to `max` queued results and never blocks. The first batch
-  ## keeps a read offset, so taking a part of a large batch costs the taken
-  ## part, not the size of the rest.
+  ## Hands out queued results up to `max` of what they count for, and never
+  ## blocks. The first batch keeps a read offset, and so does a search's
+  ## first group, so taking a part of a large batch or group costs the part
+  ## taken, not the size of the rest.
   if core == nil or max <= 0:
     return @[]
   withLock core.lock:
     var remaining = max
-    var tookAny = false
     var taken: seq[T]
     while remaining > 0 and core.queue.len > 0:
-      let batchLen = core.queue[0].len
-      let available = batchLen - core.queueHead
-      if available <= remaining:
-        if core.queueHead == 0 and taken.len == 0:
+      if core.queueHead == 0 and core.lineHead == 0 and taken.len == 0:
+        let whole = batchWeight(core.queue[0])
+        if whole <= remaining:
           taken = move core.queue[0]
+          core.queue.delete(0)
+          remaining -= whole
+          continue
+      while remaining > 0 and core.queueHead < core.queue[0].len:
+        when T is FileHits:
+          remaining -= takePart(core, taken, remaining)
         else:
-          for i in core.queueHead ..< batchLen:
-            taken.add move core.queue[0][i]
+          taken.add move core.queue[0][core.queueHead]
+          inc core.queueHead
+          dec remaining
+      if core.queueHead == core.queue[0].len:
         core.queue.delete(0)
         core.queueHead = 0
-        remaining = max - taken.len
-      else:
-        for i in core.queueHead ..< core.queueHead + remaining:
-          taken.add move core.queue[0][i]
-        core.queueHead += remaining
-        remaining = 0
-      tookAny = true
-    core.queued -= taken.len
-    when T is Hit:
+    core.queued -= max - remaining
+    when T is FileHits:
       core.queuedBytes -= textBytes(taken)
     result = move taken
-    if tookAny:
+    if remaining < max:
       broadcast core.cond
 
 proc stateOf[T](core: ptr RunCore[T]): RunState =
@@ -554,18 +644,14 @@ proc searchSetup(context: pointer): Option[GlobalRules] {.gcsafe.} =
   let s = cast[ptr SearchRunShared](context)
   loadGlobalRulesInto(addr s.core, s.walkOpts.ignoreFiles)
 
-proc canAppend[T](core: ptr RunCore[T], count, limit: int): bool =
+proc canAppend(core: ptr RunCore[string], count, limit: int): bool =
   core.queue.len > 0 and core.queue[^1].len + count <= limit
 
-proc appendResults[T](core: ptr RunCore[T], results: var seq[T], limit: int) =
+proc appendResults(core: ptr RunCore[string], results: var seq[string], limit: int) =
   ## Adds `results` at the end of the queue and leaves them empty. A small
-  ## push joins the last batch: a few paths at a time do not use up a
-  ## listing's batches, and a search, whose queue is bounded by hits, keeps
-  ## the number of batches `takeCore` shifts small. The caller holds the core
-  ## lock.
+  ## push joins the last batch, so a few paths at a time do not use up a
+  ## listing's batches. The caller holds the core lock.
   core.queued += results.len
-  when T is Hit:
-    core.queuedBytes += textBytes(results)
   if canAppend(core, results.len, limit):
     for item in results.mitems:
       core.queue[^1].add move(item)
@@ -573,12 +659,28 @@ proc appendResults[T](core: ptr RunCore[T], results: var seq[T], limit: int) =
   else:
     core.queue.add move(results)
   # Half full: the caller drains the queue before the jobs wait for space.
-  when T is Hit:
-    if 2 * core.queued >= queueHits or 2 * core.queuedBytes >= queueTextBytes:
-      wakeTaker(core)
+  if 2 * core.queue.len >= queueBatches:
+    wakeTaker(core)
+
+proc appendGroup(core: ptr RunCore[FileHits], group: var FileHits) =
+  ## Adds `group` at the end of the queue. One that fits in the last batch
+  ## under `hitBatchSize` joins it, so the queue, bounded by hits, keeps the
+  ## number of batches `takeCore` shifts small. The caller holds the core
+  ## lock.
+  let counted = weight(group)
+  core.queued += counted
+  core.queuedBytes += textBytes(group.lines)
+  if core.queue.len > 0 and core.lastWeight + counted <= hitBatchSize:
+    core.queue[^1].add move(group)
+    core.lastWeight += counted
   else:
-    if 2 * core.queue.len >= queueBatches:
-      wakeTaker(core)
+    var batch: seq[FileHits]
+    batch.add move(group)
+    core.queue.add move(batch)
+    core.lastWeight = counted
+  # Half full: the caller drains the queue before the jobs wait for space.
+  if 2 * core.queued >= queueHits or 2 * core.queuedBytes >= queueTextBytes:
+    wakeTaker(core)
 
 proc pathRoom(s: ptr FilesRunShared): int =
   ## Paths the run still takes. The caller holds the core lock.
@@ -734,49 +836,38 @@ proc runFilesJob(s: ptr FilesRunShared, helper: bool) {.gcsafe.} =
   finally:
     finishFilesJob(s, batch, diagnostics, helper, left)
 
-proc lineCount(hit: Hit): int =
-  ## The matching lines `hit` stands for.
-  case hit.kind
-  of hkMatch: 1
-  of hkCount: hit.count
-  of hkBinaryStop: 0
+proc isEmpty(group: FileHits): bool =
+  ## Tells a group without lines, count or binary stop, which is never
+  ## handed over.
+  group.count == 0 and not group.binaryStop
 
-proc keepLines(hits: var seq[Hit], room: int) =
-  ## Cuts `hits` to the first `room` lines they stand for; a count that
-  ## passes it keeps the lines that fit.
-  var kept = 0
-  var i = 0
-  while i < hits.len and kept < room:
-    let lines = lineCount(hits[i])
-    if kept + lines > room:
-      hits[i].count = room - kept
-      kept = room
-    else:
-      kept += lines
-    inc i
-  hits.setLen(i)
+proc keepLines(group: var FileHits, room: int) =
+  ## Cuts `group` to its first `room` matching lines, fewer than its
+  ## `count`. The binary stop goes with the lines past the cut.
+  if group.lines.len > room:
+    group.lines.setLen(room)
+  group.count = room
+  group.binaryStop = false
+  group.nulOffset = 0
 
-proc putHits(s: ptr SearchRunShared, hits: var seq[Hit], cut: bool): bool =
-  ## Appends `hits` under the core lock, keeping at most `maxHits` in the
-  ## run. Returns true when this cuts the run: `cut` asks for it, or a hit
-  ## did not fit under the limit. A cut also raises the stop flag, so the
-  ## other jobs end at their next look at it.
+proc putHits(s: ptr SearchRunShared, group: var FileHits, cut: bool): bool =
+  ## Appends `group` under the core lock, keeping at most `maxHits` lines in
+  ## the run. Returns true when this cuts the run: `cut` asks for it, or a
+  ## line did not fit under the limit. A cut also raises the stop flag, so
+  ## the other jobs end at their next look at it.
   let core = addr s.core
   result = cut
-  # A file's binary stop marker ends its push and is not a hit to count; a
-  # count stands for its lines.
-  var matches = 0
-  for hit in hits:
-    matches += lineCount(hit)
+  # A binary stop alone is not a line to count.
+  var matches = group.count
   if s.maxHits > 0:
     let room = max(0, s.maxHits - s.kept.load())
     if matches > room:
-      keepLines(hits, room)
+      keepLines(group, room)
       matches = room
       result = true
-  if hits.len > 0:
+  if not isEmpty(group):
     discard s.kept.fetchAdd(matches)
-    appendResults(core, hits, hitBatchSize)
+    appendGroup(core, group)
   if result:
     core.cut = true
     core.stopFlag.store(true)
@@ -786,25 +877,27 @@ proc putHits(s: ptr SearchRunShared, hits: var seq[Hit], cut: bool): bool =
 proc pushHits(
     s: ptr SearchRunShared,
     id: int,
-    hits: var seq[Hit],
+    group: var FileHits,
     diagnostics: var seq[string],
     partial = false,
     cut = false,
 ): bool {.gcsafe.} =
-  ## Hands hits and diagnostics to the run and leaves both empty. `partial`
-  ## tells that the last file in `hits` goes on: job `id` then owns the
-  ## queue until its next push without `partial`, which other hits wait
-  ## for. Returns false when the run was stopped or cut, here or before;
-  ## hits that did not go in are dropped. A cut is recorded under the same
-  ## lock as this job's hits and diagnostics before it, so the caller sees
-  ## those once `state` reports it; another job's may still follow.
+  ## Hands a group of hits and diagnostics to the run and leaves the
+  ## diagnostics empty. An empty group hands no hits over, so the push only
+  ## records the diagnostics or a cut, or gives the queue back. `partial`
+  ## tells that the group's file goes on: job `id` then owns the queue until
+  ## its next push without `partial`, which other hits wait for. Returns
+  ## false when the run was stopped or cut, here or before; a group that did
+  ## not go in is dropped. A cut is recorded under the same lock as this
+  ## job's hits and diagnostics before it, so the caller sees those once
+  ## `state` reports it; another job's may still follow.
   let core = addr s.core
   var halted = false
   withLock core.lock:
     for message in diagnostics:
       keepMessage(core.diagnostics, message)
     diagnostics.setLen(0)
-    if hits.len > 0:
+    if not isEmpty(group):
       while not core.stopped and not core.cut and (
         (s.owner != 0 and s.owner != id) or core.queued >= queueHits or
         core.queuedBytes >= queueTextBytes
@@ -813,10 +906,8 @@ proc pushHits(
         if core.queued >= queueHits or core.queuedBytes >= queueTextBytes:
           wakeTaker(core)
         wait(core.cond, core.lock)
-    if core.stopped or core.cut:
-      hits.setLen(0)
-    else:
-      halted = putHits(s, hits, cut)
+    if not core.stopped and not core.cut:
+      halted = putHits(s, group, cut)
       result = not halted
     if partial and result:
       s.owner = id
@@ -826,26 +917,32 @@ proc pushHits(
   if halted:
     wakeWalkTeam(addr s.team)
 
-proc finishSearchJob(
-    s: ptr SearchRunShared, id: int, hits: var seq[Hit], diagnostics: var seq[string]
-) =
-  ## Records a job's last hits and its end. The run finishes when its last
-  ## job ends; the final hits and the end marker go in under one lock, so
-  ## `state` cannot report the end while the queue still misses them. The
-  ## hits do not wait for queue space, so the queue may hold a push over for
-  ## each job.
+proc pushDiagnostics(
+    s: ptr SearchRunShared, id: int, diagnostics: var seq[string], cut = false
+): bool {.gcsafe.} =
+  ## `pushHits` without hits.
+  var none: FileHits
+  pushHits(s, id, none, diagnostics, cut = cut)
+
+proc linesGroup(path: string, hits: var seq[LineHit]): FileHits =
+  ## The group of `hits` from the file at `path`, which takes them and
+  ## leaves `hits` empty. No hits make an empty group, without a copy of the
+  ## path.
+  if hits.len > 0:
+    let count = hits.len
+    result = FileHits(path: path, lines: exactLines(hits), count: count)
+
+proc finishSearchJob(s: ptr SearchRunShared, id: int, diagnostics: var seq[string]) =
+  ## Records a job's last diagnostics and its end, and gives the queue back
+  ## if the job held it. The run finishes when its last job ends. The job
+  ## has handed every file over by then, or dropped the rest of one with a
+  ## stopped run, so `state` cannot report the end while the queue still
+  ## misses hits.
   let core = addr s.core
-  var halted = false
   withLock core.lock:
     for message in diagnostics:
       keepMessage(core.diagnostics, message)
     diagnostics.setLen(0)
-    if hits.len > 0:
-      while not core.stopped and not core.cut and s.owner != 0 and s.owner != id:
-        wait(core.cond, core.lock)
-      if not core.stopped and not core.cut:
-        halted = putHits(s, hits, cut = false)
-    hits.setLen(0)
     if s.owner == id:
       s.owner = 0
       broadcast core.cond
@@ -853,8 +950,6 @@ proc finishSearchJob(
     if core.pendingJobs <= 0:
       core.finished = true
       wakeTaker(core)
-  if halted:
-    wakeWalkTeam(addr s.team)
 
 proc heldTextLimit(): int =
   when defined(shirabeTestHooks):
@@ -872,7 +967,11 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     return
   let id = s.nextId.fetchAdd(1) + 1
   var diagnostics: seq[string]
-  var hits: seq[Hit]
+  var hits: seq[LineHit]
+  var filePath: ptr string
+    ## The path of the file being searched, for `flush` to name in the parts
+    ## it hands over. Points at the argument of `searchOneAt` while it runs,
+    ## and is nil otherwise.
   var searcher: Searcher
   var compiled = false
   var streaming = false
@@ -888,7 +987,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
 
   try:
     let flush: HitFlusher = proc(
-        batch: var seq[Hit], diags: var seq[string]
+        batch: var seq[LineHit], diags: var seq[string]
     ): bool {.gcsafe.} =
       # A part of a long file goes out now, so the file is not held in
       # memory whole; the queue is this job's until the rest follows.
@@ -905,17 +1004,18 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         if total < heldTextLimit():
           return true
       when defined(shirabeTestHooks):
-        let faulty = partFault.load() and batch[0].path.endsWith("fault.txt")
+        let faulty = partFault.load() and filePath[].endsWith("fault.txt")
         if not s.inline:
           discard partsStreamed.fetchAdd(1)
       streaming = true
-      result = pushHits(s, id, batch, diags, partial = true)
+      var group = linesGroup(filePath[], batch)
+      result = pushHits(s, id, group, diags, partial = true)
       releaseHeld()
       when defined(shirabeTestHooks):
         if faulty:
           raise newException(ValueError, "injected")
     let stopAtFirst: HitFlusher = proc(
-        batch: var seq[Hit], diags: var seq[string]
+        batch: var seq[LineHit], diags: var seq[string]
     ): bool {.gcsafe.} =
       # Ends a look for a hit past the limit at its first hit. The hit is
       # dropped and the diagnostics stay for the run. The look passes its
@@ -928,7 +1028,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     proc searchOneFile(
         rootDir, dir: RootDirHandle,
         name, path: string,
-        found: var seq[Hit],
+        found: var seq[LineHit],
         problems: var seq[string],
         maxHits = 0,
         stop: WalkSignal = nil,
@@ -986,6 +1086,21 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           flushBytes = flushBytes,
         )
 
+    proc fileEnd(path: string): FileHits =
+      ## The group that ends the file at `path`: its lines not handed over
+      ## yet, or under `countLines` its count, and its binary stop. Empty
+      ## when there is none of these, so a file without hits copies no path.
+      let binaryStop = searcher.binaryStopped and searcher.hitsProduced > 0
+      let count = if s.searchOpts.countLines: searcher.hitsProduced else: hits.len
+      if count > 0 or binaryStop:
+        result = FileHits(
+          path: path,
+          lines: exactLines(hits),
+          count: count,
+          binaryStop: binaryStop,
+          nulOffset: if binaryStop: searcher.binaryOffset else: 0,
+        )
+
     proc searchOneAt(dir: RootDirHandle, name, path: string): bool {.gcsafe.} =
       ## Searches one file and hands its hits over. Returns false when the
       ## job should end: the run was stopped or cut.
@@ -1008,7 +1123,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           # The queue holds the limit. Only a hit past it makes the result
           # incomplete, so look for one without keeping it; a tree with
           # exactly `maxHits` hits ends as `rsDone`.
-          var extra: seq[Hit]
+          var extra: seq[LineHit]
           var probeDiags: seq[string]
           discard searchOneFile(
             rootDir,
@@ -1023,11 +1138,14 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           )
           diagnostics.add probeDiags
           if searcher.hitsProduced > 0:
-            discard pushHits(s, id, hits, diagnostics, cut = true)
+            discard pushDiagnostics(s, id, diagnostics, cut = true)
             return false
           if diagnostics.len > 0:
-            return pushHits(s, id, hits, diagnostics)
+            return pushDiagnostics(s, id, diagnostics)
           return not s.core.stopFlag.load()
+      filePath = addr path
+      defer:
+        filePath = nil # `path` ends with this call.
       let status = searchOneFile(
         rootDir,
         dir,
@@ -1043,20 +1161,22 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       )
       case status
       of ssStopped:
-        # Stopped, or a part of the file found the run stopped or cut; the
-        # end of the job hands over or drops what is left.
+        # Stopped, or a part of the file found the run stopped or cut, so
+        # what is left would be dropped; the end of the job hands over the
+        # diagnostics and gives the queue back.
+        hits.setLen(0)
         false
       of ssCut:
         # A hit past `room` exists, and the queue had no more room than
         # that, so the result is incomplete.
-        discard pushHits(s, id, hits, diagnostics, cut = true)
+        var group = fileEnd(path)
+        discard pushHits(s, id, group, diagnostics, cut = true)
         false
       of ssDone:
-        if searcher.binaryStopped and searcher.hitsProduced > 0:
-          hits.add Hit(kind: hkBinaryStop, path: path, nulOffset: searcher.binaryOffset)
-        if streaming or hits.len > 0 or diagnostics.len > 0:
+        var group = fileEnd(path)
+        if streaming or not isEmpty(group) or diagnostics.len > 0:
           streaming = false
-          pushHits(s, id, hits, diagnostics)
+          pushHits(s, id, group, diagnostics)
         else:
           true
 
@@ -1076,7 +1196,8 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         compiled = false
         streaming = false
         diagnostics.add "internal error while searching " & path & ": " & error.msg
-        result = pushHits(s, id, hits, diagnostics)
+        var group = linesGroup(path, hits)
+        result = pushHits(s, id, group, diagnostics)
       finally:
         releaseHeld()
 
@@ -1099,7 +1220,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       if dir == noRootDirHandle:
         for path in paths:
           diagnostics.add "unable to read '" & path & "': " & message
-        return pushHits(s, id, hits, diagnostics)
+        return pushDiagnostics(s, id, diagnostics)
       defer:
         closeSearchDir(dir)
       for path in paths:
@@ -1109,12 +1230,12 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
 
     let report: WalkReport = proc() {.closure, gcsafe.} =
       if diagnostics.len > 0:
-        discard pushHits(s, id, hits, diagnostics)
+        discard pushDiagnostics(s, id, diagnostics)
 
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       if s.core.stopFlag.load():
         return false
-      if diagnostics.len > 0 and not pushHits(s, id, hits, diagnostics):
+      if diagnostics.len > 0 and not pushDiagnostics(s, id, diagnostics):
         # An unreadable directory goes out before the file is searched, so
         # a cut at this path cannot hide it. `report` does the same before a
         # team's files go to the other jobs.
@@ -1126,7 +1247,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     ): bool {.closure, gcsafe.} =
       if s.core.stopFlag.load():
         return false
-      if diagnostics.len > 0 and not pushHits(s, id, hits, diagnostics):
+      if diagnostics.len > 0 and not pushDiagnostics(s, id, diagnostics):
         return false
       searchBatch(relDir, paths)
 
@@ -1163,7 +1284,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
   except CatchableError as error:
     diagnostics.add "internal error while searching: " & error.msg
   finally:
-    finishSearchJob(s, id, hits, diagnostics)
+    finishSearchJob(s, id, diagnostics)
 
 proc dropHelpers(pool: ptr PoolShared, run: pointer) =
   ## Takes a run's queued helper jobs out of the pool and frees the run
@@ -1475,8 +1596,8 @@ proc state*(run: FilesRun): RunState =
 
 when defined(shirabeTestHooks):
   proc queuedHits*(run: SearchRun): tuple[hits, bytes: int] =
-    ## Reports the hits a search run holds for the caller, and their text,
-    ## for tests.
+    ## Reports what the hits a search run holds for the caller count for, as
+    ## `take` counts them, and their text, for tests.
     if run.shared == nil:
       return
     withLock run.shared.core.lock:
@@ -1562,9 +1683,8 @@ proc startSearch*(
   ## hits; a hit past it stops the run and reports `rsCut`, while exactly
   ## `maxHits` hits end as `rsDone`.
   ##
-  ## A file that had hits before a chunk holding a NUL keeps them, and an
-  ## `hkBinaryStop` entry follows its last hit, as rg warns that it stopped
-  ## searching a binary file after a match. It does not count against
+  ## A file that had hits before a chunk holding a NUL keeps them, and its
+  ## last group sets `binaryStop`. The stop does not count against
   ## `maxHits`.
   discard newMatcher(opts)
   let overrides = parseOverrides(walk.globs)
@@ -1614,10 +1734,11 @@ proc startSearch*(
       keepMessage(s.core.diagnostics, refusal)
   SearchRun(shared: s)
 
-proc take*(run: SearchRun, max: int): seq[Hit] =
-  ## Hands out up to `max` queued hits and never blocks. A non-positive
-  ## `max` returns nothing. The hits of one file come together and in line
-  ## order, but the batches split them where `max` does.
+proc take*(run: SearchRun, max: int): seq[FileHits] =
+  ## Hands out up to `max` queued hits in groups and never blocks; a group
+  ## without lines counts as one. A non-positive `max` returns nothing. The
+  ## groups of one file come together and in line order, but the batches
+  ## split them where `max` does, and a group too.
   if run.shared == nil:
     return @[]
   takeCore(addr run.shared.core, max)

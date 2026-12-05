@@ -20,7 +20,7 @@ proc takeAll(run: var FilesRun): seq[string] =
       doAssert idle < 10_000, "the file run did not finish"
       run.wait()
 
-proc takeAll(run: var SearchRun): seq[Hit] =
+proc takeAll(run: var SearchRun): seq[FileHits] =
   var idle = 0
   while true:
     let batch = run.take(100)
@@ -74,7 +74,7 @@ suite "facade":
     finally:
       fixture.remove()
 
-  test "searches through the handle API and exposes Hit":
+  test "searches through the handle API and exposes the groups of hits":
     let fixture = newFixture()
     try:
       discard fixture.file("a.txt", "first\nALPHA\n")
@@ -86,14 +86,19 @@ suite "facade":
           defaultWalkOptions(),
           SearchOptions(pattern: "alpha", caseMode: cmInsensitive),
         )
-        let hits = takeAll(run)
-        check hits.len == 1
-        check hits[0].path == nativePath("a.txt")
-        check hits[0].line == 2
-        check hits[0].column == 0
-        check hits[0].text == "ALPHA"
-        check hits[0].textStart == 0
-        check not hits[0].truncated
+        let groups = takeAll(run)
+        check groups.len == 1
+        check groups[0].path == nativePath("a.txt")
+        check groups[0].count == 1
+        check not groups[0].binaryStop
+        check groups[0].lines.len == 1
+        let hit = groups[0].lines[0]
+        check hit.line == 2
+        check hit.column == 0
+        check hit.text == "ALPHA"
+        check hit.textStart == 0
+        check not hit.truncated
+        check hit.ending == leLf
         check run.state() == rsDone
         check run.diagnostics().len == 0
         check run.warnings().len == 0
@@ -138,22 +143,24 @@ suite "facade":
     let states: seq[RunState] = @[rsRunning, rsDone, rsCut, rsStopped]
     check states.len == 4
 
-    let hit = Hit(
-      path: "sub/a.txt",
-      line: 2,
-      column: 3,
-      text: "slice",
-      textStart: 1,
-      truncated: true,
-      ending: leCrLf,
+    let hit = LineHit(
+      line: 2, column: 3, text: "slice", textStart: 1, truncated: true, ending: leCrLf
     )
-    check hit.path == "sub/a.txt"
     check hit.line == 2
     check hit.column == 3
     check hit.text == "slice"
     check hit.textStart == 1
     check hit.truncated
     check hit.ending == leCrLf
+
+    let group = FileHits(
+      path: "sub/a.txt", lines: @[hit], count: 1, binaryStop: true, nulOffset: 7
+    )
+    check group.path == "sub/a.txt"
+    check group.lines == @[hit]
+    check group.count == 1
+    check group.binaryStop
+    check group.nulOffset == 7
 
   test "honors named ignore files on every thread and warns of a missing one":
     let fixture = newFixture()
@@ -183,10 +190,10 @@ suite "facade":
         block:
           var run =
             startSearch(pool, fixture.root, opts, SearchOptions(pattern: "alpha"))
-          let hits = takeAll(run)
-          check hits.len == 1
-          if hits.len == 1:
-            check hits[0].path == nativePath("a.txt")
+          let groups = takeAll(run)
+          check groups.len == 1
+          if groups.len == 1:
+            check groups[0].path == nativePath("a.txt")
           check run.warnings().len == 1
           check run.settle(1_000)
     finally:

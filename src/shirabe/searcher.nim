@@ -65,21 +65,9 @@ type
     leCrLf ## `\r\n` under `crlf`; `text` leaves out the `\r`
     leCr ## A `\r` at the end of the file under `crlf`, left out of `text`
 
-  HitKind* = enum
-    hkMatch ## A matching line
-    hkBinaryStop
-      ## Not a line: the file's next chunk held a NUL, so the search stopped
-      ## there and kept the hits before it. It follows the file's last hit,
-      ## and only `path` and `nulOffset` are set. `searchFile` never adds
-      ## one; a search run does, from `binaryStopped`.
-    hkCount
-      ## Not a line: under `countLines`, the number of the file's matching
-      ## lines, in `count`. Only `path` and `count` are set. It is the file's
-      ## last hit, before a binary stop marker.
-
-  Hit* = object
-    kind*: HitKind
-    path*: string ## Relative to the search root, OS separators
+  LineHit* = object
+    ## A matching line. It names no file: the caller of a search knows the
+    ## file, and a search run hands lines over in groups that carry the path.
     line*: int ## 1-based
     column*: int ## Byte offset of the first match in the line, 0-based
     text*: string
@@ -88,8 +76,6 @@ type
     textStart*: int ## Byte offset of `text` in the line
     truncated*: bool
     ending*: LineEnd
-    nulOffset*: int ## For `hkBinaryStop`, the offset of the NUL in the read stream
-    count*: int ## For `hkCount`, the matching lines
 
   SearchStatus* = enum
     ssDone ## Every chunk was read and searched
@@ -97,7 +83,7 @@ type
     ssStopped ## The stop flag was raised
 
   HitFlusher* =
-    proc(hits: var seq[Hit], diagnostics: var seq[string]): bool {.closure, gcsafe.}
+    proc(hits: var seq[LineHit], diagnostics: var seq[string]): bool {.closure, gcsafe.}
     ## Takes the hits and diagnostics gathered so far and leaves both empty.
     ## A call for `flushBytes` may leave them as they are instead; the next
     ## one comes when as much text has gathered again. Returning false stops
@@ -642,7 +628,7 @@ proc searchBuffer(
     searchLen: int,
     path: string,
     firstLine: int,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits: int,
     flush: HitFlusher,
@@ -713,8 +699,7 @@ proc searchBuffer(
         else:
           -1
     searcher.gatheredBytes += text.text.len
-    hits.add Hit(
-      path: path,
+    hits.add LineHit(
       line: line,
       column: matchStart - lineStart,
       text: text.text,
@@ -933,12 +918,12 @@ proc resetFileState(searcher: var Searcher) =
   searcher.bom = false
   searcher.gatheredBytes = 0
 
-proc searchChunks(
+proc searchOpened(
     searcher: var Searcher,
     file: File,
     fd: FileHandle,
     path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits: int,
     stop: WalkSignal,
@@ -1087,36 +1072,12 @@ proc searchChunks(
     lineBase = nextLine
   ssDone
 
-proc searchOpened(
-    searcher: var Searcher,
-    file: File,
-    fd: FileHandle,
-    path: string,
-    hits: var seq[Hit],
-    diagnostics: var seq[string],
-    maxHits: int,
-    stop: WalkSignal,
-    allowBinary: bool,
-    flush: HitFlusher,
-    flushAt, flushBytes: int,
-    stream = false,
-    bufferSize = 0,
-): SearchStatus =
-  ## Searches an open file as `searchChunks` does, and under `countLines`
-  ## adds the file's count at the end, however the search ended.
-  result = searchChunks(
-    searcher, file, fd, path, hits, diagnostics, maxHits, stop, allowBinary, flush,
-    flushAt, flushBytes, stream, bufferSize,
-  )
-  if searcher.countLines and searcher.hitsProduced > 0:
-    hits.add Hit(kind: hkCount, path: path, count: searcher.hitsProduced)
-
 proc searchFileBody(
     searcher: var Searcher,
     rootDir: RootDirHandle,
     dir: RootDirHandle,
     name, absPath, path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits: int,
     stop: WalkSignal,
@@ -1172,7 +1133,7 @@ proc searchFileBody(
 proc searchFile*(
     searcher: var Searcher,
     absPath, path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits = 0,
     stop: WalkSignal = nil,
@@ -1182,9 +1143,10 @@ proc searchFile*(
     flushBytes = 0,
     followSymlinks = true,
 ): SearchStatus =
-  ## Searches the file at `absPath` and appends its hits to `hits`, in line
-  ## order. `path` is what each hit and each diagnostic names, so the caller
-  ## can pass a path relative to its root. `maxHits` caps the hits added by
+  ## Searches the file at `absPath` and appends its matching lines to `hits`,
+  ## in line order, or under `countLines` counts them in `hitsProduced`
+  ## instead. `path` is what each diagnostic names, so the caller can pass a
+  ## path relative to its root. `maxHits` caps the hits added by
   ## this call; a match past it stops the file without being added and
   ## reports `ssCut`, so a file with exactly `maxHits` hits ends as `ssDone`.
   ## Unreadable files, a line over 16 MiB and the matcher's step limit become
@@ -1234,7 +1196,7 @@ proc searchFileBelow*(
     searcher: var Searcher,
     rootDir: RootDirHandle,
     absPath, path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits = 0,
     stop: WalkSignal = nil,
@@ -1248,7 +1210,7 @@ proc searchFileBelow*(
   ## walk listed it is refused instead of followed. `absPath` names the same
   ## file; it is used on Windows, where a walk keeps no root handle, and when
   ## `rootDir` is `noRootDirHandle`; on POSIX with a real `rootDir` it goes
-  ## unread and may be "". `path` is what each hit and each diagnostic names.
+  ## unread and may be "". `path` is what each diagnostic names.
   ##
   ## Every directory below the root has to stay readable while the call runs,
   ## since it is opened again.
@@ -1276,7 +1238,7 @@ proc searchFileAt*(
     searcher: var Searcher,
     dir: RootDirHandle,
     name, absPath, path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits = 0,
     stop: WalkSignal = nil,
@@ -1290,7 +1252,7 @@ proc searchFileAt*(
   ## and a link swapped in for the last component is refused. `absPath` names
   ## the same file and is used on Windows, where a walk keeps no directory
   ## handle; on POSIX with a real `dir` it goes unread and may be "". `path`
-  ## is what each hit and each diagnostic names.
+  ## is what each diagnostic names.
   ##
   ## The rest works as in `searchFile`.
   searchFileBody(
@@ -1315,7 +1277,7 @@ proc searchStream*(
     searcher: var Searcher,
     file: File,
     path: string,
-    hits: var seq[Hit],
+    hits: var seq[LineHit],
     diagnostics: var seq[string],
     maxHits = 0,
     stop: WalkSignal = nil,
@@ -1326,7 +1288,7 @@ proc searchStream*(
     bufferSize = 0,
 ): SearchStatus =
   ## Searches what is left to read of `file`, such as standard input, and
-  ## leaves it open. `path` is what each hit and each diagnostic names.
+  ## leaves it open. `path` is what each diagnostic names.
   ##
   ## The file's descriptor is read directly, one system call at a time, so a
   ## line from a pipe is searched as soon as it arrives. Bytes that Nim's

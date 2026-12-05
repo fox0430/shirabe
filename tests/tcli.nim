@@ -268,7 +268,11 @@ suite "cli output":
     defer:
       fixture.remove()
     let outPath = fixture.path("out")
-    let hits = @[Hit(path: "a.txt", line: 2, column: 3, text: "abc")]
+    let hits = @[
+      FileHits(
+        path: "a.txt", lines: @[LineHit(line: 2, column: 3, text: "abc")], count: 1
+      )
+    ]
     var format =
       HitFormat(showPath: true, prefix: "r" & DirSep, lineNumber: true, column: true)
     var outFile = open(outPath, fmWrite)
@@ -304,27 +308,56 @@ suite "cli output":
     var outFile = open(outPath, fmWrite)
     writeHits(
       outFile,
-      [Hit(path: "a.txt", line: 2, column: 3, text: "abc")],
+      [
+        FileHits(
+          path: "a.txt", lines: @[LineHit(line: 2, column: 3, text: "abc")], count: 1
+        )
+      ],
       HitFormat(lineNumber: true, column: true),
     )
     outFile.close()
     check readFile(outPath) == "2:4:abc\n"
+
+  test "a binary stop after the lines":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let outPath = fixture.path("out")
+    let hits = @[
+      FileHits(path: "a.txt", lines: @[LineHit(line: 2, text: "abc")], count: 1),
+      FileHits(path: "a.txt", binaryStop: true, nulOffset: 70),
+    ]
+    var outFile = open(outPath, fmWrite)
+    writeHits(outFile, hits, HitFormat(showPath: true, prefix: "r" & DirSep))
+    outFile.close()
+    check readFile(outPath) ==
+      "r" & DirSep & "a.txt:abc\n" & "r" & DirSep &
+      "a.txt: WARNING: stopped searching binary file after match " &
+      "(found \"\\0\" byte around offset 70)\n"
 
   test "count lines":
     let fixture = newFixture()
     defer:
       fixture.remove()
     let outPath = fixture.path("out")
-    let hits = @[Hit(path: "a.txt"), Hit(path: "a.txt"), Hit(path: "b.txt")]
+    # As in rg, a file that stopped at a NUL after its hits gets no count.
+    # The groups of a file in a row add up to one count.
+    let hits = @[
+      FileHits(path: "a.txt", count: 2),
+      FileHits(path: "c.txt", count: 3),
+      FileHits(path: "c.txt", count: 4, binaryStop: true, nulOffset: 9),
+      FileHits(path: "b.txt", count: 256),
+      FileHits(path: "b.txt", count: 1),
+    ]
     var outFile = open(outPath, fmWrite)
     writeCounts(outFile, hits, HitFormat(showPath: true, prefix: "r" & DirSep))
     outFile.close()
-    check readFile(outPath) == "r" & DirSep & "a.txt:2\n" & "r" & DirSep & "b.txt:1\n"
+    check readFile(outPath) == "r" & DirSep & "a.txt:2\n" & "r" & DirSep & "b.txt:257\n"
 
     outFile = open(outPath, fmWrite)
     writeCounts(outFile, hits, HitFormat())
     outFile.close()
-    check readFile(outPath) == "2\n1\n"
+    check readFile(outPath) == "2\n257\n"
 
 suite "cli main":
   test "help":
