@@ -10,10 +10,41 @@ import ./[pool, searcher]
 import ./walk
 import ./ignore/override
 
-const
-  NimblePkgVersion {.strdefine.} = ""
+proc nimbleVersion(): string {.compileTime.} =
+  ## The `version = "..."` value of shirabe.nimble, so the version lives in one
+  ## place. It sits next to `src` in the repository, and next to the package's
+  ## top module where nimble installs the package (nimble puts the contents of
+  ## `srcDir` at the package's root).
+  # The paths are joined by hand: `/` and `parentDir` use the target's
+  # separators, so `--os:windows` on a POSIX host would look up a path the host
+  # cannot open.
+  let source = currentSourcePath()
+  let here = source[0 ..< max(source.rfind('/'), source.rfind('\\'))]
+  var path = ""
+  # The installed layout's path goes first. In the repository it would be
+  # `src/shirabe.nimble`, which never exists, whereas the repository's path in
+  # an installed package points outside the package, at whatever holds it.
+  for candidate in [here & "/../shirabe.nimble", here & "/../../shirabe.nimble"]:
+    if fileExists(candidate):
+      path = candidate
+      break
+  if path.len == 0:
+    raiseAssert "shirabe.nimble is not beside the sources; the version is " &
+      "read from it, so build from a full checkout or an installed package"
+  for line in staticRead(path).splitLines:
+    # Only an unindented line is the package's own; an indented one sits in a
+    # task or a branch.
+    let parts = line.split('=', maxsplit = 1)
+    if parts.len == 2 and parts[0].strip(leading = false) == "version":
+      # Only the quoted string counts, so a comment after it is left out.
+      let value = parts[1].strip
+      let close = value.find('"', start = 1)
+      if value.startsWith('"') and close > 0:
+        return value[1 ..< close]
+  raiseAssert "shirabe.nimble has no version line"
 
-  shirabeVersion* = if NimblePkgVersion.len > 0: NimblePkgVersion else: "0.1.0"
+const
+  shirabeVersion* = nimbleVersion()
 
   exitUsage* = 2
 
