@@ -40,9 +40,15 @@ proc searchFixture(
     maxLineBytes = 0,
     stop: WalkSignal = nil,
     chunkSize = 0,
+    countLines = false,
 ): SearchOutcome =
-  var options =
-    SearchOptions(pattern: pattern, fixed: fixed, caseMode: caseMode, crlf: crlf)
+  var options = SearchOptions(
+    pattern: pattern,
+    fixed: fixed,
+    caseMode: caseMode,
+    crlf: crlf,
+    countLines: countLines,
+  )
   if maxLineBytes > 0:
     options.maxLineBytes = maxLineBytes
   var searcher = newSearcher(options)
@@ -172,6 +178,61 @@ suite "hits":
     check outcome.hits[0].path == "sample.txt"
     check outcome.hits[0].textStart == 0
     check not outcome.hits[0].truncated
+
+  test "countLines adds one count at the end and no line":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("sample.txt", "alpha beta\nzero\nbeta beta\nbeta")
+    discard fixture.file("none.txt", "alpha\n")
+
+    let outcome = searchFixture(fixture, "sample.txt", "beta", countLines = true)
+    check outcome.status == ssDone
+    check outcome.hits.len == 1
+    check outcome.hits[0].kind == hkCount
+    check outcome.hits[0].path == "sample.txt"
+    check outcome.hits[0].count == 3
+
+    # Chunks that end inside the file add to one count.
+    let chunked =
+      searchFixture(fixture, "sample.txt", "beta", chunkSize = 8, countLines = true)
+    check chunked.hits.len == 1
+    check chunked.hits[0].count == 3
+
+    let cut =
+      searchFixture(fixture, "sample.txt", "beta", maxHits = 2, countLines = true)
+    check cut.status == ssCut
+    check cut.hits.len == 1
+    check cut.hits[0].count == 2
+
+    let empty = searchFixture(fixture, "none.txt", "beta", countLines = true)
+    check empty.status == ssDone
+    check empty.hits.len == 0
+
+  test "countLines calls the flush with no hits every flushAt lines":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let path = fixture.file("many.txt", "hit\n".repeat(10))
+    var options = defaultSearchOptions("hit")
+    options.countLines = true
+    var searcher = newSearcher(options)
+    var calls = 0
+    let flush: HitFlusher = proc(
+        hits: var seq[Hit], diagnostics: var seq[string]
+    ): bool {.closure, gcsafe.} =
+      check hits.len == 0
+      inc calls
+      calls < 2
+    var hits: seq[Hit]
+    var diagnostics: seq[string]
+    let status = searchFile(
+      searcher, path, "many.txt", hits, diagnostics, flush = flush, flushAt = 4
+    )
+    check status == ssStopped
+    check calls == 2
+    check hits.len == 1
+    check hits[0].count == 8
 
   test "line numbers are 1-based and a final line needs no newline":
     let fixture = newFixture()

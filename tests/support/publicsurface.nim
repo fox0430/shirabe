@@ -39,6 +39,7 @@ static:
   doAssert declared(HitKind)
   doAssert declared(hkMatch)
   doAssert declared(hkBinaryStop)
+  doAssert declared(hkCount)
   doAssert declared(newPool)
   doAssert declared(startFiles)
   doAssert declared(startSearch)

@@ -140,6 +140,9 @@ try:
       of hkBinaryStop:
         # The file's hits came before a NUL, where its search stopped.
         echo hit.path, ": binary from offset ", hit.nulOffset
+      of hkCount:
+        # Only with `countLines`.
+        echo hit.path, ": ", hit.count
     if hits.len == 0:
       if run.state() != rsRunning:
         break
@@ -173,7 +176,8 @@ offset of the first match. `text` is cut to `maxLineBytes` (512 by default),
 with `truncated` set and `textStart` giving its offset in the line. In a UTF-16
 file, `column` and `textStart` count bytes of the line decoded to UTF-8.
 `ending` is `leLf`, `leNone` at the end of the file, or under `crlf` `leCrLf`
-or `leCr`; `text` leaves out the `\r`.
+or `leCr`; `text` leaves out the `\r`. With `countLines`, a file hands over one
+`hkCount` hit instead, with its number of matching lines in `count`.
 
 `state` is `rsRunning` while results are left to take, even if the work is done;
 after that it is `rsDone`, `rsCut` (a limit was reached) or `rsStopped`.
@@ -237,6 +241,7 @@ Every path counts them first against the limits above.
 | `crlf` | `false` | `$` matches before a line-final `\r`, and `.` does not match it |
 | `maxHits` | `0` | Most hits the run keeps; zero means no limit |
 | `maxLineBytes` | `512` | Most bytes of a line kept in a hit's `text`; not a read limit |
+| `countLines` | `false` | Hand over one count per file instead of its lines; `maxHits` still counts lines |
 
 `maxFiles` of `startFiles` limits the paths; zero means no limit.
 

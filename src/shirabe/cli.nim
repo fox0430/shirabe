@@ -294,6 +294,7 @@ proc parseArgs*(args: openArray[string]): CliOptions =
       result.column = true
     elif arg == "-c" or arg == "--count":
       result.count = true
+      result.search.countLines = true
     elif arg == "--crlf":
       result.search.crlf = true
     else:
@@ -391,10 +392,14 @@ proc addHitEnd(buf: var string, format: HitFormat, hit: Hit) =
     buf.add(if format.crlf: "\r\n" else: "\n")
 
 proc addHit(buf: var string, format: HitFormat, hit: Hit) =
-  ## Appends the line `writeHits` prints for `hit`.
-  if hit.kind == hkBinaryStop:
+  ## Appends the line `writeHits` prints for `hit`. A count prints nothing
+  ## here; `writeCounts` prints it.
+  case hit.kind
+  of hkBinaryStop:
     addBinaryStop(buf, format, hit)
-  else:
+  of hkCount:
+    discard
+  of hkMatch:
     addHitStart(buf, format, hit)
     buf.add hit.text
     addHitEnd(buf, format, hit)
@@ -420,9 +425,12 @@ proc writeCounts*(outFile: File, hits: openArray[Hit], format: HitFormat) =
     var count = 0
     var stopped = false
     while i < hits.len and hits[i].path == path:
-      if hits[i].kind == hkBinaryStop:
+      case hits[i].kind
+      of hkBinaryStop:
         stopped = true
-      else:
+      of hkCount:
+        count += hits[i].count
+      of hkMatch:
         inc count
       inc i
     if not stopped:
@@ -481,7 +489,7 @@ proc put(output: Output, hit: Hit, format: HitFormat) =
   ## once `sendSize` bytes wait. Does nothing once a write failed.
   if output.error != 0:
     return
-  if hit.kind != hkBinaryStop and hit.text.len >= sendSize:
+  if hit.kind == hkMatch and hit.text.len >= sendSize:
     addHitStart(output.buf, format, hit)
     output.send()
     writing(output):
@@ -645,7 +653,9 @@ proc searchOneFile(
     diags.setLen(0)
     output.error == 0 and noteOffset < 0
   # One hit at a time, so a line from a chunk before the first NUL is
-  # already printed when the file turns out to be binary.
+  # already printed when the file turns out to be binary. A count prints
+  # nothing until the end, so it needs no flush on the way.
+  let flushAt = if opts.count: 0 else: 1
   if input != nil:
     # rg reads standard input through an 8 KiB buffer, so its first chunk
     # ends in the first 8 KiB when they hold a newline: a line printed from
@@ -660,7 +670,7 @@ proc searchOneFile(
       maxHits = opts.search.maxHits,
       allowBinary = true,
       flush = flush,
-      flushAt = 1,
+      flushAt = flushAt,
       bufferSize = stdinBufferSize,
     )
   elif special:
@@ -676,7 +686,7 @@ proc searchOneFile(
           maxHits = opts.search.maxHits,
           allowBinary = true,
           flush = flush,
-          flushAt = 1,
+          flushAt = flushAt,
         )
       finally:
         close(file)
@@ -693,7 +703,7 @@ proc searchOneFile(
       maxHits = opts.search.maxHits,
       allowBinary = true,
       flush = flush,
-      flushAt = 1,
+      flushAt = flushAt,
     )
   discard flush(hits, diagnostics)
   if opts.count:
@@ -827,17 +837,19 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
             if counting and hit.path == countPath:
               dec found, countTotal
               counting = false
-          elif counting and hit.path == countPath:
-            inc countTotal
-            inc found
+            continue
+          let lines = if hit.kind == hkCount: hit.count else: 1
+          if counting and hit.path == countPath:
+            inc countTotal, lines
+            inc found, lines
           else:
             if counting:
               addCount(output.buf, format, countPath, countTotal)
               output.sendIfFull()
             countPath = hit.path
-            countTotal = 1
+            countTotal = lines
             counting = true
-            inc found
+            inc found, lines
       else:
         for hit in hits:
           if hit.kind == hkMatch:
