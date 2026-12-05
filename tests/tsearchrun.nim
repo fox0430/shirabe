@@ -45,6 +45,7 @@ proc searchTree(
     maxHits = 0,
     maxPerTake = 1000,
     threads = 1,
+    countLines = false,
 ): SearchOutcome =
   let workers = newPool(threads)
   var opts = defaultSearchOptions(pattern)
@@ -52,6 +53,7 @@ proc searchTree(
   opts.caseMode = caseMode
   opts.crlf = crlf
   opts.maxHits = maxHits
+  opts.countLines = countLines
   var run = startSearch(workers, root, walk, opts)
   result = drain(run, maxPerTake)
 
@@ -285,6 +287,64 @@ suite "search run":
     let parallel = searchTree(fixture.root, "beta", threads = 4)
     check parallel.state == rsDone
     check parallel.hits.len == 4
+
+  test "countLines hands one count over for each file that matched":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let filler = "a".repeat(70_000)
+    discard fixture.file("a.txt", "beta\nbeta\n" & filler & "\n\0beta\n")
+    discard fixture.file("b.txt", "alpha\n")
+    discard fixture.file("c.txt", "beta\nalpha\nbeta beta\nbeta\n")
+
+    let res = searchTree(fixture.root, "beta", sortedOptions(), countLines = true)
+    check res.state == rsDone
+    check res.hits.len == 3
+    check res.hits[0].kind == hkCount
+    check res.hits[0].path == "a.txt"
+    check res.hits[0].count == 2
+    check res.hits[0].text == ""
+    check res.hits[1].kind == hkBinaryStop
+    check res.hits[1].path == "a.txt"
+    check res.hits[2].kind == hkCount
+    check res.hits[2].path == "c.txt"
+    check res.hits[2].count == 3
+
+    let parallel = searchTree(fixture.root, "beta", threads = 4, countLines = true)
+    check parallel.state == rsDone
+    var total = 0
+    for hit in parallel.hits:
+      if hit.kind == hkCount:
+        total += hit.count
+    check total == 5
+
+  test "countLines keeps maxHits as lines":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt", "beta\nbeta\nbeta\n")
+    discard fixture.file("b.txt", "beta\nbeta\n")
+
+    # The cut falls inside the second file, which keeps the lines that fit.
+    let cut =
+      searchTree(fixture.root, "beta", sortedOptions(), maxHits = 4, countLines = true)
+    check cut.state == rsCut
+    check cut.hits.len == 2
+    check cut.hits[0].count == 3
+    check cut.hits[1].path == "b.txt"
+    check cut.hits[1].count == 1
+
+    # The limit ends with the first file; the second has a line past it.
+    let probed =
+      searchTree(fixture.root, "beta", sortedOptions(), maxHits = 3, countLines = true)
+    check probed.state == rsCut
+    check probed.hits.len == 1
+    check probed.hits[0].count == 3
+
+    let exact =
+      searchTree(fixture.root, "beta", sortedOptions(), maxHits = 5, countLines = true)
+    check exact.state == rsDone
+    check exact.hits.len == 2
 
   test "a tree with no match finishes empty":
     let fixture = newFixture()

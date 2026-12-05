@@ -734,6 +734,28 @@ proc runFilesJob(s: ptr FilesRunShared, helper: bool) {.gcsafe.} =
   finally:
     finishFilesJob(s, batch, diagnostics, helper, left)
 
+proc lineCount(hit: Hit): int =
+  ## The matching lines `hit` stands for.
+  case hit.kind
+  of hkMatch: 1
+  of hkCount: hit.count
+  of hkBinaryStop: 0
+
+proc keepLines(hits: var seq[Hit], room: int) =
+  ## Cuts `hits` to the first `room` lines they stand for; a count that
+  ## passes it keeps the lines that fit.
+  var kept = 0
+  var i = 0
+  while i < hits.len and kept < room:
+    let lines = lineCount(hits[i])
+    if kept + lines > room:
+      hits[i].count = room - kept
+      kept = room
+    else:
+      kept += lines
+    inc i
+  hits.setLen(i)
+
 proc putHits(s: ptr SearchRunShared, hits: var seq[Hit], cut: bool): bool =
   ## Appends `hits` under the core lock, keeping at most `maxHits` in the
   ## run. Returns true when this cuts the run: `cut` asks for it, or a hit
@@ -741,13 +763,15 @@ proc putHits(s: ptr SearchRunShared, hits: var seq[Hit], cut: bool): bool =
   ## other jobs end at their next look at it.
   let core = addr s.core
   result = cut
-  # A file's binary stop marker ends its push and is not a hit to count.
-  let marked = hits.len > 0 and hits[^1].kind == hkBinaryStop
-  var matches = hits.len - ord(marked)
+  # A file's binary stop marker ends its push and is not a hit to count; a
+  # count stands for its lines.
+  var matches = 0
+  for hit in hits:
+    matches += lineCount(hit)
   if s.maxHits > 0:
     let room = max(0, s.maxHits - s.kept.load())
     if matches > room:
-      hits.setLen(room)
+      keepLines(hits, room)
       matches = room
       result = true
   if hits.len > 0:
@@ -868,6 +892,10 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     ): bool {.gcsafe.} =
       # A part of a long file goes out now, so the file is not held in
       # memory whole; the queue is this job's until the rest follows.
+      if batch.len == 0 and diags.len == 0:
+        # A call for counted lines, which hold no text; it still tells the
+        # file to stop when another job cut or stopped the run.
+        return not s.core.stopFlag.load()
       if not s.inline and not streaming and batch.len < streamHits:
         # Called for the text alone. The other jobs would wait for the rest
         # of the file, so it stays here while the run can hold it.

@@ -72,6 +72,10 @@ type
       ## there and kept the hits before it. It follows the file's last hit,
       ## and only `path` and `nulOffset` are set. `searchFile` never adds
       ## one; a search run does, from `binaryStopped`.
+    hkCount
+      ## Not a line: under `countLines`, the number of the file's matching
+      ## lines, in `count`. Only `path` and `count` are set. It is the file's
+      ## last hit, before a binary stop marker.
 
   Hit* = object
     kind*: HitKind
@@ -85,6 +89,7 @@ type
     truncated*: bool
     ending*: LineEnd
     nulOffset*: int ## For `hkBinaryStop`, the offset of the NUL in the read stream
+    count*: int ## For `hkCount`, the matching lines
 
   SearchStatus* = enum
     ssDone ## Every chunk was read and searched
@@ -96,7 +101,8 @@ type
     ## Takes the hits and diagnostics gathered so far and leaves both empty.
     ## A call for `flushBytes` may leave them as they are instead; the next
     ## one comes when as much text has gathered again. Returning false stops
-    ## the file with `ssStopped`.
+    ## the file with `ssStopped`. Under `countLines` it is called once
+    ## `flushAt` lines have been counted since the last call, with no hits.
 
   Searcher* = object
     ## Built by `newSearcher`; the search entry points raise `ValueError` on
@@ -107,6 +113,7 @@ type
     busy: bool ## A search is running; a second one would reset its state
     cap: int
     crlf: bool
+    countLines: bool
     gatheredBytes: int ## Text of the hits gathered since the flush was last called
     binary*: bool ## The last search saw a NUL and searched past it
     binaryOffset*: int ## Offset of the first NUL in the read stream, or -1
@@ -117,7 +124,10 @@ type
       ## Once `binary` is set, the offset in the read stream of the first NUL
       ## in the line of the hit added last, or -1 when that line has none.
       ## With `flushAt = 1` the flush sees it for the hit it is handed.
-    hitsProduced*: int ## Hits the last search added, flushed ones included
+      ## Not tracked under `countLines`, where it stays -1.
+    hitsProduced*: int
+      ## Hits the last search added, flushed ones included; under
+      ## `countLines`, the matching lines it counted
     bom*: bool ## The last search read a byte order mark and dropped it
 
   Encoding = enum
@@ -646,8 +656,9 @@ proc searchBuffer(
   ## `boCut` and is not added. `flush` is called once a positive `flushAt`
   ## of hits or a positive `flushBytes` of their text has gathered, whichever
   ## comes first. `nextLine` is the number of the line that follows the last
-  ## newline, for the carried tail; once `maxHits` hits are in, it stops
-  ## counting and no longer holds a line number, so it must not be read.
+  ## newline, for the carried tail; once `maxHits` hits are in, and under
+  ## `countLines`, it stops counting and no longer holds a line number, so it
+  ## must not be read.
   var pos = 0
   var line = firstLine
   while pos < searchLen:
@@ -659,15 +670,26 @@ proc searchBuffer(
       return boLimit
     let full = maxHits > 0 and searcher.hitsProduced >= maxHits
     if found.isNone:
-      # Past the limit a match only cuts the file and adds no hit, so the
-      # line numbers are not needed.
-      if not full:
+      # Past the limit a match only cuts the file and adds no hit, and a
+      # count reads no line number, so the line numbers are not needed.
+      if not full and not searcher.countLines:
         line += countNewlines(bytes, pos, searchLen)
       break
     if full:
       return boCut
     let span = found.get
     let matchStart = span.a
+    if searcher.countLines:
+      # Only the end of the line is needed, to search on past it.
+      let lineEnd = indexOfByte(bytes, '\n', matchStart, searchLen)
+      inc searcher.hitsProduced
+      if flush != nil and flushAt > 0 and searcher.hitsProduced mod flushAt == 0:
+        if not flush(hits, diagnostics):
+          return boStopped
+      if lineEnd < 0:
+        break
+      pos = lineEnd + 1
+      continue
     var lineStart = pos
     let lastNl = lastIndexOfByte(bytes, '\n', pos, matchStart)
     if lastNl >= 0:
@@ -725,6 +747,7 @@ proc newSearcher*(options: SearchOptions): Searcher {.raises: [PatternError].} =
   result.initialized = true
   result.cap = textCap(options)
   result.crlf = options.crlf
+  result.countLines = options.countLines
   result.binaryOffset = -1
   result.hitNulOffset = -1
 
@@ -910,7 +933,7 @@ proc resetFileState(searcher: var Searcher) =
   searcher.bom = false
   searcher.gatheredBytes = 0
 
-proc searchOpened(
+proc searchChunks(
     searcher: var Searcher,
     file: File,
     fd: FileHandle,
@@ -1064,6 +1087,30 @@ proc searchOpened(
     lineBase = nextLine
   ssDone
 
+proc searchOpened(
+    searcher: var Searcher,
+    file: File,
+    fd: FileHandle,
+    path: string,
+    hits: var seq[Hit],
+    diagnostics: var seq[string],
+    maxHits: int,
+    stop: WalkSignal,
+    allowBinary: bool,
+    flush: HitFlusher,
+    flushAt, flushBytes: int,
+    stream = false,
+    bufferSize = 0,
+): SearchStatus =
+  ## Searches an open file as `searchChunks` does, and under `countLines`
+  ## adds the file's count at the end, however the search ended.
+  result = searchChunks(
+    searcher, file, fd, path, hits, diagnostics, maxHits, stop, allowBinary, flush,
+    flushAt, flushBytes, stream, bufferSize,
+  )
+  if searcher.countLines and searcher.hitsProduced > 0:
+    hits.add Hit(kind: hkCount, path: path, count: searcher.hitsProduced)
+
 proc searchFileBody(
     searcher: var Searcher,
     rootDir: RootDirHandle,
@@ -1166,7 +1213,7 @@ proc searchFile*(
   ## is still being searched, so a file with many matches is not held in
   ## memory whole. Either limit works alone; `flushBytes` counts the `text` of
   ## hits this call added. `hitsProduced` counts what the call added, flushed
-  ## hits included.
+  ## hits included, or under `countLines` the matching lines it counted.
   ##
   ## `followSymlinks` opens `absPath` through a symlink, as a path named on
   ## the command line is searched. A walker passes it false: its files were
