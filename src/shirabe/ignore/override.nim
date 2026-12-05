@@ -599,9 +599,10 @@ proc parseOverrides*(globs: openArray[string]): Overrides =
     let ownSlash = not parsed.get.text.startsWith('/')
     if texts.len <= maxListedPatterns:
       for text in texts:
-        m.patterns.add parsed.get.withText(
-          if ownSlash and text.startsWith('/'): "" else: text
-        )
+        var pattern =
+          parsed.get.withText(if ownSlash and text.startsWith('/'): "" else: text)
+        pattern.compile
+        m.patterns.add move(pattern)
     else:
       m.nodes.add GlobNode(child: -1, sibling: -1)
       var index = initTable[TokenKey, int32]()
