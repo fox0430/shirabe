@@ -422,6 +422,10 @@ when defined(shirabeTestHooks):
     ## Reports how many repositories a stack's arena holds.
     if stack.arena == nil: 0 else: stack.arena.repos.len
 
+  proc boxCount*(arena: ptr IgnoreArena): int =
+    ## Reports how many rule boxes an arena holds.
+    if arena == nil: 0 else: arena.boxes.len
+
 proc resetLevel(level: ptr LevelNode) =
   ## Empties a level a stack left, so it can be filled for another
   ## directory. Anything left behind would otherwise leak into the next
@@ -545,6 +549,25 @@ proc allocRulesBox(arena: ptr IgnoreArena): ptr RulesBox =
   withLock arena.lock:
     result = newNode(RulesBox, arena.keptBoxes)
     arena.boxes.add result
+
+proc freeRulesBoxes(arena: ptr IgnoreArena, boxes: openArray[ptr RulesBox]) =
+  ## Takes boxes out of the arena and frees them. Only a stack that failed
+  ## to build calls this, for boxes no other stack has seen.
+  withLock arena.lock:
+    for box in boxes:
+      let at = arena.boxes.find(box)
+      if at >= 0:
+        arena.boxes.del(at)
+      when not defined(gcDestructors):
+        for i in 0 ..< arena.keptBoxes.len:
+          if cast[ptr RulesBox](arena.keptBoxes[i]) == box:
+            arena.keptBoxes.del(i)
+            break
+  for box in boxes:
+    box.rules = IgnoreRules()
+    box.path = ""
+    box.next = nil
+    freeNode(box)
 
 const
   maxIgnoreFileBytes = 8 * 1024 * 1024
@@ -1069,6 +1092,19 @@ proc newIgnoreStack*(
   var ready = false
   defer:
     if not ready:
+      # `warn` may raise. The boxes this call made are known to no other
+      # stack, and the arena frees boxes only with itself, so they are freed
+      # here rather than left to pile up in a shared arena.
+      var made: seq[ptr RulesBox]
+      var box = result.namedRules
+      while box != nil:
+        made.add box
+        box = box.next
+      if result.globalRules != nil:
+        made.add result.globalRules
+      freeRulesBoxes(result.arena, made)
+      result.namedRules = nil
+      result.globalRules = nil
       releaseStack(result)
   let canonical = canonicalRoot(root, diagnostics)
   # Without an absolute root the ancestors are unknown, so only the root's

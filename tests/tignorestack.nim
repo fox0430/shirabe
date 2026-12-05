@@ -553,6 +553,60 @@ suite "arena lifetime":
     check second.match("a.log", false) == imIgnored
     closeIgnoreStack(second)
 
+  test "a warning that raises while building a stack keeps no rule box":
+    # A caller may turn a warning into an exception. The boxes of the named
+    # and global files are then freed, so building again and again on a
+    # shared arena holds nothing more.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    createDir(isolated.xdgConfigHome / "git")
+    writeFile(isolated.xdgConfigHome / "git" / "ignore", "*.glob\n")
+    let named = isolated.root / "named-ignore"
+    # A line over the 4 KiB limit is skipped with a warning.
+    let long = repeat('x', 5000) & "\n"
+    writeFile(named, "*.log\n")
+    discard fixture.gitDir(".git")
+    let arena = newIgnoreArena()
+    defer:
+      freeIgnoreArena(arena)
+    let raising: IgnoreWarning = proc(message: string) {.closure, gcsafe.} =
+      raise newException(ValueError, message)
+    var diagnostics: seq[string]
+
+    proc build(warn: IgnoreWarning): IgnoreStack =
+      newIgnoreStack(
+        fixture.root,
+        allIgnoreSources,
+        diagnostics,
+        tableLookup(isolated.env),
+        windows = false,
+        arena = arena,
+        warn = warn,
+        ignoreFilePaths = [named],
+      )
+
+    # The named file warns before the root is entered, and the root's own
+    # .ignore warns while it is entered, after the boxes are in use.
+    for (namedText, rootText) in [(long & "*.log\n", ""), ("*.log\n", long)]:
+      writeFile(named, namedText)
+      writeFile(fixture.path(".ignore"), rootText)
+      for i in 0 ..< 20:
+        expect ValueError:
+          discard build(raising)
+      check boxCount(arena) == 0
+
+    # Without the raise the stack keeps both boxes and uses them.
+    var stack = build(nil)
+    check boxCount(arena) == 2
+    check stack.match("a.log", false) == imIgnored
+    check stack.match("a.glob", false) == imIgnored
+    closeIgnoreStack(stack)
+    check diagnostics.len == 1
+
 suite "repository reuse":
   test "a walk on one thread keeps no repository it left":
     let fixture = newFixture()
