@@ -87,8 +87,8 @@ requires "shirabe >= 0.1.0"
 ## Public API
 
 `import pkg/shirabe` exports the handle API: `Pool`, `FilesRun`,
-`SearchRun`, `RunState`, `WalkOptions`, `SearchOptions`, `CaseMode`, `Hit`,
-`HitKind`, `LineEnd`, `PatternError`, `GlobError`, `IgnoreSource`,
+`SearchRun`, `RunState`, `WalkOptions`, `SearchOptions`, `CaseMode`,
+`FileHits`, `LineHit`, `LineEnd`, `PatternError`, `GlobError`, `IgnoreSource`,
 `allIgnoreSources`, `defaultWalkOptions`, `newPool`, `startFiles`,
 `startSearch` and the handle operations `take`, `wait`, `state`,
 `diagnostics`, `warnings`, `stop` and `settle`. The lower-level `walkFiles` and
@@ -132,18 +132,16 @@ try:
     SearchOptions(pattern: "todo", caseMode: cmSmart, maxHits: 100_000),
   )
   while true:
-    let hits = run.take(1000)
-    for hit in hits:
-      case hit.kind
-      of hkMatch:
-        echo hit.path, ":", hit.line, ":", hit.column, ": ", hit.text
-      of hkBinaryStop:
+    # Up to 1000 lines in groups of one file; a group without lines, such as
+    # a count under `countLines`, counts as one.
+    let groups = run.take(1000)
+    for group in groups:
+      for hit in group.lines:
+        echo group.path, ":", hit.line, ":", hit.column, ": ", hit.text
+      if group.binaryStop:
         # The file's hits came before a NUL, where its search stopped.
-        echo hit.path, ": binary from offset ", hit.nulOffset
-      of hkCount:
-        # Only with `countLines`.
-        echo hit.path, ": ", hit.count
-    if hits.len == 0:
+        echo group.path, ": binary from offset ", group.nulOffset
+    if groups.len == 0:
       if run.state() != rsRunning:
         break
       run.wait()
@@ -171,13 +169,22 @@ for the jobs still at work, so `diagnostics` and `warnings` keep their
 messages, and tells whether they all ended; `settle(high(int))` waits until
 they do.
 
-A hit is one matching line. `line` is 1-based; `column` is the 0-based byte
-offset of the first match. `text` is cut to `maxLineBytes` (512 by default),
-with `truncated` set and `textStart` giving its offset in the line. In a UTF-16
-file, `column` and `textStart` count bytes of the line decoded to UTF-8.
-`ending` is `leLf`, `leNone` at the end of the file, or under `crlf` `leCrLf`
-or `leCr`; `text` leaves out the `\r`. With `countLines`, a file hands over one
-`hkCount` hit instead, with its number of matching lines in `count`.
+A search hands its hits over in groups of one file: a `FileHits` holds the
+file's `path`, its matching lines in `lines` and their number in `count`. A file
+may come in several groups in a row, as a long one goes over in parts and
+`take` splits a group at its limit, so a group whose `path` differs from the
+one before starts the next file. `take` counts lines, and a group without lines
+as one. A file whose search stopped at a NUL after a match ends with a group
+that sets `binaryStop`, with the NUL's offset in `nulOffset`; it may hold no
+lines. With `countLines`, a file that matched hands over one group without
+lines instead, with its number of matching lines in `count`.
+
+A `LineHit` is one matching line. `line` is 1-based; `column` is the 0-based
+byte offset of the first match. `text` is cut to `maxLineBytes` (512 by
+default), with `truncated` set and `textStart` giving its offset in the line.
+In a UTF-16 file, `column` and `textStart` count bytes of the line decoded to
+UTF-8. `ending` is `leLf`, `leNone` at the end of the file, or under `crlf`
+`leCrLf` or `leCr`; `text` leaves out the `\r`.
 
 `state` is `rsRunning` while results are left to take, even if the work is done;
 after that it is `rsDone`, `rsCut` (a limit was reached) or `rsStopped`.

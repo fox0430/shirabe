@@ -35,9 +35,10 @@ type
       ## Cap of a hit's text; zero or less means `defaultMaxLineBytes`.
     countLines*: bool
       ## Count each file's matching lines instead of adding a hit for each:
-      ## a search adds no `hkMatch` hits, and one `hkCount` hit at the end of
-      ## a file that matched. `maxHits` and a `Searcher`'s `maxHits` still
-      ## count lines.
+      ## a search run hands over one group without lines for a file that
+      ## matched, with the number in `count`, and a `Searcher` adds no hits
+      ## and counts them in `hitsProduced`. `maxHits` and a `Searcher`'s
+      ## `maxHits` still count lines.
 
   PatternError* = object of CatchableError
 

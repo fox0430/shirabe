@@ -3,11 +3,38 @@
 import std/[monotimes, times]
 import shirabe/[pool, searcher]
 
-type SearchOutcome* = object
-  hits*: seq[Hit]
-  state*: RunState
-  diagnostics*: seq[string]
-  warnings*: seq[string]
+type
+  PathHit* = object
+    ## A matching line with the path of its group, so tests compare lines
+    ## across files without walking the groups.
+    path*: string
+    line*: int
+    column*: int
+    text*: string
+    textStart*: int
+    truncated*: bool
+    ending*: LineEnd
+
+  SearchOutcome* = object
+    groups*: seq[FileHits] ## As `take` handed them out
+    hits*: seq[PathHit] ## The lines of `groups`, in order
+    state*: RunState
+    diagnostics*: seq[string]
+    warnings*: seq[string]
+
+proc pathHits*(groups: openArray[FileHits]): seq[PathHit] =
+  ## The lines of `groups`, each with its group's path.
+  for group in groups:
+    for hit in group.lines:
+      result.add PathHit(
+        path: group.path,
+        line: hit.line,
+        column: hit.column,
+        text: hit.text,
+        textStart: hit.textStart,
+        truncated: hit.truncated,
+        ending: hit.ending,
+      )
 
 const drainTimeoutMs* = 30_000
   ## A run that goes this long without a hit or an end is a hang, not a slow
@@ -25,7 +52,8 @@ proc drain*(
   var deadline = getMonoTime() + timeout
   while true:
     let batch = run.take(maxPerTake)
-    result.hits.add batch
+    result.hits.add pathHits(batch)
+    result.groups.add batch
     if batch.len > 0:
       deadline = getMonoTime() + timeout
       continue

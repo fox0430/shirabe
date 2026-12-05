@@ -355,21 +355,21 @@ proc addPath(buf: var string, format: HitFormat, path: string) =
     buf.add path
     buf.add(if format.nullTerminated: '\0' else: ':')
 
-proc addBinaryStop(buf: var string, format: HitFormat, hit: Hit) =
+proc addBinaryStop(buf: var string, format: HitFormat, path: string, nulOffset: int) =
   ## rg's note on a file it stopped searching at a NUL after a match. The
   ## path ends with a colon even under `--null`.
   if format.showPath:
     buf.add format.prefix
-    buf.add hit.path
+    buf.add path
     buf.add ": "
   buf.add "WARNING: stopped searching binary file after match " &
     "(found \"\\0\" byte around offset "
-  buf.addInt hit.nulOffset
+  buf.addInt nulOffset
   buf.add ")\n"
 
-proc addHitStart(buf: var string, format: HitFormat, hit: Hit) =
+proc addHitStart(buf: var string, format: HitFormat, path: string, hit: LineHit) =
   ## Appends what comes before the text of a matched line.
-  addPath(buf, format, hit.path)
+  addPath(buf, format, path)
   if format.lineNumber:
     buf.addInt hit.line
     buf.add ':'
@@ -377,7 +377,7 @@ proc addHitStart(buf: var string, format: HitFormat, hit: Hit) =
     buf.addInt hit.column + 1
     buf.add ':'
 
-proc addHitEnd(buf: var string, format: HitFormat, hit: Hit) =
+proc addHitEnd(buf: var string, format: HitFormat, hit: LineHit) =
   ## Appends the terminator of a matched line. rg prints the line with its
   ## own terminator, and ends one at the end of the file with the terminator
   ## it searches for.
@@ -391,23 +391,22 @@ proc addHitEnd(buf: var string, format: HitFormat, hit: Hit) =
   of leNone:
     buf.add(if format.crlf: "\r\n" else: "\n")
 
-proc addHit(buf: var string, format: HitFormat, hit: Hit) =
-  ## Appends the line `writeHits` prints for `hit`. A count prints nothing
-  ## here; `writeCounts` prints it.
-  case hit.kind
-  of hkBinaryStop:
-    addBinaryStop(buf, format, hit)
-  of hkCount:
-    discard
-  of hkMatch:
-    addHitStart(buf, format, hit)
-    buf.add hit.text
-    addHitEnd(buf, format, hit)
+proc addHit(buf: var string, format: HitFormat, path: string, hit: LineHit) =
+  ## Appends the line `writeHits` prints for `hit`, a line of `path`.
+  addHitStart(buf, format, path, hit)
+  buf.add hit.text
+  addHitEnd(buf, format, hit)
 
-proc writeHits*(outFile: File, hits: openArray[Hit], format: HitFormat) =
+proc writeHits*(outFile: File, groups: openArray[FileHits], format: HitFormat) =
+  ## Prints the lines of `groups`, and rg's note after a file's last group
+  ## when it stopped at a NUL. A count prints nothing here; `writeCounts`
+  ## prints it.
   var buf: string
-  for hit in hits:
-    addHit(buf, format, hit)
+  for group in groups:
+    for hit in group.lines:
+      addHit(buf, format, group.path, hit)
+    if group.binaryStop:
+      addBinaryStop(buf, format, group.path, group.nulOffset)
   outFile.write buf
 
 proc addCount(buf: var string, format: HitFormat, path: string, count: int) =
@@ -415,25 +414,28 @@ proc addCount(buf: var string, format: HitFormat, path: string, count: int) =
   buf.addInt count
   buf.add '\n'
 
-proc writeCounts*(outFile: File, hits: openArray[Hit], format: HitFormat) =
-  ## One count line per file; the hits of a file must be contiguous. As in
-  ## rg, a file that stopped at a NUL after its hits gets no count.
+proc addCount(buf: var string, format: HitFormat, group: FileHits) =
+  ## Appends the count line of a file's group under `countLines`, which is
+  ## the file's only one. As in rg, a file that stopped at a NUL after its
+  ## hits gets no count.
+  if not group.binaryStop:
+    addCount(buf, format, group.path, group.count)
+
+proc writeCounts*(outFile: File, groups: openArray[FileHits], format: HitFormat) =
+  ## One count line per file, adding up the groups of a file in a row. A
+  ## `countLines` run hands over one group per file. As in rg, a file that
+  ## stopped at a NUL after its hits gets no count.
   var buf: string
   var i = 0
-  while i < hits.len:
-    let path = hits[i].path
+  while i < groups.len:
+    let path = groups[i].path
     var count = 0
-    var stopped = false
-    while i < hits.len and hits[i].path == path:
-      case hits[i].kind
-      of hkBinaryStop:
-        stopped = true
-      of hkCount:
-        count += hits[i].count
-      of hkMatch:
-        inc count
+    var binaryStop = false
+    while i < groups.len and groups[i].path == path:
+      count += groups[i].count
+      binaryStop = binaryStop or groups[i].binaryStop
       inc i
-    if not stopped:
+    if not binaryStop:
       addCount(buf, format, path, count)
   outFile.write buf
 
@@ -484,20 +486,29 @@ proc sendIfFull(output: Output) =
   if output.buf.len >= sendSize:
     output.send()
 
-proc put(output: Output, hit: Hit, format: HitFormat) =
-  ## Appends what `writeHits` prints for `hit` to `output.buf`, and sends it
-  ## once `sendSize` bytes wait. Does nothing once a write failed.
+proc put(output: Output, path: string, hit: LineHit, format: HitFormat) =
+  ## Appends what `writeHits` prints for `hit`, a line of `path`, to
+  ## `output.buf`, and sends it once `sendSize` bytes wait. Does nothing once
+  ## a write failed.
   if output.error != 0:
     return
-  if hit.kind == hkMatch and hit.text.len >= sendSize:
-    addHitStart(output.buf, format, hit)
+  if hit.text.len >= sendSize:
+    addHitStart(output.buf, format, path, hit)
     output.send()
     writing(output):
       output.file.write hit.text
     addHitEnd(output.buf, format, hit)
   else:
-    addHit(output.buf, format, hit)
+    addHit(output.buf, format, path, hit)
   output.sendIfFull()
+
+proc put(output: Output, group: FileHits, format: HitFormat) =
+  ## Appends what `writeHits` prints for `group` as `put` does for a line.
+  for hit in group.lines:
+    output.put(group.path, hit, format)
+  if group.binaryStop and output.error == 0:
+    addBinaryStop(output.buf, format, group.path, group.nulOffset)
+    output.sendIfFull()
 
 proc report(errFile: File, line: string) =
   ## Writes one line to standard error. A failure there has nowhere to be
@@ -593,7 +604,7 @@ proc searchOneFile(
     report(errFile, "sb: " & error.msg)
     return exitError
   let format = hitFormat(opts, showPath = false, prefix = "")
-  var hits: seq[Hit]
+  var hits: seq[LineHit]
   var diagnostics: seq[string]
   var hadDiagnostic = false
   var printed = false
@@ -623,7 +634,7 @@ proc searchOneFile(
   template chunked(): bool =
     not mapped or searcher.bom
 
-  let flush: HitFlusher = proc(batch: var seq[Hit], diags: var seq[string]): bool =
+  let flush: HitFlusher = proc(batch: var seq[LineHit], diags: var seq[string]): bool =
     if batch.len > 0:
       # As in rg, a file that is binary from the start prints only a note
       # about its matches. A mapped file is binary from the start when its
@@ -643,7 +654,7 @@ proc searchOneFile(
           noteOffset = searcher.hitNulOffset
         else:
           for hit in batch:
-            output.put(hit, format)
+            output.put("", hit, format)
           output.send()
           printed = true
       batch.setLen(0)
@@ -822,39 +833,20 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
       ""
   let format = hitFormat(opts, showPath = true, prefix = prefix)
   var found = 0
-  var countPath: string
-  var countTotal = 0
-  var counting = false
   while true:
-    let hits = run.take(4096)
-    if hits.len > 0:
-      if opts.count:
-        # Counts arrive in batches, so a file's hits may span two of them.
-        for hit in hits:
-          if hit.kind == hkBinaryStop:
-            # It follows the file's last hit. rg counts nothing for a file
-            # it stopped searching at a NUL, and does not take it as a match.
-            if counting and hit.path == countPath:
-              dec found, countTotal
-              counting = false
-            continue
-          let lines = if hit.kind == hkCount: hit.count else: 1
-          if counting and hit.path == countPath:
-            inc countTotal, lines
-            inc found, lines
-          else:
-            if counting:
-              addCount(output.buf, format, countPath, countTotal)
-              output.sendIfFull()
-            countPath = hit.path
-            countTotal = lines
-            counting = true
-            inc found, lines
-      else:
-        for hit in hits:
-          if hit.kind == hkMatch:
-            inc found
-          output.put(hit, format)
+    let groups = run.take(4096)
+    if groups.len > 0:
+      for group in groups:
+        if opts.count:
+          # A file's count comes in one group. rg counts nothing for a file
+          # it stopped searching at a NUL, and does not take it as a match.
+          if not group.binaryStop:
+            inc found, group.count
+          addCount(output.buf, format, group)
+          output.sendIfFull()
+        else:
+          inc found, group.count
+          output.put(group, format)
       output.send()
       if output.error != 0:
         run.stop()
@@ -866,9 +858,6 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
     if run.state() != rsRunning:
       break
     run.wait()
-  if counting:
-    addCount(output.buf, format, countPath, countTotal)
-    output.send()
   finishRun(run.warnings(), run.diagnostics(), errFile, found)
 
 proc cliRun(argv: openArray[string], output: Output, errFile: File, input: File): int =

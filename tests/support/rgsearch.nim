@@ -82,12 +82,10 @@ proc shirabeHits*(
   var run = startSearch(workers, root, walk, searchOptions(c))
   drain(run, timeoutMs = timeoutMs)
 
-proc triples*(hits: openArray[Hit]): seq[RgHit] =
-  ## The hits as rg reports them: the column turns 1-based. A binary stop
-  ## is rg's warning, not a `match` message, so it is left out.
+proc triples*(hits: openArray[PathHit]): seq[RgHit] =
+  ## The hits as rg reports them: the column turns 1-based.
   for hit in hits:
-    if hit.kind == hkMatch:
-      result.add (hit.path, hit.line, hit.column + 1)
+    result.add (hit.path, hit.line, hit.column + 1)
 
 proc hasInlineFold(pattern: string): bool =
   ## Whether a flag group turns folding on: `(?i)`, `(?si)`, `(?i:...)`. An

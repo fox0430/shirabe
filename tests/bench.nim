@@ -93,7 +93,8 @@ proc drainSearch(run: var SearchRun): Measure =
   let deadline = getMonoTime() + initDuration(milliseconds = benchTimeoutMs)
   while true:
     let batch = run.take(4096)
-    result.count += batch.len
+    for group in batch:
+      result.count += group.count
     if batch.len > 0:
       continue
     let current = run.state()

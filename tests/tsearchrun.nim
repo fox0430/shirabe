@@ -9,11 +9,11 @@ import support/[fixture, processenv, searchrun]
 
 type Row = tuple[path: string, line: int, column: int, text: string]
 
-proc rows(hits: openArray[Hit]): seq[Row] =
+proc rows(hits: openArray[PathHit]): seq[Row] =
   for hit in hits:
     result.add (hit.path, hit.line, hit.column, hit.text)
 
-proc waitForHit(run: var SearchRun, timeoutMs = drainTimeoutMs): seq[Hit] =
+proc waitForHit(run: var SearchRun, timeoutMs = drainTimeoutMs): seq[FileHits] =
   ## Waits until at least one hit can be taken, or the run ends. The wait is
   ## read off the clock, as in `drain`.
   let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)
@@ -57,24 +57,33 @@ proc searchTree(
   var run = startSearch(workers, root, walk, opts)
   result = drain(run, maxPerTake)
 
-proc grouped(hits: openArray[Hit]): bool =
-  ## Whether the hits of each file come together and in line order.
+proc grouped(groups: openArray[FileHits]): bool =
+  ## Whether the groups of each file come together, with its lines in line
+  ## order, and whether each group holds something: as many lines as it
+  ## counts, a count, or a binary stop, which only a file's last group sets.
   var seen: HashSet[string]
   var i = 0
-  while i < hits.len:
-    let path = hits[i].path
+  while i < groups.len:
+    let path = groups[i].path
     if path in seen:
       return false
     seen.incl path
     var line = 0
-    while i < hits.len and hits[i].path == path:
-      if hits[i].line <= line:
+    while i < groups.len and groups[i].path == path:
+      if groups[i].count == 0 and not groups[i].binaryStop:
         return false
-      line = hits[i].line
+      if groups[i].lines.len > 0 and groups[i].count != groups[i].lines.len:
+        return false
+      if groups[i].binaryStop and i + 1 < groups.len and groups[i + 1].path == path:
+        return false
+      for hit in groups[i].lines:
+        if hit.line <= line:
+          return false
+        line = hit.line
       inc i
   true
 
-proc sortedRows(hits: openArray[Hit]): seq[Row] =
+proc sortedRows(hits: openArray[PathHit]): seq[Row] =
   rows(hits).sorted()
 
 proc denseLines(count: int): string =
@@ -259,7 +268,7 @@ suite "search run":
     check res.hits[^1].path == "d299.txt"
     check res.diagnostics.len == 0
 
-  test "a file that stops at a NUL after its hits ends with a marker":
+  test "a file that stops at a NUL after its hits ends with a binary stop":
     let fixture = newFixture()
     defer:
       fixture.remove()
@@ -270,23 +279,80 @@ suite "search run":
 
     let res = searchTree(fixture.root, "beta", sortedOptions())
     check res.state == rsDone
-    check res.hits.len == 4
-    check rows(res.hits[0 .. 1]) == @[("a.txt", 1, 0, "beta"), ("a.txt", 2, 0, "beta")]
-    check res.hits[2].kind == hkBinaryStop
-    check res.hits[2].path == "a.txt"
-    check res.hits[2].nulOffset == 10 + filler.len + 1
-    check res.hits[3].kind == hkMatch
-    check res.hits[3].path == "c.txt"
+    check rows(res.hits) ==
+      @[("a.txt", 1, 0, "beta"), ("a.txt", 2, 0, "beta"), ("c.txt", 1, 0, "beta")]
+    check res.groups.len == 2
+    check res.groups[0].path == "a.txt"
+    check res.groups[0].count == 2
+    check res.groups[0].binaryStop
+    check res.groups[0].nulOffset == 10 + filler.len + 1
+    check res.groups[1].path == "c.txt"
+    check not res.groups[1].binaryStop
 
-    # The marker is not a hit, so a limit of the hits before it still ends
-    # the run as done and keeps the marker.
+    # The stop is not a hit, so a limit of the hits before it still ends the
+    # run as done and keeps the stop.
     let limited = searchTree(fixture.root, "beta", sortedOptions(), maxHits = 3)
     check limited.state == rsDone
-    check limited.hits.len == 4
+    check limited.groups == res.groups
 
     let parallel = searchTree(fixture.root, "beta", threads = 4)
     check parallel.state == rsDone
-    check parallel.hits.len == 4
+    check parallel.hits.len == 3
+    check grouped(parallel.groups)
+    for group in parallel.groups:
+      check group.binaryStop == (group.path == "a.txt")
+
+  test "a binary stop after the lines went over in parts comes alone":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # An inline run hands a file's hits over 256 at a time, so the last part
+    # went before the NUL and the stop has no lines left to go with.
+    let head = "beta\n".repeat(256)
+    discard fixture.file("a.txt", head & "a".repeat(70_000) & "\n\0beta\n")
+
+    let res = searchTree(fixture.root, "beta", sortedOptions())
+    check res.state == rsDone
+    check res.hits.len == 256
+    check res.groups.len == 2
+    check res.groups[0].count == 256
+    check not res.groups[0].binaryStop
+    check res.groups[1].path == "a.txt"
+    check res.groups[1].lines.len == 0
+    check res.groups[1].count == 0
+    check res.groups[1].binaryStop
+    check res.groups[1].nulOffset == head.len + 70_001
+
+    # A group without lines counts as one in `take`.
+    let single = searchTree(fixture.root, "beta", sortedOptions(), maxPerTake = 1)
+    check single.hits == res.hits
+    check single.groups.len == 257
+    check single.groups[^1] == res.groups[1]
+
+  test "take splits a group at its limit and keeps the binary stop on the rest":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let filler = "a".repeat(70_000)
+    discard fixture.file("a.txt", "beta\n".repeat(5) & filler & "\n\0beta\n")
+    discard fixture.file("b.txt", "beta\n")
+
+    let res = searchTree(fixture.root, "beta", sortedOptions(), maxPerTake = 3)
+    check res.state == rsDone
+    check res.hits.len == 6
+    check grouped(res.groups)
+    check res.groups.len == 3
+    check res.groups[0].path == "a.txt"
+    check res.groups[0].lines.len == 3
+    check res.groups[0].count == 3
+    check not res.groups[0].binaryStop
+    check res.groups[1].path == "a.txt"
+    check res.groups[1].lines.len == 2
+    check res.groups[1].count == 2
+    check res.groups[1].binaryStop
+    check res.groups[1].nulOffset == 25 + filler.len + 1
+    check res.groups[2].path == "b.txt"
+    check res.groups[2].count == 1
 
   test "countLines hands one count over for each file that matched":
     let fixture = newFixture()
@@ -299,23 +365,28 @@ suite "search run":
 
     let res = searchTree(fixture.root, "beta", sortedOptions(), countLines = true)
     check res.state == rsDone
-    check res.hits.len == 3
-    check res.hits[0].kind == hkCount
-    check res.hits[0].path == "a.txt"
-    check res.hits[0].count == 2
-    check res.hits[0].text == ""
-    check res.hits[1].kind == hkBinaryStop
-    check res.hits[1].path == "a.txt"
-    check res.hits[2].kind == hkCount
-    check res.hits[2].path == "c.txt"
-    check res.hits[2].count == 3
+    check res.hits.len == 0
+    check res.groups.len == 2
+    check res.groups[0].path == "a.txt"
+    check res.groups[0].count == 2
+    check res.groups[0].binaryStop
+    check res.groups[1].path == "c.txt"
+    check res.groups[1].count == 3
+    check not res.groups[1].binaryStop
+
+    # A count counts as one in `take`, whatever its number, so it is never
+    # split.
+    let single = searchTree(
+      fixture.root, "beta", sortedOptions(), countLines = true, maxPerTake = 1
+    )
+    check single.groups == res.groups
 
     let parallel = searchTree(fixture.root, "beta", threads = 4, countLines = true)
     check parallel.state == rsDone
+    check parallel.groups.len == 2
     var total = 0
-    for hit in parallel.hits:
-      if hit.kind == hkCount:
-        total += hit.count
+    for group in parallel.groups:
+      total += group.count
     check total == 5
 
   test "countLines keeps maxHits as lines":
@@ -329,22 +400,22 @@ suite "search run":
     let cut =
       searchTree(fixture.root, "beta", sortedOptions(), maxHits = 4, countLines = true)
     check cut.state == rsCut
-    check cut.hits.len == 2
-    check cut.hits[0].count == 3
-    check cut.hits[1].path == "b.txt"
-    check cut.hits[1].count == 1
+    check cut.groups.len == 2
+    check cut.groups[0].count == 3
+    check cut.groups[1].path == "b.txt"
+    check cut.groups[1].count == 1
 
     # The limit ends with the first file; the second has a line past it.
     let probed =
       searchTree(fixture.root, "beta", sortedOptions(), maxHits = 3, countLines = true)
     check probed.state == rsCut
-    check probed.hits.len == 1
-    check probed.hits[0].count == 3
+    check probed.groups.len == 1
+    check probed.groups[0].count == 3
 
     let exact =
       searchTree(fixture.root, "beta", sortedOptions(), maxHits = 5, countLines = true)
     check exact.state == rsDone
-    check exact.hits.len == 2
+    check exact.groups.len == 2
 
   test "a tree with no match finishes empty":
     let fixture = newFixture()
@@ -638,7 +709,7 @@ suite "parallel search run":
       for maxPerTake in [1000, 7]:
         let res = searchTree(fixture.root, "beta", threads = 4, maxPerTake = maxPerTake)
         check res.state == rsDone
-        check grouped(res.hits)
+        check grouped(res.groups)
         check sortedRows(res.hits) == expected
         check res.diagnostics.len == 0
 
@@ -652,7 +723,7 @@ suite "parallel search run":
     let res = searchTree(fixture.root, "beta", threads = 1)
     check res.state == rsDone
     check rows(res.hits).len == single.hits.len
-    check grouped(res.hits)
+    check grouped(res.groups)
     check sortedRows(res.hits) == sortedRows(single.hits)
 
   test "a sorted run keeps the walk order on a larger pool":
@@ -698,7 +769,7 @@ suite "parallel search run":
         checkpoint "threads " & $threads & ", round " & $round
         let res = searchTree(fixture.root, "beta", threads = threads)
         check res.state == rsDone
-        check grouped(res.hits)
+        check grouped(res.groups)
         check sortedRows(res.hits) == expected
         check res.diagnostics.len == 0
 
@@ -720,7 +791,7 @@ suite "parallel search run":
         let cut = searchTree(fixture.root, "beta", threads = 4, maxHits = limit)
         check cut.state == rsCut
         check cut.hits.len == limit
-        check grouped(cut.hits)
+        check grouped(cut.groups)
         for row in rows(cut.hits):
           check row in allRows
 
@@ -802,7 +873,7 @@ suite "parallel search run":
       let res = searchTree(fixture.root, "beta", threads = 4, maxPerTake = maxPerTake)
       check res.state == rsDone
       check res.hits.len == total
-      check grouped(res.hits)
+      check grouped(res.groups)
       check sortedRows(res.hits) == expected
       var big = 0
       for hit in res.hits:
@@ -835,7 +906,7 @@ suite "parallel search run":
       let res = drain(run, maxPerTake = 333)
       check res.state == rsDone
       check res.hits.len == fileCount * perFile
-      check grouped(res.hits)
+      check grouped(res.groups)
       check queuedHits(run) == (0, 0)
 
   test "a fault after a part was handed over gives the queue back":
@@ -852,7 +923,7 @@ suite "parallel search run":
     for round in 0 ..< 10:
       let res = searchTree(fixture.root, "beta", threads = 4)
       check res.state == rsDone
-      check grouped(res.hits)
+      check grouped(res.groups)
       var others = 0
       for hit in res.hits:
         if hit.path != "fault.txt":
@@ -880,7 +951,7 @@ suite "parallel search run":
       let res = drain(run)
       check res.state == rsDone
       check res.hits.len == fileCount * 25
-      check grouped(res.hits)
+      check grouped(res.groups)
       partsStreamed.load() - before
 
     check parts(fixture) == 0
@@ -926,7 +997,7 @@ suite "parallel search run":
       let res = drain(run, maxPerTake = 7)
       check res.state == rsDone
       check res.hits.len == 6 * perFile
-      check grouped(res.hits)
+      check grouped(res.groups)
       check queuedHits(run) == (0, 0)
 
   test "the walker alone finishes a run whose helpers get no worker":
@@ -956,7 +1027,7 @@ suite "parallel search run":
     let outcome = drain(run)
     check outcome.state == rsDone
     check outcome.hits.len == 3000
-    check grouped(outcome.hits)
+    check grouped(outcome.groups)
     check outcome.diagnostics.len == 0
 
     blocker.stop()
@@ -1009,7 +1080,7 @@ suite "parallel search run":
     )
     let outcome = drain(next)
     check outcome.state == rsDone
-    check grouped(outcome.hits)
+    check grouped(outcome.groups)
     check sortedRows(outcome.hits) == expected
 
   test "waiting helpers do not use up the replacements":
@@ -1128,13 +1199,13 @@ suite "parallel search run":
       of 0:
         let res = drain(run, maxPerTake = rng.rand(1 .. 2000))
         check res.state == rsDone
-        check grouped(res.hits)
+        check grouped(res.groups)
         check sortedRows(res.hits) == expected
         check res.diagnostics.len == 0
       of 1:
-        var taken: seq[Hit]
+        var groups: seq[FileHits]
         for i in 0 ..< rng.rand(0 .. 20):
-          taken.add run.take(rng.rand(1 .. 300))
+          groups.add run.take(rng.rand(1 .. 300))
           if rng.rand(3) == 0:
             sleep(1)
         # Long enough, now and then, for the jobs to fill the queue and wait.
@@ -1142,11 +1213,12 @@ suite "parallel search run":
         run.stop()
         check run.settle(10_000)
         let res = drain(run)
-        taken.add res.hits
+        groups.add res.groups
+        let taken = pathHits(groups)
         check res.state in {rsStopped, rsDone}
         if res.state == rsDone:
           check sortedRows(taken) == expected
-        check grouped(taken)
+        check grouped(groups)
         check toHashSet(rows(taken)).len == taken.len
         for row in rows(taken):
           check row in allRows
@@ -1158,7 +1230,7 @@ suite "parallel search run":
         sleep(rng.rand(0 .. 10))
       else:
         let res = drain(run, maxPerTake = rng.rand(1 .. 2000))
-        check grouped(res.hits)
+        check grouped(res.groups)
         if opts.maxHits >= total:
           check res.state == rsDone
           check res.hits.len == total

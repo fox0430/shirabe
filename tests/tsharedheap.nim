@@ -55,7 +55,7 @@ discard walkFiles(
   WalkOptions(ignoreFiles: allIgnoreSources),
   proc(path: string): bool {.gcsafe.} =
     inc files
-    var found: seq[Hit]
+    var found: seq[LineHit]
     var errors: seq[string]
     discard finder.searchFile(root / path, path, found, errors)
     hits += found.len
@@ -101,7 +101,7 @@ proc expected(root: string): string =
     WalkOptions(ignoreFiles: allIgnoreSources),
     proc(path: string): bool =
       inc files
-      var found: seq[Hit]
+      var found: seq[LineHit]
       var errors: seq[string]
       discard searcher.searchFile(root / path, path, found, errors)
       hits += found.len
