@@ -1097,7 +1097,8 @@ proc compileMatcher(pattern: string, pstart: int, filter: Prefilter): Compiled =
   var table: array[128, int8]
   for e in table.mitems:
     e = -1
-  var setOf = ## The kept set of each expression
+  # The kept set of each expression
+  var setOf =
     when declared(newSeqUninit):
       newSeqUninit[uint8](s.classCount)
     else:
