@@ -933,6 +933,37 @@ suite "parallel search run":
       check res.hits.len - others == 2048
       check res.diagnostics.len == 1
 
+  test "a fault under countLines keeps what the file counted":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("fault.txt", denseLines(6000))
+    for i in 0 ..< 40:
+      discard fixture.file("f" & $i & ".txt", denseLines(300))
+
+    # The searcher tells the run every 2048 counted lines, or every 256 in
+    # an inline run, and the fault comes with the first of these.
+    partFault.store(true)
+    defer:
+      partFault.store(false)
+    for (threads, counted) in [(1, 256), (4, 2048)]:
+      checkpoint "threads " & $threads
+      let res = searchTree(fixture.root, "beta", threads = threads, countLines = true)
+      check res.state == rsDone
+      check res.diagnostics.len == 1
+      var faulty = 0
+      var others = 0
+      for group in res.groups:
+        if group.path == "fault.txt":
+          inc faulty
+          check group.count == counted
+          check not group.binaryStop
+        else:
+          check group.count == 300
+          inc others
+      check faulty == 1
+      check others == 40
+
   test "files with few long lines go over whole until the run holds much":
     let line = "beta " & repeat('x', 100_000) & "\n"
     let fixture = newFixture()
