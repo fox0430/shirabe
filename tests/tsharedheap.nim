@@ -16,12 +16,15 @@ const
 proc pathArgs(): string =
   ## The paths this test was compiled with, so the inner compiler finds the
   ## same modules as the outer one. The work tree comes last because the
-  ## last `--path` wins, and it has to win over an installed copy.
+  ## last `--path` wins, and it has to win over an installed copy. A path
+  ## spelled another way, such as `tests/../src`, is still the work tree; left
+  ## in, it would make the last one a repeat that does not move to the end.
+  ## `cmpPaths` matches the compiler's own check for a repeat.
   for path in nimblePaths:
     if path.len > 0:
       result.add " --nimblePath:" & quoteShell(path)
   for path in searchPaths & lazyPaths:
-    if path.len > 0 and path != srcDir:
+    if path.len > 0 and cmpPaths(path, srcDir) != 0:
       result.add " --path:" & quoteShell(path)
   result.add " --path:" & quoteShell(srcDir)
 
