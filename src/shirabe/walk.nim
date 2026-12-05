@@ -1130,7 +1130,7 @@ when defined(gcDestructors):
     let shared = cast[ptr WalkTeamShared](allocShared0(sizeof(WalkTeamShared)))
     initLock(shared.lock)
     initCond(shared.cond)
-    shared.arena = newIgnoreArena(shared = true)
+    shared.arena = newIgnoreArena()
     shared.root = root
     shared.rootDir = noRootDirHandle
     shared.opts = opts

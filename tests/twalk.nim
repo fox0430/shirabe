@@ -2270,21 +2270,30 @@ suite "walk team":
     checkPaths(res.visited, ["trigger.txt", nativePath("child/a.log")])
 
   test "a team keeps levels only for the directories with rules":
+    let bare = newFixture()
+    defer:
+      bare.remove()
     let fixture = newFixture()
     defer:
       fixture.remove()
     for i in 0 ..< 100:
+      discard bare.file("d" & $i & "/f.txt")
       discard fixture.file("d" & $i & "/f.txt")
-    for i in 0 ..< 3:
+    for i in 0 ..< 10:
       discard fixture.file("r" & $i & "/.ignore", "*.log\n")
       discard fixture.file("r" & $i & "/drop.log")
+    # The root and its ancestors have levels, as many in either fixture.
+    let base = runTeamLevels(bare.root)
+    check base.status == wsDone
+    check base.levels >= 1
     let res = runTeamLevels(fixture.root)
     check res.status == wsDone
     check res.visited == 100
-    # The root and its ancestors have levels. The 100 directories without an
-    # ignore file add none; the three with one add three.
-    check res.levels >= 4
-    check res.levels < 20
+    # The 100 directories without an ignore file add no level. The ten with
+    # one add fewer than ten, as a level no task leads to any longer is
+    # reused for the next.
+    check res.levels > base.levels
+    check res.levels < base.levels + 10
 
 const
   treeNames = [
