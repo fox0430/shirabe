@@ -2,28 +2,33 @@
 ## their threads, while the single-threaded entry points also run under the
 ## memory managers that give each thread its own heap.
 
-import std/[compilesettings, options, os, osproc, strutils, tempfiles, unittest]
+import
+  std/[algorithm, compilesettings, options, os, osproc, strutils, tempfiles, unittest]
 import shirabe/[walk, searcher]
 
 const
   nimExe = getCurrentCompilerExe()
   srcDir = currentSourcePath().parentDir.parentDir / "src"
   searchPaths = querySettingSeq(MultipleValueSetting.searchPaths)
-  lazyPaths = querySettingSeq(MultipleValueSetting.lazyPaths)
   nimblePaths = querySettingSeq(MultipleValueSetting.nimblePaths)
   threadLocalHeaps = ["refc", "markAndSweep"]
 
 proc pathArgs(): string =
   ## The paths this test was compiled with, so the inner compiler finds the
-  ## same modules as the outer one. The work tree comes last because the
-  ## last `--path` wins, and it has to win over an installed copy. A path
-  ## spelled another way, such as `tests/../src`, is still the work tree; left
-  ## in, it would make the last one a repeat that does not move to the end.
-  ## `cmpPaths` matches the compiler's own check for a repeat.
-  for path in nimblePaths:
+  ## same modules as the outer one. Each `--path` and `--nimblePath` goes in
+  ## front of the ones before it, so both lists are passed back to front to
+  ## keep their order. The packages under the nimble paths (the lazy paths)
+  ## are left to `--nimblePath`: passed as `--path`, they would be searched
+  ## before the standard library, and a package installed under two nimble
+  ## paths could resolve to the other copy. The work tree comes last, so it
+  ## is searched first and wins over an installed copy. A path spelled another
+  ## way, such as `tests/../src`, is still the work tree; left in, it would
+  ## make the last one a repeat that does not move to the front. `cmpPaths`
+  ## matches the compiler's own check for a repeat.
+  for path in nimblePaths.reversed:
     if path.len > 0:
       result.add " --nimblePath:" & quoteShell(path)
-  for path in searchPaths & lazyPaths:
+  for path in searchPaths.reversed:
     if path.len > 0 and cmpPaths(path, srcDir) != 0:
       result.add " --path:" & quoteShell(path)
   result.add " --path:" & quoteShell(srcDir)
