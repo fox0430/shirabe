@@ -673,7 +673,7 @@ proc loadRules(
   if content.isNone:
     return
   var tooLongLines, ruleBytes = 0
-  let rules = parseIgnoreRulesAtMost(
+  var rules = parseIgnoreRulesAtMost(
     content.get,
     max(0, ignoreRulesLimit() - used.rules),
     maxIgnoreLineBytes,
@@ -693,8 +693,9 @@ proc loadRules(
   if tooLongLines > 0:
     diagnostics.add "ignore line too long (over " & $maxIgnoreLineBytes & " bytes): '" &
       path & "'; " & $tooLongLines & " line(s) skipped"
+  rules.get.compile
   result.cost = cost
-  result.rules = rules
+  result.rules = move rules
 
 proc loadInto(
     nodeRules: var IgnoreRules,
@@ -706,9 +707,9 @@ proc loadInto(
   ## Fills a node's rules from an ignore file. An absent or unreadable file
   ## leaves the rules empty, which matches nothing. Returns what the rules
   ## count along the path.
-  let loaded = loadRules(path, skipSymlink, diagnostics, used)
+  var loaded = loadRules(path, skipSymlink, diagnostics, used)
   if loaded.rules.isSome:
-    nodeRules = loaded.rules.get
+    nodeRules = move loaded.rules.get
   loaded.cost
 
 type GlobalRules* = object
@@ -722,13 +723,6 @@ type GlobalRules* = object
     ## goes on without the rules that could not be read.
   bytes: int ## The bytes of the rule lines `loadRules` charged for the file
   path: string ## The file `rules` came from
-
-proc initGlobalRules*(
-    rules: Option[IgnoreRules], diagnostics: seq[string] = @[]
-): GlobalRules =
-  ## Global rules with no file behind them. They count along a path as
-  ## their patterns written one line each.
-  GlobalRules(rules: rules, diagnostics: diagnostics)
 
 proc rules*(global: GlobalRules): Option[IgnoreRules] =
   ## The global rules; none when git names no file or it is absent.
@@ -747,6 +741,16 @@ proc cost(global: GlobalRules): RuleCost =
   RuleCost(
     bytes: bytes, rules: global.rules.get.len, matcher: global.rules.get.matcherBytes
   )
+
+proc initGlobalRules*(
+    rules: Option[IgnoreRules], diagnostics: seq[string] = @[]
+): GlobalRules =
+  ## Global rules with no file behind them. They count along a path as
+  ## their patterns written one line each. Rules that fit no path are left
+  ## uncompiled, as they never apply.
+  result = GlobalRules(rules: rules, diagnostics: diagnostics)
+  if result.rules.isSome and not overLimit(result.cost):
+    result.rules.get.compile
 
 proc loadGlobalRules*(
     env: EnvLookup = systemEnv(), windows: bool = platformWindows
@@ -922,9 +926,9 @@ proc pushDir*(
     # The repository's own git rules replace the outer one's.
     repo.usesGlobal = enterRepoGlobal(cost, stack.globalRules, stack.arena, problems)
     if isGitExclude in stack.ignoreFiles:
-      let exclude = readRepoExclude(absPath, problems, cost.total)
+      var exclude = readRepoExclude(absPath, problems, cost.total)
       if exclude.rules.isSome:
-        repo.exclude = exclude.rules.get
+        repo.exclude = move exclude.rules.get
       cost.git += exclude.cost
 
   let gitGeneration =
@@ -1078,11 +1082,11 @@ proc newIgnoreStack*(
     if path.contains('\0'):
       problems.add "unable to read '" & path & "': the path contains a NUL byte"
       continue
-    let loaded =
+    var loaded =
       loadRules(path, skipSymlink = false, problems, result.cost.total, named = true)
     if loaded.rules.isSome and loaded.rules.get.len > 0:
       let box = allocRulesBox(result.arena)
-      box.rules = loaded.rules.get
+      box.rules = move loaded.rules.get
       box.next = result.namedRules
       result.namedRules = box
     result.cost.named += loaded.cost
@@ -1106,9 +1110,10 @@ proc newIgnoreStack*(
       problems.add loaded.diagnostics
     if loaded.rules.isSome:
       let box = allocRulesBox(result.arena)
-      box.rules = loaded.rules.get
+      # The cost is read from the rules, so it is taken before they move.
       box.cost = loaded.cost
       box.path = loaded.path
+      box.rules = move loaded.rules.get
       result.globalRules = box
 
   for ancestor in ancestors:
@@ -1122,9 +1127,9 @@ proc newIgnoreStack*(
       repo.usesGlobal =
         enterRepoGlobal(result.cost, result.globalRules, result.arena, problems)
       if isGitExclude in ignoreFiles:
-        let exclude = readRepoExclude(repoAbs, problems, result.cost.total)
+        var exclude = readRepoExclude(repoAbs, problems, result.cost.total)
         if exclude.rules.isSome:
-          repo.exclude = exclude.rules.get
+          repo.exclude = move exclude.rules.get
         result.cost.git += exclude.cost
       result.repoTop = repo
     let level = allocLevel(result.arena, result.top)

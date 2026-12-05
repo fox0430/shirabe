@@ -24,6 +24,34 @@ type
     psSuffix ## `*` and then a plain tail, matched against the last component
     psPrefix ## A plain head and then `*`, matched against the last component
 
+  WordBits = object ## What the matcher needs of 64 tokens.
+    stars: uint64 ## The star tokens, which consume any byte but `/`
+    crossing: uint64 ## The stars that consume `/` too
+    runs: uint64 ## The tokens a state may pass over without input
+    anys: uint64 ## The `?` tokens
+    classFrom: int32 ## The first class at or after the word
+
+  Compiled = object
+    ## What the matcher reads of a pattern, read once when it is parsed
+    ## instead of for every path. A match charges `work` for the reading and
+    ## the masks as if it read and built them itself, so the verdicts and
+    ## their costs stay those of a match that reads the pattern.
+    eager: bool ## The match reads the whole pattern first and walks registers
+    count: int32 ## Tokens
+    steps: int32 ## Reads of 64 tokens the pattern takes
+    words: int32 ## Words of states, with the one for the end if it needs one
+    bytes: int32 ## Pattern bytes the reads take in all
+    stepBytes: seq[int32] ## Pattern bytes each read takes
+    bits: seq[WordBits]
+    groupOf: seq[uint8]
+      ## The group of each byte: bytes every token reads alike share the
+      ## masks of a group. Empty when the pattern is not compiled.
+    masks: seq[uint64] ## The masks of each group, `words` to a group
+    costs: seq[int32]
+      ## What building the masks of each group charges up to each word,
+      ## `words + 1` to a group: a word costs itself, the classes it asks
+      ## and the tokens of the group's bytes it marks
+
   IgnorePattern* = object
     ## One parsed ignore rule. It holds no references, so walkers can share
     ## it read-only between threads.
@@ -40,6 +68,9 @@ type
       ## component, which a compare decides; left `psMatcher`, the matcher
       ## gives the same verdict.
     prefilter: Prefilter ## Set with `literal`
+    compiled: Compiled
+      ## Set with `literal` for a pattern the matcher reads. Left empty, the
+      ## matcher reads the text instead and gives the same verdict and cost.
 
   MatchVerdict* = enum
     mvNo ## The pattern does not match
@@ -196,6 +227,11 @@ when defined(shirabeTestHooks):
 
   var bytesWalked* {.threadvar.}: int ## Text bytes the matcher looked at, for tests.
 
+  var compiledOff* {.threadvar.}: bool
+    ## Makes the matcher read each pattern again, so tests can compare.
+
+  var compiledRuns* {.threadvar.}: int ## Matches that read a compiled pattern.
+
 const StarRunLimit = 2
   ## A run of stars this long is the widest the matcher distinguishes; longer
   ## runs carry no extra meaning and are collapsed before matching.
@@ -344,13 +380,6 @@ type
       ## The byte of a `tkByte`, and for a `tkStar` its `starCrosses` and
       ## `starSkips`
     sameByte: int32 ## For a `tkByte`, the next one of the same byte, or -1
-
-  WordBits = object ## What the matcher needs of 64 tokens.
-    stars: uint64 ## The star tokens, which consume any byte but `/`
-    crossing: uint64 ## The stars that consume `/` too
-    runs: uint64 ## The tokens a state may pass over without input
-    anys: uint64 ## The `?` tokens
-    classFrom: int32 ## The first class at or after the word
 
   ByteSlot = object
     ## What a match has read and built for one byte. Entries left from an
@@ -580,8 +609,90 @@ template closeWord(eLoc, sLoc: untyped, bits: WordBits) =
   eLoc = e or (total xor bits.runs) or x or (consumed shl 1) or shifted
   shifted = consumed shr 63
 
-proc walkWords[W: static int](
-    s: var BitScratch, text: string, tstart: int, work: var int
+type
+  ScratchRun = object ## A match that reads the pattern into the scratch.
+    s: ptr BitScratch
+    pattern: ptr string
+
+  CompiledRun = object ## A match that reads a compiled pattern.
+    s: ptr BitScratch ## Holds the state vectors and what the masks cost
+    c: ptr Compiled
+    steps: int ## Reads taken
+    words: int ## Words read
+
+template wordBits(r: ScratchRun, j: int): WordBits =
+  r.s.bits[j]
+
+template wordBits(r: CompiledRun, j: int): WordBits =
+  r.c.bits[j]
+
+proc wordsRead(r: ScratchRun): int {.inline.} =
+  r.s.words
+
+proc wordsRead(r: CompiledRun): int {.inline.} =
+  r.words
+
+proc allRead(r: ScratchRun): bool {.inline.} =
+  r.s.done
+
+proc allRead(r: CompiledRun): bool {.inline.} =
+  r.steps >= r.c.steps
+
+proc tokenCount(r: ScratchRun): int {.inline.} =
+  r.s.count
+
+proc tokenCount(r: CompiledRun): int {.inline.} =
+  int(r.c.count)
+
+proc readMore(r: var ScratchRun, work: var int): bool {.inline.} =
+  readWord(r.s[], r.pattern[], work)
+
+proc readMore(r: var CompiledRun, work: var int): bool {.inline.} =
+  ## Takes the next read as `readWord` does, charging its bytes.
+  assert r.steps < r.c.steps
+  work -= int(r.c.stepBytes[r.steps])
+  inc r.steps
+  r.words =
+    if r.steps >= r.c.steps:
+      int(r.c.words)
+    else:
+      r.steps
+  true
+
+proc maskOf(
+    r: var ScratchRun, c: char, last: int, work: var int
+): ptr UncheckedArray[uint64] {.inline.} =
+  maskFor(r.s[], c, last, work)
+
+proc chargeMask(r: var CompiledRun, c: char, last: int, work: var int) {.noinline.} =
+  ## Charges `work` what `buildMask` charges to build the mask of `c` up to
+  ## word `last`, keeping what it has built and the room it has in the
+  ## scratch's entry of `c`.
+  let slot = r.s.slots[c].addr
+  if slot.maskStamp != r.s.stamp:
+    slot.maskStamp = r.s.stamp
+    slot.maskBuilt = 0
+    slot.maskRoom = 0
+  let w = int(slot.maskBuilt)
+  if w > last:
+    return
+  if last >= slot.maskRoom:
+    work -= w
+    slot.maskRoom = int32(max(max(r.words, last + 1), 2 * int(slot.maskRoom)))
+  let at = int(r.c.groupOf[ord(c)]) * (int(r.c.words) + 1)
+  work -= int(r.c.costs[at + last + 1] - r.c.costs[at + w])
+  slot.maskBuilt = int32(last + 1)
+
+proc maskOf(
+    r: var CompiledRun, c: char, last: int, work: var int
+): ptr UncheckedArray[uint64] {.inline.} =
+  let slot = r.s.slots[c].addr
+  if slot.maskStamp != r.s.stamp or slot.maskBuilt <= last:
+    chargeMask(r, c, last, work)
+  cast[ptr UncheckedArray[uint64]](r.c.masks[int(r.c.groupOf[ord(c)]) * int(r.c.words)].addr)
+
+proc walkWords[W: static int, R](
+    r: var R, text: string, tstart: int, work: var int
 ): MatchVerdict =
   ## Runs the states of a pattern read whole into `W` words over
   ## `text[tstart .. ^1]`, as `runBits` describes, with the vectors in
@@ -589,7 +700,7 @@ proc walkWords[W: static int](
   var entry, star: array[W, uint64]
   var bits: array[W, WordBits]
   for j in 0 ..< W:
-    bits[j] = s.bits[j]
+    bits[j] = wordBits(r, j)
 
   template closeRuns() =
     block:
@@ -611,7 +722,7 @@ proc walkWords[W: static int](
       # No state is left, so no later byte can bring a match back.
       break
     let c = text[i]
-    let mask = maskFor(s, c, W - 1, work)
+    let mask = maskOf(r, c, W - 1, work)
     let slash = c == '/'
     var carry = 0'u64
     var any = 0'u64
@@ -629,30 +740,32 @@ proc walkWords[W: static int](
     live = any != 0
     closeRuns()
 
-  let t = s.count
+  let t = tokenCount(r)
   if (entry[t shr 6] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
 
-proc walkLazy(
-    s: var BitScratch, pattern: string, text: string, tstart: int, work: var int
-): MatchVerdict =
+proc walkLazy[R](r: var R, text: string, tstart: int, work: var int): MatchVerdict =
   ## As `walkWords`, for a pattern too long for registers. A byte steps only
   ## the words up to the highest live state and the one after it, and the
   ## pattern is read only as far as those words, so a match whose states
   ## die early costs little of a long pattern. A byte is charged for the
   ## words it steps; a carry that runs a `**/` chain up past them is not,
   ## since the words it leaves states in are charged from the next byte on.
+  template s(): untyped =
+    r.s[]
+
   var held = 0 ## Words of `s.entry` and `s.star` in use
 
   template hold() =
-    room(s.entry, s.words)
-    room(s.star, s.words)
-    for j in held ..< s.words:
+    let words = wordsRead(r)
+    room(s.entry, words)
+    room(s.star, words)
+    for j in held ..< words:
       s.entry[j] = 0
       s.star[j] = 0
-    held = s.words
+    held = words
 
   template grow() =
-    if not readWord(s, pattern, work):
+    if not readMore(r, work):
       return mvNo
     hold()
 
@@ -668,8 +781,11 @@ proc walkLazy(
       hi = -1
       while j <= lim or (carry or shifted) != 0:
         if j >= held:
+          if allRead(r):
+            # No word is left for a carry past the end of the pattern.
+            break
           grow()
-        closeWord(s.entry[j], s.star[j], s.bits[j])
+        closeWord(s.entry[j], s.star[j], wordBits(r, j))
         if (s.entry[j] or s.star[j]) != 0:
           hi = j
         inc j
@@ -684,31 +800,44 @@ proc walkLazy(
     if hi < 0:
       # No state is left, so no later byte can bring a match back.
       break
-    while hi + 1 >= held and not s.done:
+    while hi + 1 >= held and not allRead(r):
       grow()
     let lim = min(hi + 1, held - 1)
     work -= 2 * (lim + 1)
     let c = text[i]
-    let mask = maskFor(s, c, hi, work)
+    let mask = maskOf(r, c, hi, work)
     let slash = c == '/'
     var carry = 0'u64
     for j in 0 .. lim:
+      let bits = wordBits(r, j)
       stepWord(
         s.entry[j],
         s.star[j],
         (if j <= hi: mask[j] else: 0'u64),
-        if slash:
-          s.bits[j].crossing
-        else:
-          s.bits[j].stars,
+        if slash: bits.crossing else: bits.stars,
       )
     closeRuns(lim)
 
-  if not s.done:
+  if not allRead(r):
     # The end of the pattern is past every state.
     return mvNo
-  let t = s.count
+  let t = tokenCount(r)
   if (s.entry[t shr 6] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
+
+proc startMatch(s: var BitScratch) =
+  ## Makes the per-byte entries of older matches stale.
+  inc s.stamp
+  if s.stamp == 0:
+    for c in '\0' .. '\xFF':
+      s.slots[c].tokenStamp = 0
+      s.slots[c].maskStamp = 0
+    s.stamp = 1
+
+proc letGo(s: var BitScratch) =
+  if s.tokens.len > keptScratch or s.classes.len * 4 > keptScratch or
+      s.vec.len > keptScratch or s.entry.len > keptScratch:
+    # A long pattern's buffers are let go rather than held by the thread.
+    s = BitScratch(stamp: s.stamp)
 
 proc runBits(
     pattern: string, pstart: int, text: string, tstart: int, work: var int
@@ -727,12 +856,7 @@ proc runBits(
   template s(): untyped =
     bitScratch
 
-  inc s.stamp
-  if s.stamp == 0:
-    for c in '\0' .. '\xFF':
-      s.slots[c].tokenStamp = 0
-      s.slots[c].maskStamp = 0
-    s.stamp = 1
+  startMatch(s)
   s.pos = pstart
   s.done = false
   s.count = 0
@@ -740,6 +864,7 @@ proc runBits(
   s.classCount = 0
   s.vecLen = 0
 
+  var r = ScratchRun(s: s.addr, pattern: pattern.unsafeAddr)
   var ok = readWord(s, pattern, work)
   if ok and not s.done and pattern.len - s.pos < eagerWords * 64 - s.count:
     # Each byte left is at most one token, so the pattern and its end fit
@@ -750,23 +875,52 @@ proc runBits(
     if not ok:
       mvNo
     elif not s.done:
-      walkLazy(s, pattern, text, tstart, work)
+      walkLazy(r, text, tstart, work)
     else:
       case s.words
       of 1:
-        walkWords[1](s, text, tstart, work)
+        walkWords[1, ScratchRun](r, text, tstart, work)
       of 2:
-        walkWords[2](s, text, tstart, work)
+        walkWords[2, ScratchRun](r, text, tstart, work)
       of 3:
-        walkWords[3](s, text, tstart, work)
+        walkWords[3, ScratchRun](r, text, tstart, work)
       of 4:
-        walkWords[4](s, text, tstart, work)
+        walkWords[4, ScratchRun](r, text, tstart, work)
       else:
-        walkLazy(s, pattern, text, tstart, work)
-  if s.tokens.len > keptScratch or s.classes.len * 4 > keptScratch or
-      s.vec.len > keptScratch or s.entry.len > keptScratch:
-    # A long pattern's buffers are let go rather than held by the thread.
-    s = BitScratch(stamp: s.stamp)
+        walkLazy(r, text, tstart, work)
+  letGo(s)
+
+proc runCompiled(
+    c: ptr Compiled, text: string, tstart: int, work: var int
+): MatchVerdict =
+  ## As `runBits`, for a compiled pattern. The reads the match would take
+  ## are charged as `runBits` charges them, and each mask as if it were
+  ## built.
+  template s(): untyped =
+    bitScratch
+
+  when defined(shirabeTestHooks):
+    inc compiledRuns
+  startMatch(s)
+  var r = CompiledRun(s: s.addr, c: c)
+  if c.eager:
+    work -= int(c.bytes)
+    r.steps = int(c.steps)
+    r.words = int(c.words)
+    result =
+      case c.words
+      of 1:
+        walkWords[1, CompiledRun](r, text, tstart, work)
+      of 2:
+        walkWords[2, CompiledRun](r, text, tstart, work)
+      of 3:
+        walkWords[3, CompiledRun](r, text, tstart, work)
+      else:
+        walkWords[4, CompiledRun](r, text, tstart, work)
+  else:
+    discard readMore(r, work)
+    result = walkLazy(r, text, tstart, work)
+  letGo(s)
 
 proc collapseStarRuns(pattern: string): string =
   ## Copies `pattern`, replacing runs of more than two stars by `**`. A run
@@ -827,6 +981,87 @@ proc overMatchBudget(patternLen, textLen: int): bool {.inline.} =
   let text = if textLen > 0: textLen else: 1
   patternLen > matchLimit() div text
 
+proc compileMatcher(pattern: string, pstart: int, filter: Prefilter): Compiled =
+  ## Reads `pattern[pstart .. ^1]` as `runBits` does and builds the mask of
+  ## every byte. Left empty for a pattern the matcher never reads whole
+  ## (an invalid one or one past the matcher's limit), for one of more than
+  ## 64 different bracket expressions, and for one whose masks would take
+  ## more words than the larger of 64 and its bytes; the matcher then reads
+  ## the text.
+  if filter.never or pstart >= pattern.len or pattern.len - pstart > maxMatchPatternBytes:
+    return
+  let pat =
+    if filter.longStarRun:
+      collapseStarRuns(pattern)
+    else:
+      pattern
+  var built: Compiled ## Kept only once the whole pattern is compiled
+  var s = BitScratch(stamp: 1, pos: pstart)
+  var work = 0
+  while not s.done:
+    let before = work
+    if not readWord(s, pat, work):
+      return
+    built.stepBytes.add int32(before - work)
+  built.count = int32(s.count)
+  built.steps = int32(built.stepBytes.len)
+  built.words = int32(s.words)
+  built.bytes = int32(pat.len - pstart)
+  built.eager =
+    built.steps == 1 or pat.len - pstart - int(built.stepBytes[0]) < eagerWords * 64 - 64
+  let words = s.words
+
+  # Bytes that are no token's own byte and not `/` are read alike when the
+  # same bracket expressions hold them. A pattern of more than 64 different
+  # expressions is left to be read per match.
+  var sets: seq[set[char]]
+  for k in 0 ..< s.classCount:
+    if s.classes[k] notin sets:
+      if sets.len == 64:
+        return
+      sets.add s.classes[k]
+  var firsts: seq[char] ## The first byte of each group
+  var keys: seq[uint64] ## The expressions holding each group's bytes
+  var groupOf = newSeq[uint8](256)
+  for c in '\0' .. '\xFF':
+    var g = -1
+    if c != '/' and s.slots[c].tokenStamp != s.stamp:
+      var key = 0'u64
+      for k in 0 ..< sets.len:
+        if c in sets[k]:
+          key = key or (1'u64 shl k)
+      for j in 0 ..< firsts.len:
+        if keys[j] == key and firsts[j] != '/' and
+            s.slots[firsts[j]].tokenStamp != s.stamp:
+          g = j
+          break
+      if g < 0:
+        keys.add key
+    else:
+      keys.add 0
+    if g < 0:
+      g = firsts.len
+      firsts.add c
+    groupOf[ord(c)] = uint8(g)
+  if firsts.len * words > max(64, pat.len - pstart):
+    return
+
+  built.bits = s.bits[0 ..< words]
+  built.masks = newSeq[uint64](firsts.len * words)
+  built.costs = newSeq[int32](firsts.len * (words + 1))
+  for g, c in firsts:
+    # Builds the mask a word at a time to learn what each word charges.
+    for w in 0 ..< words:
+      let before = work
+      buildMask(s, c, w, work)
+      built.costs[g * (words + 1) + w + 1] =
+        built.costs[g * (words + 1) + w] + int32(before - work)
+    let at = int(s.slots[c].maskAt)
+    for w in 0 ..< words:
+      built.masks[g * words + w] = s.vec[at + w]
+  built.groupOf = move groupOf
+  result = move built
+
 proc matchNfa(
     pattern: string,
     pstart: int,
@@ -834,8 +1069,10 @@ proc matchNfa(
     tstart: int,
     work: var int,
     filter: Prefilter,
+    compiled: ptr Compiled = nil,
 ): MatchVerdict =
-  ## `filter` is `prefilterOf(pattern, pstart)`.
+  ## `filter` is `prefilterOf(pattern, pstart)`, and `compiled`, unless nil,
+  ## is the pattern compiled from `pstart` with it.
   if pstart >= pattern.len:
     return if tstart >= text.len: mvYes else: mvNo
   if overMatchBudget(pattern.len - pstart, text.len - tstart):
@@ -849,6 +1086,12 @@ proc matchNfa(
     discard
   if not suffixMatches(pattern, filter, text, tstart):
     return mvNo
+  if compiled != nil and compiled.groupOf.len > 0:
+    when defined(shirabeTestHooks):
+      if not compiledOff:
+        return runCompiled(compiled, text, tstart, work)
+    else:
+      return runCompiled(compiled, text, tstart, work)
   let pat =
     if filter.longStarRun:
       collapseStarRuns(pattern)
@@ -938,6 +1181,28 @@ proc collapseStarStarSegments(text: string): string =
       result.add text[i]
       inc i
 
+proc setText(pattern: var IgnorePattern, text: string) =
+  ## Makes `pattern` match `text`, with what is read of it once.
+  pattern.text = text
+  pattern.literal = not hasWildcard(text)
+  pattern.shape = shapeOf(text)
+  let pstart = patternStart(text)
+  pattern.prefilter = prefilterOf(text, pstart)
+  pattern.compiled = Compiled()
+
+proc compile*(pattern: var IgnorePattern) =
+  ## Builds what the matcher reads of `pattern`, so a match need not read
+  ## its text again. Parsing leaves it out: rules are compiled only once
+  ## they are kept, since a file over the limits is dropped whole. A pattern
+  ## left uncompiled matches the same, reading its text per match.
+  let pstart = patternStart(pattern.text)
+  if pattern.literal or (pattern.shape != psMatcher and not pattern.anchored) or
+      (pstart > 0 and not pattern.anchored):
+    # `matchWithin` reads an unanchored pattern from its start.
+    pattern.compiled = Compiled()
+  else:
+    pattern.compiled = compileMatcher(pattern.text, pstart, pattern.prefilter)
+
 proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   ## Parses `line[0 ..< stop]` as one pattern line. A glob also drops the
   ## backslash before its trailing `/`, as rg does.
@@ -987,15 +1252,9 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
   if start >= stop:
     # rg keeps the empty glob left by `\/`, and it matches every directory.
     if escapedSlash:
-      return some(
-        IgnorePattern(
-          text: "**",
-          negated: negated,
-          dirOnly: true,
-          shape: shapeOf("**"),
-          prefilter: prefilterOf("**", 0),
-        )
-      )
+      var pattern = IgnorePattern(negated: negated, dirOnly: true)
+      setText(pattern, "**")
+      return some(pattern)
     return none(IgnorePattern)
 
   var anchored = false
@@ -1010,26 +1269,15 @@ proc parseLine(line: string, stop: int, isGlob = false): Option[IgnorePattern] =
       line[start ..< stop]
     else:
       collapseStarStarSegments(line[start ..< stop])
-  result = some(
-    IgnorePattern(
-      text: text,
-      negated: negated,
-      dirOnly: dirOnly,
-      anchored: anchored,
-      literal: not hasWildcard(text),
-      shape: shapeOf(text),
-      prefilter: prefilterOf(text, patternStart(text)),
-    )
-  )
+  var pattern = IgnorePattern(negated: negated, dirOnly: dirOnly, anchored: anchored)
+  setText(pattern, text)
+  result = some(pattern)
 
 proc withText*(pattern: IgnorePattern, text: string): IgnorePattern =
   ## A copy of `pattern` that matches `text` instead, with the same `!`,
   ## trailing `/` and anchoring.
   result = pattern
-  result.text = text
-  result.literal = not hasWildcard(text)
-  result.shape = shapeOf(text)
-  result.prefilter = prefilterOf(text, patternStart(text))
+  setText(result, text)
 
 proc matcherBytes*(pattern: IgnorePattern): int =
   ## The bytes of `pattern` the matcher may track as states when it tries a
@@ -1121,12 +1369,12 @@ proc parseIgnoreFileAtMost*(
     if lineLen > maxLineBytes and cappedBytes(content, i, lineLen) > maxLineBytes:
       inc tooLongLines
     else:
-      let parsed = parseIgnoreLine(content[i ..< lineEnd])
+      var parsed = parseIgnoreLine(content[i ..< lineEnd])
       if parsed.isSome:
         ruleBytes += cappedBytes(content, i, lineLen) + ord(lineEnd < content.len)
         if patterns.len >= limit or ruleBytes > maxRuleBytes:
           return false
-        patterns.add parsed.get
+        patterns.add move(parsed.get)
     i = lineEnd + 1
   true
 
@@ -1251,7 +1499,10 @@ proc matchWithin*(
     return mvOutOfWork
   work -= plen
   if pattern.prefilter.ready:
-    matchNfa(pattern.text, pstart, path, tstart, work, pattern.prefilter)
+    matchNfa(
+      pattern.text, pstart, path, tstart, work, pattern.prefilter,
+      pattern.compiled.unsafeAddr,
+    )
   else:
     matchNfa(pattern.text, pstart, path, tstart, work)
 

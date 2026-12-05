@@ -574,6 +574,86 @@ suite "ignore pattern matching":
         check ok
         break
 
+  when defined(shirabeTestHooks):
+    test "a compiled pattern matches and costs as one read again":
+      # The matcher reads a compiled pattern from what `compile` built, and
+      # charges the reading and the masks as if it did them itself. The
+      # heads make the pattern span one, two to four, and more words, some
+      # read whole first and some as far as the states reach. The path holds
+      # bytes that are no token's own, which share a mask with others the
+      # same bracket expressions hold.
+      var rng = initRand(20261205)
+      const pieces = [
+        "a", "b", "c", "/", "*", "**", "***", "**/", "/**/", "?", "[ab]", "[!a]",
+        "[a-c]", "\\a", "**/**/", "[[:alpha:]]", "[b/]", "[d-z]", "[!d]", "[c-e]",
+        "[\x80-\xff]",
+      ]
+      const pathBytes = ['a', 'b', 'c', '/', 'x', 'd', 'e', 'z', '\xff']
+      compiledRuns = 0
+      for round in 0 ..< 30_000:
+        let width = [0, 60, 100, 190, 300, 700][rng.rand(5)]
+        var line = repeat(['?', 'x', '*'][rng.rand(2)], width)
+        for _ in 0 .. rng.rand(12):
+          line.add pieces[rng.rand(pieces.high)]
+        if rng.rand(3) == 0:
+          line = "/" & line
+        # A glob keeps its `**/**/` chains, and one `withText` made is
+        # anchored without a leading `/`.
+        let parsed =
+          case rng.rand(2)
+          of 0:
+            parseIgnoreLine(line)
+          of 1:
+            parseGlobLine(line)
+          else:
+            some(parseGlobLine("a/b").get.withText(line))
+        if parsed.isNone:
+          continue
+        var pattern = parsed.get
+        pattern.compile
+        var path = repeat('x', rng.rand(width))
+        for _ in 0 .. rng.rand(30):
+          path.add pathBytes[rng.rand(pathBytes.high)]
+        let isDir = rng.rand(1) == 1
+        let budget =
+          if rng.rand(1) == 0:
+            high(int)
+          else:
+            1 + rng.rand(4 * (pattern.text.len + path.len))
+        var compiled = budget
+        var read = budget
+        compiledOff = false
+        let a = matchWithin(pattern, path, isDir, compiled)
+        compiledOff = true
+        let b = matchWithin(pattern, path, isDir, read)
+        compiledOff = false
+        if a != b or compiled != read:
+          checkpoint line & " against " & path & ": " & $a & " " & $compiled & " vs " &
+            $b & " " & $read
+          check false
+          break
+      check compiledRuns > 10_000
+
+    test "a pattern of more than 64 different bracket expressions is read per match":
+      # Each expression is a union of seven ranges, so a few groups of bytes
+      # tell them apart and only the count of expressions stops the compile.
+      proc expressions(n: int): string =
+        const ranges = ["d-e", "f-g", "h-i", "j-k", "l-m", "n-o", "p-q"]
+        for m in 1 .. n:
+          result.add '['
+          for k in 0 ..< ranges.len:
+            if (m and (1 shl k)) != 0:
+              result.add ranges[k]
+          result.add ']'
+
+      for (n, compiles) in [(64, true), (65, false)]:
+        var pattern = parseOk("/" & expressions(n))
+        pattern.compile
+        compiledRuns = 0
+        var work = high(int)
+        discard matchWithin(pattern, repeat('d', n), false, work)
+        check (compiledRuns > 0) == compiles
+
   test "a match's work follows the words of its states, not the live ones":
     # Every `?` stays live along a long component, but a byte costs the
     # pattern's two words of states, with each byte's mask built once.
