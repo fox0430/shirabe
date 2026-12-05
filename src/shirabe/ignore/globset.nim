@@ -69,6 +69,12 @@ proc parseIgnoreRulesAtMost*(content: string, limit: int): Option[IgnoreRules] =
 proc len*(rules: IgnoreRules): int =
   rules.patterns.len
 
+proc compile*(rules: var IgnoreRules) =
+  ## Compiles every pattern, as `compile` does one: done once the rules are
+  ## kept, so rules dropped over a limit cost no more than their parse.
+  for pattern in rules.patterns.mitems:
+    pattern.compile
+
 proc matcherBytes*(rules: IgnoreRules): int =
   ## The sum of `matcherBytes` over the patterns.
   for pattern in rules.patterns:
