@@ -43,6 +43,7 @@ static:
   doAssert declared(startFiles)
   doAssert declared(startSearch)
   doAssert declared(take)
+  doAssert declared(wait)
   doAssert declared(state)
   doAssert declared(diagnostics)
   doAssert declared(warnings)

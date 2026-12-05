@@ -27,8 +27,8 @@ proc drain(
   ## Drains until the run reports a terminal state, failing the wait instead
   ## of hanging the suite: a run still going `timeoutMs` after its start or
   ## its last path comes back as `rsRunning`. The wait is read off the clock,
-  ## since a `sleep(1)` can take much longer than 1 ms (about 15 ms on
-  ## Windows).
+  ## since `wait` gives up after about 1 ms, which may be much longer (about
+  ## 15 ms on Windows).
   let timeout = initDuration(milliseconds = timeoutMs)
   var deadline = getMonoTime() + timeout
   while true:
@@ -48,7 +48,7 @@ proc drain(
       result.diagnostics = run.diagnostics()
       result.warnings = run.warnings()
       return
-    sleep(1)
+    run.wait()
 
 proc waitForTake(run: var FilesRun, max: int, timeoutMs = drainTimeoutMs): seq[string] =
   ## Waits until at least one path can be taken, or the run ends. The wait
@@ -58,7 +58,7 @@ proc waitForTake(run: var FilesRun, max: int, timeoutMs = drainTimeoutMs): seq[s
     result = run.take(max)
     if result.len > 0 or run.state() != rsRunning or getMonoTime() >= deadline:
       return
-    sleep(1)
+    run.wait()
 
 proc runFiles(
     root: string,
@@ -968,6 +968,39 @@ suite "parallel files run":
           walkHold.store(false)
           check drain(run).state == rsDone
           check run.diagnostics().len == count
+
+  test "wait times out while a run is held and comes back at once after its end":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # The only file is in the held directory, so no job holds a path back
+    # and nothing is queued until the hold ends.
+    discard fixture.file("stuck/f")
+    defer:
+      walkHold.store(false)
+
+    let workers = newPool(2)
+    walkHold.store(true)
+    var run = startFiles(workers, fixture.root, defaultWalkOptions(), -1)
+    # Each wait times out after about 1 ms, so ten take 10 ms or so, and no
+    # more than about 15 ms each on Windows. A spurious wake may cut one
+    # short, hence the lower bound of half that.
+    let held = getMonoTime()
+    for i in 0 ..< 10:
+      run.wait()
+    let waited = getMonoTime() - held
+    check waited >= initDuration(milliseconds = 5)
+    check waited < initDuration(seconds = 5)
+    check run.take(100).len == 0
+    check run.state() == rsRunning
+    walkHold.store(false)
+    let outcome = drain(run)
+    check outcome.state == rsDone
+    check outcome.paths == @["stuck" / "f"]
+    let start = getMonoTime()
+    for i in 0 ..< 1000:
+      run.wait()
+    check getMonoTime() - start < initDuration(milliseconds = 500)
 
 suite "global ignore":
   setup:

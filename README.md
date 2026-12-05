@@ -90,8 +90,8 @@ requires "shirabe >= 0.1.0"
 `SearchRun`, `RunState`, `WalkOptions`, `SearchOptions`, `CaseMode`, `Hit`,
 `HitKind`, `LineEnd`, `PatternError`, `GlobError`, `IgnoreSource`,
 `allIgnoreSources`, `defaultWalkOptions`, `newPool`, `startFiles`,
-`startSearch` and the handle operations `take`, `state`, `diagnostics`,
-`warnings`, `stop` and `settle`. The lower-level `walkFiles` and
+`startSearch` and the handle operations `take`, `wait`, `state`,
+`diagnostics`, `warnings`, `stop` and `settle`. The lower-level `walkFiles` and
 `Searcher.searchFile` stay in `pkg/shirabe/walk` and `pkg/shirabe/searcher`;
 they run on the calling thread.
 
@@ -100,7 +100,6 @@ they run on the calling thread.
 ### List files
 
 ```nim
-import std/os
 import pkg/shirabe
 
 let pool = newPool(4) # Keep one for the life of the process.
@@ -112,7 +111,7 @@ while true:
   if paths.len == 0:
     if run.state() != rsRunning:
       break
-    sleep(1)
+    run.wait() # Until more paths or the end: about 1 ms at most (15 on Windows).
 for message in run.warnings():
   stderr.writeLine "warning: " & message
 for message in run.diagnostics():
@@ -122,7 +121,6 @@ for message in run.diagnostics():
 ### Search
 
 ```nim
-import std/os
 import pkg/shirabe
 
 let pool = newPool(4)
@@ -145,7 +143,7 @@ try:
     if hits.len == 0:
       if run.state() != rsRunning:
         break
-      sleep(1)
+      run.wait()
   # Read warnings and diagnostics as in the example above.
 except PatternError as error:
   stderr.writeLine error.msg

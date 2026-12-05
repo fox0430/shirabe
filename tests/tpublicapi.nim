@@ -1,7 +1,7 @@
 ## Exercises `import shirabe` the way the usage examples do, so the facade
 ## stays usable and the handle types remain nameable.
 
-import std/[algorithm, os, strutils, unittest]
+import std/[algorithm, strutils, unittest]
 import shirabe
 import support/[fixture, modulesurface, processenv, publicsurface]
 
@@ -18,7 +18,7 @@ proc takeAll(run: var FilesRun): seq[string] =
         break
       inc idle
       doAssert idle < 10_000, "the file run did not finish"
-      sleep(1)
+      run.wait()
 
 proc takeAll(run: var SearchRun): seq[Hit] =
   var idle = 0
@@ -32,7 +32,7 @@ proc takeAll(run: var SearchRun): seq[Hit] =
         break
       inc idle
       doAssert idle < 10_000, "the search run did not finish"
-      sleep(1)
+      run.wait()
 
 var
   envSnapshot: ProcessEnvSnapshot

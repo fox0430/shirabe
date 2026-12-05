@@ -31,6 +31,8 @@ import std/[atomics, locks, monotimes, options, os, times]
 when defined(shirabeTestHooks):
   import std/strutils
 import std/typedthreads
+when defined(posix):
+  import std/posix
 import ./[matcher, searcher, walk]
 import ./ignore/stack
 from ./ignore/override import Overrides, parseOverrides
@@ -81,6 +83,12 @@ const
   queueTextBytes = queueHits * defaultMaxLineBytes
     ## Text of the hits kept in a run, for lines past the default length. The
     ## push that reaches it goes in whole here too.
+
+  takerWaitMs = 1
+    ## Longest a caller waits in `wait` before it looks at the queue again.
+    ## The jobs wake it early only when the queue is half full or the run
+    ## ends, so a few results reach it within this time without a wake for
+    ## each.
 
   helperQueueBatches = 2 * queueBatches
     ## Batches up to which a listing's helper goes on past a full queue, to
@@ -173,6 +181,9 @@ type
     ## the end markers and the messages. `stop` and `state` only look here.
     lock: Lock
     cond: Cond
+    ready: Cond ## Wakes a caller that waits for results or for the end
+    takerWaits: int ## Callers waiting on `ready`
+    readyMonotonic: bool ## Whether `ready` times its waits on CLOCK_MONOTONIC
     refs: Atomic[int]
     stopFlag: Atomic[bool]
       ## Read between directories and chunks without the lock, as the walker
@@ -249,6 +260,7 @@ proc dropRef[T](core: ptr RunCore[T]): bool =
 proc destroyCore[T](core: ptr RunCore[T]) =
   deinitLock(core.lock)
   deinitCond(core.cond)
+  deinitCond(core.ready)
   # Empty the seqs instead of only shortening them: `setLen` keeps the
   # payload, which `deallocShared` does not free.
   core.queue = @[]
@@ -258,6 +270,82 @@ proc destroyCore[T](core: ptr RunCore[T]) =
   core.diagnostics = @[]
   core.warnings = @[]
 
+when defined(posix) and not defined(macosx) and not defined(ios):
+  proc pthreadCondInit(
+    cond: var Cond, attr: ptr Pthread_condattr
+  ): cint {.importc: "pthread_cond_init", header: "<pthread.h>".}
+
+proc initWaitCond(cond: var Cond): bool =
+  ## Makes a condition variable for `waitFor` and tells whether it times a
+  ## wait on CLOCK_MONOTONIC, for `waitFor` to take its deadline from. Where
+  ## pthreads can do so it does, so setting the wall clock back does not
+  ## stretch a wait. Where they refuse, it falls back to the wall clock.
+  when defined(posix) and not defined(macosx) and not defined(ios):
+    var attr: Pthread_condattr
+    if pthread_condattr_init(addr attr) == 0:
+      result =
+        pthread_condattr_setclock(addr attr, CLOCK_MONOTONIC) == 0 and
+        pthreadCondInit(cond, addr attr) == 0
+      discard pthread_condattr_destroy(addr attr)
+  if not result:
+    initCond(cond)
+
+proc waitFor(cond: var Cond, lock: var Lock, ms: int, monotonic: bool) =
+  ## Waits on `cond`, made by `initWaitCond`, with `lock` held for about `ms`
+  ## milliseconds at most, or less: a wake may also be spurious. A coarse
+  ## timer makes the wait longer, about 15 ms on Windows. `monotonic` is what
+  ## `initWaitCond` returned for `cond`.
+  when defined(windows):
+    proc sleepConditionVariableCS(
+      cond: var Cond, lock: var Lock, ms: int32
+    ): int32 {.stdcall, dynlib: "kernel32", importc: "SleepConditionVariableCS".}
+
+    discard sleepConditionVariableCS(cond, lock, int32(ms))
+  elif defined(macosx):
+    # macOS has no clock attribute for condition variables, but takes a wait
+    # relative to now, which a change of the wall clock does not move.
+    proc pthread_cond_timedwait_relative_np(
+      cond: var Cond, lock: var Lock, wait: var Timespec
+    ): cint {.importc, header: "<pthread.h>".}
+
+    var wait: Timespec
+    wait.tv_sec = posix.Time(ms div 1000)
+    wait.tv_nsec = typeof(wait.tv_nsec)((ms mod 1000) * 1_000_000)
+    discard pthread_cond_timedwait_relative_np(cond, lock, wait)
+  elif defined(posix) and not defined(ios):
+    proc pthread_cond_timedwait(
+      cond: var Cond, lock: var Lock, deadline: var Timespec
+    ): cint {.importc, header: "<pthread.h>".}
+
+    var deadline: Timespec
+    discard clock_gettime(if monotonic: CLOCK_MONOTONIC else: CLOCK_REALTIME, deadline)
+    let nanos = int(deadline.tv_nsec) + ms * 1_000_000
+    deadline.tv_sec = posix.Time(int(deadline.tv_sec) + nanos div 1_000_000_000)
+    deadline.tv_nsec = typeof(deadline.tv_nsec)(nanos mod 1_000_000_000)
+    discard pthread_cond_timedwait(cond, lock, deadline)
+  else:
+    # iOS keeps the pthread objects behind a pointer.
+    release lock
+    sleep(ms)
+    acquire lock
+
+proc wakeTaker[T](core: ptr RunCore[T]) =
+  ## Wakes the callers waiting in `waitCore`. Called with the core lock held
+  ## where the queue is half full and where the run reaches an end.
+  if core.takerWaits > 0:
+    broadcast core.ready
+
+proc waitCore[T](core: ptr RunCore[T]) =
+  ## Waits up to `takerWaitMs` while the queue is empty and `stateOf` reports
+  ## `rsRunning`. It may return sooner, with neither changed.
+  if core == nil:
+    return
+  withLock core.lock:
+    if core.queue.len == 0 and not core.stopped and not core.cut and not core.finished:
+      inc core.takerWaits
+      waitFor(core.ready, core.lock, takerWaitMs, core.readyMonotonic)
+      dec core.takerWaits
+
 proc stopCore[T](core: ptr RunCore[T]) =
   ## A run that already finished or was cut keeps that state, so a cancel
   ## racing with the end of the run does not mark a complete run stopped.
@@ -266,6 +354,7 @@ proc stopCore[T](core: ptr RunCore[T]) =
       core.stopped = true
       core.stopFlag.store(true)
       broadcast core.cond
+      wakeTaker(core)
 
 const unboundedSettleMs = 1_000_000_000_000
   ## About 31 years. A longer timeout, such as `high(int)`, would overflow the
@@ -483,6 +572,13 @@ proc appendResults[T](core: ptr RunCore[T], results: var seq[T], limit: int) =
     results.setLen(0)
   else:
     core.queue.add move(results)
+  # Half full: the caller drains the queue before the jobs wait for space.
+  when T is Hit:
+    if 2 * core.queued >= queueHits or 2 * core.queuedBytes >= queueTextBytes:
+      wakeTaker(core)
+  else:
+    if 2 * core.queue.len >= queueBatches:
+      wakeTaker(core)
 
 proc pathRoom(s: ptr FilesRunShared): int =
   ## Paths the run still takes. The caller holds the core lock.
@@ -522,6 +618,7 @@ proc flushPaths(
         s.full.store(true)
         if core.queue.len < limit:
           break
+        wakeTaker(core)
         wait(core.cond, core.lock)
     if core.stopped or core.cut:
       batch.setLen(0)
@@ -538,6 +635,7 @@ proc flushPaths(
     if halted:
       core.cut = true
       core.stopFlag.store(true)
+      wakeTaker(core)
     if halted or pathRoom(s) == 0:
       # A job that waits with a path past the limit cuts the run.
       broadcast core.cond
@@ -563,6 +661,7 @@ proc finishFilesJob(
     dec s.core.pendingJobs
     if s.core.pendingJobs <= 0 and s.walkEnded:
       s.core.finished = true
+      wakeTaker(addr s.core)
 
 proc runFilesJob(s: ptr FilesRunShared, helper: bool) {.gcsafe.} =
   if not joinJob(addr s.core):
@@ -658,6 +757,7 @@ proc putHits(s: ptr SearchRunShared, hits: var seq[Hit], cut: bool): bool =
     core.cut = true
     core.stopFlag.store(true)
     broadcast core.cond
+    wakeTaker(core)
 
 proc pushHits(
     s: ptr SearchRunShared,
@@ -686,6 +786,8 @@ proc pushHits(
         core.queuedBytes >= queueTextBytes
       )
       :
+        if core.queued >= queueHits or core.queuedBytes >= queueTextBytes:
+          wakeTaker(core)
         wait(core.cond, core.lock)
     if core.stopped or core.cut:
       hits.setLen(0)
@@ -726,6 +828,7 @@ proc finishSearchJob(
     dec core.pendingJobs
     if core.pendingJobs <= 0:
       core.finished = true
+      wakeTaker(core)
   if halted:
     wakeWalkTeam(addr s.team)
 
@@ -1205,6 +1308,7 @@ proc newRun(root: string, opts: WalkOptions, maxFiles: int): ptr FilesRunShared 
   result = cast[ptr FilesRunShared](allocShared0(sizeof(FilesRunShared)))
   initLock(result.core.lock)
   initCond(result.core.cond)
+  result.core.readyMonotonic = initWaitCond(result.core.ready)
   result.core.refs.store(1) # The handle's reference
   result.root = root
   result.opts = opts
@@ -1327,6 +1431,15 @@ proc take*(run: FilesRun, max: int): seq[string] =
   if run.shared.full.load():
     resumeHelpers(run.shared)
 
+proc wait*(run: FilesRun) =
+  ## Blocks until `take` has paths to hand out or `state` no longer reports
+  ## `rsRunning`, but about a millisecond at most (about 15 ms on Windows,
+  ## whose timer is coarser), and may return sooner with neither changed.
+  ## The jobs wake it only when the queue is half full or the run ends:
+  ## waking it for every few paths would cost them more than the delay.
+  if run.shared != nil:
+    waitCore(addr run.shared.core)
+
 proc state*(run: FilesRun): RunState =
   if run.shared == nil:
     return rsDone
@@ -1395,6 +1508,7 @@ proc newSearchRun(
   result = cast[ptr SearchRunShared](allocShared0(sizeof(SearchRunShared)))
   initLock(result.core.lock)
   initCond(result.core.cond)
+  result.core.readyMonotonic = initWaitCond(result.core.ready)
   result.core.refs.store(1) # The handle's reference
   result.root = root
   result.walkOpts = walk
@@ -1479,6 +1593,11 @@ proc take*(run: SearchRun, max: int): seq[Hit] =
   if run.shared == nil:
     return @[]
   takeCore(addr run.shared.core, max)
+
+proc wait*(run: SearchRun) =
+  ## As `wait` for a `FilesRun`, for hits.
+  if run.shared != nil:
+    waitCore(addr run.shared.core)
 
 proc state*(run: SearchRun): RunState =
   if run.shared == nil:

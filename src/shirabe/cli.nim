@@ -510,7 +510,7 @@ proc runFiles(opts: CliOptions, output: Output, errFile: File): int =
       continue
     if run.state() != rsRunning:
       break
-    sleep(1)
+    run.wait()
   finishRun(run.warnings(), run.diagnostics(), errFile, listed)
 
 proc searchOneFile(
@@ -793,7 +793,7 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
       continue
     if run.state() != rsRunning:
       break
-    sleep(1)
+    run.wait()
   if counting:
     writing(output):
       writeCount(output.file, format, countPath, countTotal)
