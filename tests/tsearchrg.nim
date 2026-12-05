@@ -469,6 +469,166 @@ suite "comparison rules":
     check diff.missing.len == 1 and diff.unexpected.len == 0
     check diff.excluded.len == 0
 
+  test "where rg's line buffer stops at a NUL":
+    let filler = repeat(repeat('x', 99) & "\n", 700)
+    proc stops(bytes: string): seq[int] =
+      let nul = bytes.find('\0')
+      var capacity = rgBufferCapacity
+      result.add bufferStopLines(bytes, nul, capacity)
+      while capacity < bytes.len:
+        capacity *= 3
+        result.add bufferStopLines(bytes, nul, capacity)
+
+    # A newline among the first three bytes ends the first read there, so a
+    # grown buffer meets the NUL in its second read.
+    check stops("a\nb\na a\n" & filler & "a\n\0") == @[658, 1]
+    check stops("\na a\n" & filler & "\0") == @[657, 1]
+    # A byte order mark is dropped and asks for no read of its own.
+    check stops("\xEF\xBB\xBFa a\n" & filler & "\0") == @[656, 0]
+    # A line longer than the buffer grows it.
+    check stops("a" & repeat('x', 70000) & "\n" & filler & "\0") == @[0, 0]
+    check stops("a\nb\0") == @[1]
+
+  test "a NUL rg may meet with a buffer an earlier file grew":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    proc lines(width, count: int, special: openArray[(int, string)]): seq[string] =
+      result.add "x a"
+      for _ in 1 .. count:
+        result.add repeat('x', width)
+      for (line, text) in special:
+        result[line - 1] = text & repeat('x', width - text.len)
+
+    # A fresh buffer searches 1984 lines, one grown to three times its size
+    # 1986, and one grown nine times none.
+    let later = lines(98, 2001, [(1985, "a"), (1986, "a"), (1987, "a"), (2002, "a")])
+    discard fixture.file("later.bin", later.join("\n") & "\n\0")
+    # A fresh buffer searches 658 lines, a grown one the first alone.
+    let filler = repeat(repeat('x', 99) & "\n", 700)
+    discard fixture.file("sooner.bin", "a\nb\na a\n" & filler & "a\n\0")
+    discard fixture.file("text.txt", "a\nb\na a\n" & filler & "a\n")
+    let c = RgCase(pattern: "a")
+    proc hits(path: string, spots: openArray[(int, int)]): seq[RgHit] =
+      for (line, column) in spots:
+        result.add (path: path, line: line, column: column)
+
+    let first = [(1, 3)]
+    let grown = [(1, 3), (1985, 1), (1986, 1)]
+
+    # rg stopped later: kept out only when asked to.
+    var diff = compareHits(
+      fixture.root,
+      c,
+      hits("later.bin", first),
+      hits("later.bin", grown),
+      carriedBuffers = true,
+    )
+    check diff.missing.len == 0 and diff.unexpected.len == 0
+    check diff.excluded == @[(path: "later.bin", reason: carriedBufferStop)]
+    diff =
+      compareHits(fixture.root, c, hits("later.bin", first), hits("later.bin", grown))
+    check diff.missing.len == 2 and diff.excluded.len == 0
+    # rg stopped before any line.
+    diff =
+      compareHits(fixture.root, c, hits("later.bin", first), [], carriedBuffers = true)
+    check diff.excluded.len == 1 and diff.missing.len == 0
+    # rg stopped sooner.
+    let head = [(1, 1), (3, 1), (3, 3)]
+    diff = compareHits(
+      fixture.root,
+      c,
+      hits("sooner.bin", head),
+      hits("sooner.bin", [(1, 1)]),
+      carriedBuffers = true,
+    )
+    check diff.missing.len == 0 and diff.unexpected.len == 0
+    check diff.excluded == @[(path: "sooner.bin", reason: carriedBufferStop)]
+    # A hit rg lacks on a line both sides searched is a difference, even
+    # when it gives fewer lines.
+    diff = compareHits(
+      fixture.root,
+      c,
+      hits("sooner.bin", head),
+      hits("sooner.bin", [(1, 1), (3, 1)]),
+      carriedBuffers = true,
+    )
+    check diff.unexpected.len == 1 and diff.excluded.len == 0
+    diff =
+      compareHits(fixture.root, c, hits("sooner.bin", head), [], carriedBuffers = true)
+    check diff.unexpected.len == 3 and diff.excluded.len == 0
+    # We read with a fresh buffer, so a hit of ours past its stop, or one we
+    # lack before it, is a difference.
+    diff = compareHits(
+      fixture.root,
+      c,
+      hits("later.bin", [(1, 3), (1985, 1)]),
+      hits("later.bin", first),
+      carriedBuffers = true,
+    )
+    check diff.unexpected.len == 1 and diff.excluded.len == 0
+    diff =
+      compareHits(fixture.root, c, [], hits("later.bin", grown), carriedBuffers = true)
+    check diff.missing.len == 3 and diff.excluded.len == 0
+    # No buffer searches the lines past 1986.
+    diff = compareHits(
+      fixture.root,
+      c,
+      hits("later.bin", first),
+      hits("later.bin", @grown & @[(1987, 1)]),
+      carriedBuffers = true,
+    )
+    check diff.missing.len == 3 and diff.excluded.len == 0
+    # Without a NUL there is nothing for rg to stop at.
+    diff = compareHits(
+      fixture.root,
+      c,
+      hits("text.txt", head),
+      hits("text.txt", [(1, 1)]),
+      carriedBuffers = true,
+    )
+    check diff.unexpected.len == 2 and diff.excluded.len == 0
+    # A line rg gives without a column is settled first, and the file kept
+    # out whole is not counted again for it.
+    let crlf = lines(97, 2001, [(2, "b"), (1985, "a"), (1986, "a")])
+    discard fixture.file("crlf.bin", crlf.join("\r\n") & "\r\n\0")
+    let crlfCase = RgCase(pattern: "a", crlf: true)
+    diff = compareHits(
+      fixture.root,
+      crlfCase,
+      hits("crlf.bin", first),
+      hits("crlf.bin", @grown & @[(2, 0)]),
+      carriedBuffers = true,
+    )
+    check diff.missing.len == 0 and diff.unexpected.len == 0
+    check diff.excluded == @[(path: "crlf.bin", reason: carriedBufferStop)]
+    # The settled line still shows that rg searched it.
+    discard fixture.file(
+      "crlf-sooner.bin",
+      "a\r\nb\r\na\r\n" & repeat(repeat('x', 98) & "\r\n", 700) & "\0",
+    )
+    diff = compareHits(
+      fixture.root,
+      crlfCase,
+      hits("crlf-sooner.bin", [(1, 1), (3, 1)]),
+      hits("crlf-sooner.bin", [(1, 1), (2, 0)]),
+      carriedBuffers = true,
+    )
+    check diff.unexpected.len == 1 and diff.missing.len == 0
+    check diff.excluded == @[(path: "crlf-sooner.bin:2", reason: insideCrlfLineEnd)]
+    # So is a line past a stray continuation byte.
+    let stray = lines(98, 2001, [(2, "\x97  a"), (1985, "a"), (1986, "a")])
+    discard fixture.file("stray.bin", stray.join("\n") & "\n\0")
+    diff = compareHits(
+      fixture.root,
+      RgCase(pattern: "\\B"),
+      hits("stray.bin", [(2, 3)]),
+      hits("stray.bin", [(2, 2), (1985, 1), (1986, 1)]),
+      carriedBuffers = true,
+    )
+    check diff.missing.len == 0 and diff.unexpected.len == 0
+    check diff.excluded == @[(path: "stray.bin", reason: carriedBufferStop)]
+
   test "planned exclusions":
     var diff = HitDiff(
       excluded: @[

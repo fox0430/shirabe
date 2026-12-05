@@ -185,7 +185,9 @@ suite "real corpus":
           allowErrors = true,
         )
         let rgMs = (getMonoTime() - rgStart).inMilliseconds
-        let diff = compareHits(root, c, triples(ours.hits), theirs, changed)
+        let diff = compareHits(
+          root, c, triples(ours.hits), theirs, changed, carriedBuffers = true
+        )
 
         var kept = 0
         for item in diff.excluded:

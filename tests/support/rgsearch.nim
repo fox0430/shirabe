@@ -286,6 +286,101 @@ proc exclusion*(bytes: string, c: RgCase): string =
     return "a carriage return inside a line under crlf"
   ""
 
+const
+  carriedBufferStop* = "rg may stop at a later NUL with a buffer an earlier file grew"
+  rgBufferCapacity* = 64 * 1024
+    ## The size rg's line buffer starts at, before a long line grows it.
+
+proc bufferStopLines*(bytes: string, nul, capacity: int): int =
+  ## The number of lines rg searches in `bytes` before the read that meets
+  ## the first NUL (at `nul`), with a line buffer of `capacity` bytes. rg
+  ## reads a file's first three bytes alone to look for a byte order mark (a
+  ## mark is dropped and asks for no read of its own), then asks for the room
+  ## the buffer has left, the bytes carried past the last newline included.
+  ## A read that brings no newline is followed by another before the lines
+  ## are searched, and a full buffer grows to three times its size. The read
+  ## that holds the NUL is not searched, nor are the bytes carried into it.
+  doAssert nul in 0 ..< bytes.len
+  var
+    room = capacity
+    start = 0 ## Where the bytes not yet searched begin.
+    fin = 0 ## Where the bytes read so far end.
+    first = true
+  if bytes.startsWith("\xEF\xBB\xBF"):
+    start = 3
+    fin = 3
+    first = false
+  while true:
+    if fin - start >= room:
+      room *= 3
+    let size =
+      if first:
+        3
+      else:
+        room - (fin - start)
+    first = false
+    let readEnd = min(fin + size, bytes.len)
+    if nul < readEnd:
+      break
+    let nl = bytes.rfind('\n', fin, readEnd - 1)
+    fin = readEnd
+    if nl >= 0:
+      start = nl + 1
+  for i in 0 ..< start:
+    if bytes[i] == '\n':
+      inc result
+
+proc carriedBufferStops(
+    bytes: string, mine, other, mineSeen, otherSeen: HashSet[RgHit]
+): bool =
+  ## Whether rg's lines can be told apart from ours by the buffer alone. rg
+  ## keeps the line buffer its searcher grew for a long line of an earlier
+  ## file. Reading a later file in those larger pieces moves where every
+  ## read begins, so the read that meets the first NUL can begin sooner or
+  ## later than with a fresh buffer, and rg gives fewer or more lines than
+  ## we do. Which file came before depends on the walk and the thread.
+  ##
+  ## We read with a fresh buffer, so we search exactly the lines
+  ## `bufferStopLines` gives for it. rg's buffer has grown to that size times
+  ## a power of three. Such a file is kept out when some grown size stops
+  ## elsewhere, no hit of ours lies past our stop and none of rg's past its,
+  ## and the two sides agree on every line both searched. `mineSeen` and
+  ## `otherSeen` are the hits before any line was settled: a hit taken out
+  ## since still shows that its side searched that line. UTF-16 files are
+  ## left to `exclusion`.
+  if isUtf16(bytes) or mine == other:
+    return false
+  let nul = bytes.find('\0')
+  if nul < 0:
+    return false
+  let ours = bufferStopLines(bytes, nul, rgBufferCapacity)
+  for hit in mineSeen:
+    if hit.line > ours:
+      return false
+  var differing: seq[int]
+  for hit in mine -+- other:
+    differing.add hit.line
+  var capacity = rgBufferCapacity
+  # Past the file's size a larger buffer reads it the same way.
+  while capacity < bytes.len and capacity <= high(int) div 3:
+    capacity *= 3
+    let theirs = bufferStopLines(bytes, nul, capacity)
+    if theirs == ours:
+      continue
+    var fits = true
+    for hit in otherSeen:
+      if hit.line > theirs:
+        fits = false
+        break
+    let both = min(ours, theirs)
+    for line in differing:
+      if line <= both:
+        fits = false
+        break
+    if fits:
+      return true
+  false
+
 proc byPath(hits: openArray[RgHit]): Table[string, HashSet[RgHit]] =
   for hit in hits:
     result.mgetOrPut(hit.path, initHashSet[RgHit]()).incl hit
@@ -399,11 +494,16 @@ proc compareHits*(
     c: RgCase,
     ours, theirs: openArray[RgHit],
     skip: proc(path: string): bool = nil,
+    carriedBuffers = false,
 ): HitDiff =
   ## Compares the two sides file by file. A file whose hits differ is read
   ## and kept out when `exclusion` names a reason. `skip` tells files to
   ## leave out without reading them (a file the tree changed under the run,
   ## say); they are reported as excluded too. The lists come back sorted.
+  ##
+  ## `carriedBuffers` is for trees whose files were not built for the
+  ## comparison: a file rg may have read with a buffer an earlier file grew
+  ## is kept out (`carriedBufferStops`).
   ##
   ## A differing line is kept out when rg reads a `\B` just past the
   ## continuation bytes that open it: rg sees the `\n` of the line before
@@ -435,6 +535,7 @@ proc compareHits*(
       result.excluded.add (path, reason)
       continue
     let text = searchedText(bytes)
+    let lineExclusions = result.excluded.len
     resolveMissingColumns(text, path, c, mine, other, result.excluded)
     if mine == other:
       continue
@@ -452,6 +553,16 @@ proc compareHits*(
         other.excl hit
       for line in stray:
         result.excluded.add (path & ":" & $line, strayContinuationBoundary)
+      if mine == other:
+        continue
+    if carriedBuffers and
+        carriedBufferStops(
+          bytes, mine, other, ourFiles.getOrDefault(path), theirFiles.getOrDefault(path)
+        ):
+      # The whole file is kept out, so its lines are not counted again.
+      result.excluded.setLen(lineExclusions)
+      result.excluded.add (path, carriedBufferStop)
+      continue
     for hit in other - mine:
       result.missing.add hit
     for hit in mine - other:
