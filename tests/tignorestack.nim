@@ -647,6 +647,53 @@ suite "repository reuse":
     closeIgnoreStack(base)
     check diagnostics.len == 0
 
+  test "a warning that raises while entering a repository keeps no node":
+    # A caller may turn a warning into an exception. The repository being
+    # entered is then not allocated, so raising again and again holds nothing.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.gitDir(".git")
+    discard fixture.gitDir("r/.git", infoExclude = "excl\n")
+    # A line over the 4 KiB limit is skipped with a warning.
+    discard fixture.file("r/.ignore", repeat('x', 5000) & "\n")
+    let arena = newIgnoreArena()
+    defer:
+      freeIgnoreArena(arena)
+    var diagnostics: seq[string]
+    var base = newIgnoreStack(
+      fixture.root,
+      allIgnoreSources,
+      diagnostics,
+      tableLookup(isolated.env),
+      arena = arena,
+    )
+    let levels = levelCount(arena)
+    let repos = repoCount(base)
+    let raising: IgnoreWarning = proc(message: string) {.closure, gcsafe.} =
+      raise newException(ValueError, message)
+    for i in 0 ..< 20:
+      var child = base
+      expect ValueError:
+        child.pushDir("r", diagnostics, warn = raising)
+      # The stack is left as it was before the directory.
+      check child.match("r/excl", false) == imNone
+      closeIgnoreStack(child)
+    check repoCount(base) == repos
+    check levelCount(arena) == levels
+
+    # Without the raise the repository is entered as usual.
+    var child = base
+    child.pushDir("r", diagnostics)
+    check child.match("r/excl", false) == imIgnored
+    check repoCount(base) == repos + 1
+    closeIgnoreStack(child)
+    closeIgnoreStack(base)
+    check diagnostics.len == 1
+
 suite "info/exclude":
   test "a git directory supplies info/exclude":
     let fixture = newFixture()
