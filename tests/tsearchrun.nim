@@ -21,7 +21,7 @@ proc waitForHit(run: var SearchRun, timeoutMs = drainTimeoutMs): seq[Hit] =
     result = run.take(1)
     if result.len > 0 or run.state() != rsRunning or getMonoTime() >= deadline:
       return
-    sleep(1)
+    run.wait()
 
 proc sortedOptions(): WalkOptions =
   result = defaultWalkOptions()

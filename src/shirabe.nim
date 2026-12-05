@@ -30,6 +30,7 @@ export
   walk.defaultWalkOptions,
   # Run handles
   pool.take,
+  pool.wait,
   pool.state,
   pool.diagnostics,
   pool.warnings,

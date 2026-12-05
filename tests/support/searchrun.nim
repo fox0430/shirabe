@@ -1,6 +1,6 @@
 ## Drains a search run handle for tests.
 
-import std/[monotimes, os, times]
+import std/[monotimes, times]
 import shirabe/[pool, searcher]
 
 type SearchOutcome* = object
@@ -19,8 +19,8 @@ proc drain*(
   ## Drains until the run reports a terminal state, failing the wait instead
   ## of hanging the suite: a run still going `timeoutMs` after its start or
   ## its last hit comes back as `rsRunning`. The wait is read off the clock,
-  ## since a `sleep(1)` can take much longer than 1 ms (about 15 ms on
-  ## Windows).
+  ## since `wait` gives up after about 1 ms, which may be much longer (about
+  ## 15 ms on Windows).
   let timeout = initDuration(milliseconds = timeoutMs)
   var deadline = getMonoTime() + timeout
   while true:
@@ -40,4 +40,4 @@ proc drain*(
       result.diagnostics = run.diagnostics()
       result.warnings = run.warnings()
       return
-    sleep(1)
+    run.wait()

@@ -90,7 +90,7 @@ proc drainListing(
       result.state = rsRunning
       result.diagnostics = run.diagnostics()
       return
-    sleep(1)
+    run.wait()
 
 suite "real corpus":
   test "the single-threaded listing agrees with rg":
