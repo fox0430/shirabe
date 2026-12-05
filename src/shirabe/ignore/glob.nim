@@ -1,6 +1,6 @@
 ## Parsing and matching of a single ignore pattern.
 
-import std/[options, strutils]
+import std/[bitops, options, strutils]
 
 type
   TailCheck = object ## A literal tail of a pattern, which must end any text it matches.
@@ -41,16 +41,20 @@ type
     steps: int32 ## Reads of 64 tokens the pattern takes
     words: int32 ## Words of states, with the one for the end if it needs one
     bytes: int32 ## Pattern bytes the reads take in all
-    stepBytes: seq[int32] ## Pattern bytes each read takes
-    bits: seq[WordBits]
-    groupOf: seq[uint8]
-      ## The group of each byte: bytes every token reads alike share the
-      ## masks of a group. Empty when the pattern is not compiled.
-    masks: seq[uint64] ## The masks of each group, `words` to a group
-    costs: seq[int32]
-      ## What building the masks of each group charges up to each word,
-      ## `words + 1` to a group: a word costs itself, the classes it asks
-      ## and the tokens of the group's bytes it marks
+    data: seq[uint64]
+      ## The parts below one after another, so a pattern holds one buffer.
+      ## Empty when the pattern is not compiled.
+      ## - The masks of each group, `words` to a group.
+      ## - The `WordBits` of each word, from `bitsAt`.
+      ## - The group of each byte, a `uint8` each, from `groupAt`: bytes
+      ##   every token reads alike share the masks of a group.
+      ## - What building the masks of each group charges up to each word,
+      ##   an `int32` each and `words + 1` to a group, from `costsAt`: a word
+      ##   costs itself, the classes it asks and the tokens of the group's
+      ##   bytes it marks.
+      ## - The pattern bytes each read takes, an `int32` each, from
+      ##   `stepsAt`.
+    bitsAt, groupAt, costsAt, stepsAt: int32
 
   IgnorePattern* = object
     ## One parsed ignore rule. It holds no references, so walkers can share
@@ -424,6 +428,8 @@ const
     ## for after a match
 
 var bitScratch {.threadvar.}: BitScratch
+var stepScratch {.threadvar.}: seq[int32]
+  ## The pattern bytes of each read while a pattern is compiled
 
 template room(buf: seq, n: int) =
   if buf.len < n:
@@ -619,12 +625,24 @@ type
     c: ptr Compiled
     steps: int ## Reads taken
     words: int ## Words read
+    masks: ptr UncheckedArray[uint64] ## The parts of `c.data`
+    bits: ptr UncheckedArray[WordBits]
+    groupOf: ptr UncheckedArray[uint8]
+    costs: ptr UncheckedArray[int32]
+    stepBytes: ptr UncheckedArray[int32]
 
 template wordBits(r: ScratchRun, j: int): WordBits =
   r.s.bits[j]
 
+static:
+  doAssert sizeof(WordBits) mod 8 == 0, "`Compiled.data` holds `WordBits` in words"
+
+template part(c: Compiled, T: typedesc, at: int32): ptr UncheckedArray[T] =
+  ## The part of `c.data` from `at` as `T`s.
+  cast[ptr UncheckedArray[T]](c.data[int(at)].unsafeAddr)
+
 template wordBits(r: CompiledRun, j: int): WordBits =
-  r.c.bits[j]
+  r.bits[j]
 
 proc wordsRead(r: ScratchRun): int {.inline.} =
   r.s.words
@@ -650,7 +668,7 @@ proc readMore(r: var ScratchRun, work: var int): bool {.inline.} =
 proc readMore(r: var CompiledRun, work: var int): bool {.inline.} =
   ## Takes the next read as `readWord` does, charging its bytes.
   assert r.steps < r.c.steps
-  work -= int(r.c.stepBytes[r.steps])
+  work -= int(r.stepBytes[r.steps])
   inc r.steps
   r.words =
     if r.steps >= r.c.steps:
@@ -679,8 +697,8 @@ proc chargeMask(r: var CompiledRun, c: char, last: int, work: var int) {.noinlin
   if last >= slot.maskRoom:
     work -= w
     slot.maskRoom = int32(max(max(r.words, last + 1), 2 * int(slot.maskRoom)))
-  let at = int(r.c.groupOf[ord(c)]) * (int(r.c.words) + 1)
-  work -= int(r.c.costs[at + last + 1] - r.c.costs[at + w])
+  let at = int(r.groupOf[ord(c)]) * (int(r.c.words) + 1)
+  work -= int(r.costs[at + last + 1] - r.costs[at + w])
   slot.maskBuilt = int32(last + 1)
 
 proc maskOf(
@@ -689,7 +707,7 @@ proc maskOf(
   let slot = r.s.slots[c].addr
   if slot.maskStamp != r.s.stamp or slot.maskBuilt <= last:
     chargeMask(r, c, last, work)
-  cast[ptr UncheckedArray[uint64]](r.c.masks[int(r.c.groupOf[ord(c)]) * int(r.c.words)].addr)
+  cast[ptr UncheckedArray[uint64]](r.masks[int(r.groupOf[ord(c)]) * int(r.c.words)].addr)
 
 proc walkWords[W: static int, R](
     r: var R, text: string, tstart: int, work: var int
@@ -833,6 +851,16 @@ proc startMatch(s: var BitScratch) =
       s.slots[c].maskStamp = 0
     s.stamp = 1
 
+proc startRead(s: var BitScratch, pstart: int) =
+  ## Readies `s` to read a pattern from `pstart`.
+  startMatch(s)
+  s.pos = pstart
+  s.done = false
+  s.count = 0
+  s.words = 0
+  s.classCount = 0
+  s.vecLen = 0
+
 proc letGo(s: var BitScratch) =
   if s.tokens.len > keptScratch or s.classes.len * 4 > keptScratch or
       s.vec.len > keptScratch or s.entry.len > keptScratch:
@@ -856,14 +884,7 @@ proc runBits(
   template s(): untyped =
     bitScratch
 
-  startMatch(s)
-  s.pos = pstart
-  s.done = false
-  s.count = 0
-  s.words = 0
-  s.classCount = 0
-  s.vecLen = 0
-
+  startRead(s, pstart)
   var r = ScratchRun(s: s.addr, pattern: pattern.unsafeAddr)
   var ok = readWord(s, pattern, work)
   if ok and not s.done and pattern.len - s.pos < eagerWords * 64 - s.count:
@@ -902,7 +923,15 @@ proc runCompiled(
   when defined(shirabeTestHooks):
     inc compiledRuns
   startMatch(s)
-  var r = CompiledRun(s: s.addr, c: c)
+  var r = CompiledRun(
+    s: s.addr,
+    c: c,
+    masks: c[].part(uint64, 0),
+    bits: c[].part(WordBits, c.bitsAt),
+    groupOf: c[].part(uint8, c.groupAt),
+    costs: c[].part(int32, c.costsAt),
+    stepBytes: c[].part(int32, c.stepsAt),
+  )
   if c.eager:
     work -= int(c.bytes)
     r.steps = int(c.steps)
@@ -981,13 +1010,29 @@ proc overMatchBudget(patternLen, textLen: int): bool {.inline.} =
   let text = if textLen > 0: textLen else: 1
   patternLen > matchLimit() div text
 
+iterator members(bytes: set[char]): char =
+  ## The bytes in `bytes`, a step for each one rather than for each byte
+  ## there could be.
+  when cpuEndian == littleEndian:
+    let words = cast[array[4, uint64]](bytes)
+    for w in 0 ..< 4:
+      var bits = words[w]
+      while bits != 0:
+        yield char(w * 64 + countTrailingZeroBits(bits))
+        bits = bits and (bits - 1)
+  else:
+    # The words of a set[char] are read as little-endian above.
+    for c in bytes:
+      yield c
+
 proc compileMatcher(pattern: string, pstart: int, filter: Prefilter): Compiled =
   ## Reads `pattern[pstart .. ^1]` as `runBits` does and builds the mask of
   ## every byte. Left empty for a pattern the matcher never reads whole
   ## (an invalid one or one past the matcher's limit), for one of more than
   ## 64 different bracket expressions, and for one whose masks would take
   ## more words than the larger of 64 and its bytes; the matcher then reads
-  ## the text.
+  ## the text. Works in the thread's `bitScratch`, so it must not run while
+  ## a match is in progress on the same thread.
   if filter.never or pstart >= pattern.len or pattern.len - pstart > maxMatchPatternBytes:
     return
   let pat =
@@ -995,71 +1040,215 @@ proc compileMatcher(pattern: string, pstart: int, filter: Prefilter): Compiled =
       collapseStarRuns(pattern)
     else:
       pattern
+  template s(): untyped =
+    bitScratch
+
   var built: Compiled ## Kept only once the whole pattern is compiled
-  var s = BitScratch(stamp: 1, pos: pstart)
+  startRead(s, pstart)
+  defer:
+    letGo(s)
+  defer:
+    if stepScratch.len > keptScratch div 64:
+      stepScratch = @[]
   var work = 0
+  var steps = 0
   while not s.done:
     let before = work
     if not readWord(s, pat, work):
       return
-    built.stepBytes.add int32(before - work)
+    room(stepScratch, steps + 1)
+    stepScratch[steps] = int32(before - work)
+    inc steps
   built.count = int32(s.count)
-  built.steps = int32(built.stepBytes.len)
+  built.steps = int32(steps)
   built.words = int32(s.words)
   built.bytes = int32(pat.len - pstart)
   built.eager =
-    built.steps == 1 or pat.len - pstart - int(built.stepBytes[0]) < eagerWords * 64 - 64
+    steps == 1 or pat.len - pstart - int(stepScratch[0]) < eagerWords * 64 - 64
   let words = s.words
 
-  # Bytes that are no token's own byte and not `/` are read alike when the
-  # same bracket expressions hold them. A pattern of more than 64 different
-  # expressions is left to be read per match.
-  var sets: seq[set[char]]
-  for k in 0 ..< s.classCount:
-    if s.classes[k] notin sets:
-      if sets.len == 64:
-        return
-      sets.add s.classes[k]
-  var firsts: seq[char] ## The first byte of each group
-  var keys: seq[uint64] ## The expressions holding each group's bytes
-  var groupOf = newSeq[uint8](256)
-  for c in '\0' .. '\xFF':
-    var g = -1
-    if c != '/' and s.slots[c].tokenStamp != s.stamp:
-      var key = 0'u64
-      for k in 0 ..< sets.len:
-        if c in sets[k]:
-          key = key or (1'u64 shl k)
-      for j in 0 ..< firsts.len:
-        if keys[j] == key and firsts[j] != '/' and
-            s.slots[firsts[j]].tokenStamp != s.stamp:
-          g = j
-          break
-      if g < 0:
-        keys.add key
+  # `/` and each token's own byte are a group each. Other bytes are read
+  # alike when the same bracket expressions hold them, so they share a
+  # group: one for those no expression holds and one per set of expressions.
+  # The shared groups are found by splitting the sets of bytes with each
+  # different expression, so the work is the tokens, the different
+  # expressions times the groups and the bytes written, not a pass over
+  # every byte for each. The largest
+  # shared group is group 0, where `groupOf` starts every byte. A pattern of
+  # more than 64 different expressions is left to be read per match.
+  var own: set[char] = {'/'}
+  var ownCount = 1
+  for t in 0 ..< s.count:
+    if s.tokens[t].kind == tkByte:
+      let c = char(s.tokens[t].arg)
+      if c notin own:
+        own.incl c
+        inc ownCount
+  var parts {.noinit.}: array[256, set[char]] ## The shared groups' bytes
+  var partCount = 0
+  let free = {'\0' .. '\xFF'} - own
+  if free != {}:
+    parts[0] = free
+    partCount = 1
+  # The sets are looked up by a hash of their bits, so telling a new one
+  # from a kept one is a step, not a compare with each kept set.
+  var seen {.noinit.}: array[64, set[char]]
+  var seenCount = 0
+  var table: array[128, int8]
+  for e in table.mitems:
+    e = -1
+  # The kept set of each expression
+  var setOf =
+    when declared(newSeqUninit):
+      newSeqUninit[uint8](s.classCount)
     else:
-      keys.add 0
-    if g < 0:
-      g = firsts.len
-      firsts.add c
-    groupOf[ord(c)] = uint8(g)
-  if firsts.len * words > max(64, pat.len - pstart):
+      newSeqUninitialized[uint8](s.classCount)
+  for k in 0 ..< s.classCount:
+    let cls = s.classes[k]
+    let ws = cast[array[4, uint64]](cls)
+    var h = (
+      ws[0] xor (ws[1] * 0x9E3779B97F4A7C15'u64) xor (ws[2] * 0xC2B2AE3D27D4EB4F'u64) xor
+      (ws[3] * 0x165667B19E3779F9'u64)
+    )
+    h = h xor (h shr 29)
+    var at = int((h * 0xBF58476D1CE4E5B9'u64) shr 57)
+    while table[at] >= 0 and seen[table[at]] != cls:
+      at = (at + 1) and 127
+    if table[at] < 0:
+      if seenCount == 64:
+        return
+      table[at] = int8(seenCount)
+      seen[seenCount] = cls
+      inc seenCount
+      for j in 0 ..< partCount:
+        let inside = parts[j] * cls
+        if inside != {} and inside != parts[j]:
+          parts[j] = parts[j] - cls
+          parts[partCount] = inside
+          inc partCount
+    setOf[k] = uint8(table[at])
+  let maskWords = max(64, pat.len - pstart)
+  if (partCount + ownCount) * words > maskWords:
     return
+  if partCount > 1:
+    var largest = 0
+    var most = 0
+    for j in 0 ..< partCount:
+      let n = card(parts[j])
+      if n > most:
+        most = n
+        largest = j
+    swap(parts[0], parts[largest])
 
-  built.bits = s.bits[0 ..< words]
-  built.masks = newSeq[uint64](firsts.len * words)
-  built.costs = newSeq[int32](firsts.len * (words + 1))
-  for g, c in firsts:
-    # Builds the mask a word at a time to learn what each word charges.
-    for w in 0 ..< words:
-      let before = work
-      buildMask(s, c, w, work)
-      built.costs[g * (words + 1) + w + 1] =
-        built.costs[g * (words + 1) + w] + int32(before - work)
-    let at = int(s.slots[c].maskAt)
-    for w in 0 ..< words:
-      built.masks[g * words + w] = s.vec[at + w]
-  built.groupOf = move groupOf
+  let groupCount = partCount + ownCount
+  built.bitsAt = int32(groupCount * words)
+  built.groupAt = built.bitsAt + int32(words * (sizeof(WordBits) div 8))
+  built.costsAt = built.groupAt + 256 div 8
+  built.stepsAt = built.costsAt + int32((groupCount * (words + 1) + 1) div 2)
+  built.data = newSeq[uint64](int(built.stepsAt) + (steps + 1) div 2)
+  let groupOf = built.part(uint8, built.groupAt)
+  var firsts {.noinit.}: array[256, char] ## The first byte of each group
+  var groups = 0
+  template place(c: char) =
+    groupOf[ord(c)] = uint8(groups)
+    firsts[groups] = c
+    inc groups
+
+  for j in 0 ..< partCount:
+    var first = true
+    for c in members(parts[j]):
+      if first:
+        firsts[groups] = c
+        first = false
+        if j == 0:
+          break
+      groupOf[ord(c)] = uint8(groups)
+    inc groups
+  place('/')
+  var placed: set[char] = {'/'}
+  for t in 0 ..< s.count:
+    if s.tokens[t].kind == tkByte:
+      let c = char(s.tokens[t].arg)
+      if c notin placed:
+        placed.incl c
+        place(c)
+
+  assert groups == groupCount
+  let bits = built.part(WordBits, built.bitsAt)
+  for w in 0 ..< words:
+    bits[w] = s.bits[w]
+
+  # Builds the masks a word at a time, with what each word charges a match
+  # that builds it as `buildMask` does: the word itself, the expressions it
+  # asks and the tokens of the byte it marks. The expressions of a word are
+  # gathered by kept set, and each group takes the masks of the sets that
+  # hold it, or all the word's expressions but those of the sets that do
+  # not, whichever is fewer sets. The work is the expressions and at most
+  # 32 masks for each word of each group, not the groups times the
+  # expressions.
+  var holds {.noinit.}: array[256, uint64] ## The kept sets that hold each group
+  var next {.noinit.}: array[256, int32] ## The group's next `tkByte`, or -1
+  for g in 0 ..< groups:
+    let c = firsts[g]
+    holds[g] = 0
+    if c != '/':
+      for j in 0 ..< seenCount:
+        if c in seen[j]:
+          holds[g] = holds[g] or (1'u64 shl j)
+    next[g] =
+      if g >= partCount and s.slots[c].tokenStamp == s.stamp:
+        s.slots[c].firstToken
+      else:
+        -1
+  let costs = built.part(int32, built.costsAt)
+  var setMask {.noinit.}: array[64, uint64]
+  for w in 0 ..< words:
+    let first = w * 64
+    let start = int(s.bits[w].classFrom)
+    let stop =
+      if w + 1 < s.words:
+        int(s.bits[w + 1].classFrom)
+      else:
+        s.classCount
+    var asked = 0'u64
+    var anyClass = 0'u64 ## The expressions of the word
+    for k in start ..< stop:
+      let j = int(setOf[k])
+      let bit = 1'u64 shl (int(s.classTokens[k]) - first)
+      anyClass = anyClass or bit
+      if (asked and (1'u64 shl j)) == 0:
+        asked = asked or (1'u64 shl j)
+        setMask[j] = bit
+      else:
+        setMask[j] = setMask[j] or bit
+    let askedCount = countSetBits(asked)
+    for g in 0 ..< groups:
+      var m = 0'u64
+      var cost = 1
+      if firsts[g] != '/':
+        cost += stop - start
+        # Each expression is in one set, so the sets that hold the group
+        # mark what the others leave; the fewer of the two are read.
+        let inside = holds[g] and asked
+        let outside = asked and not holds[g]
+        let byInside = 2 * countSetBits(inside) <= askedCount
+        var sets = if byInside: inside else: outside
+        var marked = 0'u64
+        while sets != 0:
+          marked = marked or setMask[countTrailingZeroBits(sets)]
+          sets = sets and (sets - 1)
+        m = s.bits[w].anys or (if byInside: marked else: anyClass and not marked)
+      var t = next[g]
+      while t >= 0 and t < first + 64:
+        inc cost
+        m = m or (1'u64 shl (int(t) - first))
+        t = s.tokens[t].sameByte
+      next[g] = t
+      built.data[g * words + w] = m
+      costs[g * (words + 1) + w + 1] = costs[g * (words + 1) + w] + int32(cost)
+  let stepBytes = built.part(int32, built.stepsAt)
+  for k in 0 ..< steps:
+    stepBytes[k] = stepScratch[k]
   result = move built
 
 proc matchNfa(
@@ -1086,7 +1275,7 @@ proc matchNfa(
     discard
   if not suffixMatches(pattern, filter, text, tstart):
     return mvNo
-  if compiled != nil and compiled.groupOf.len > 0:
+  if compiled != nil and compiled.data.len > 0:
     when defined(shirabeTestHooks):
       if not compiledOff:
         return runCompiled(compiled, text, tstart, work)
