@@ -578,6 +578,75 @@ suite "repository reuse":
     check repoCount(stack) == before + 1
     check diagnostics.len == 0
 
+  test "a level and repository no copy leads to are reused":
+    # A parallel walk gives each directory a copy of its parent's stack. Once
+    # no copy leads to a directory's level any longer, its rules go and the
+    # node is filled again, so the walk holds the rules of the directories it
+    # is still below rather than of every one it entered.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+    discard fixture.gitDir(".git")
+    for i in 0 ..< 20:
+      let dir = "d" & $i
+      discard fixture.gitDir(dir & "/.git")
+      discard fixture.file(dir & "/.git/info/exclude", "excl" & $i & "\n")
+      discard fixture.file(dir & "/.ignore", "only" & $i & "\n")
+      # A repository with no rules of its own, entered next on the nodes the
+      # one above has just left.
+      discard fixture.gitDir("e" & $i & "/.git")
+    let arena = newIgnoreArena()
+    defer:
+      freeIgnoreArena(arena)
+    var diagnostics: seq[string]
+    var base = newIgnoreStack(
+      fixture.root,
+      allIgnoreSources,
+      diagnostics,
+      tableLookup(isolated.env),
+      arena = arena,
+    )
+    let levels = levelCount(arena)
+    let repos = repoCount(base)
+    for i in 0 ..< 20:
+      let dir = "d" & $i
+      var child = base
+      child.pushDir(dir, diagnostics)
+      check child.match(dir & "/only" & $i, false) == imIgnored
+      check child.match(dir & "/excl" & $i, false) == imIgnored
+      closeIgnoreStack(child)
+      # The reused level and repository keep nothing of the directory left
+      # before, though the same names are looked up under the new one.
+      let empty = "e" & $i
+      var next = base
+      next.pushDir(empty, diagnostics)
+      check next.match(empty & "/only" & $i, false) == imNone
+      check next.match(empty & "/excl" & $i, false) == imNone
+      closeIgnoreStack(next)
+    check levelCount(arena) == levels + 1
+    check repoCount(base) == repos + 1
+
+    # A level a copy still leads to keeps its rules, though the stack that
+    # entered it is gone.
+    var first = base
+    first.pushDir("d0", diagnostics)
+    var kept = first
+    closeIgnoreStack(first)
+    var second = base
+    second.pushDir("d1", diagnostics)
+    # The level `kept` leads to is not handed to `second`.
+    check levelCount(arena) == levels + 2
+    check kept.match("d0/only0", false) == imIgnored
+    check kept.match("d0/excl0", false) == imIgnored
+    check second.match("d1/only1", false) == imIgnored
+    closeIgnoreStack(kept)
+    closeIgnoreStack(second)
+    closeIgnoreStack(base)
+    check diagnostics.len == 0
+
 suite "info/exclude":
   test "a git directory supplies info/exclude":
     let fixture = newFixture()

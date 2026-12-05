@@ -6,8 +6,11 @@
 ##
 ## The rules loaded for a directory never change. A stack keeps them in an
 ## arena as a chain of nodes; copying a stack copies the root path and a few
-## pointers, counts a reference to the arena, and shares the nodes, so a
-## parallel walk can give each work item the ignore state it needs.
+## pointers, counts a reference to the arena and to its nodes, and shares
+## them, so a parallel walk can give each work item the ignore state it
+## needs. A node no stack leads to any longer drops its rules at once, so a
+## walk holds the rules of the directories it still works below, not of
+## every directory it has entered.
 
 import std/[algorithm, atomics, locks, options, os, pathnorm, strutils, syncio]
 import ./globset
@@ -63,6 +66,7 @@ type
       ## the outer repository's rules stop applying there.
 
   LevelNode = object ## One directory's ignore files. Immutable once filled.
+    refs: Atomic[int] ## The stacks whose top it is and the levels whose parent it is
     parent: ptr LevelNode
     base: PathBase
     gitGeneration: int ## Repository generation the `.gitignore` belongs to
@@ -73,6 +77,9 @@ type
     startsRepo: bool
 
   RepoNode = object
+    refs: Atomic[int]
+      ## The stacks whose `repoTop` it is and the repositories whose parent
+      ## it is
     parent: ptr RepoNode
     generation: int
     base: PathBase ## Repository root relative to the walk root
@@ -93,20 +100,18 @@ type
 
   IgnoreArena* = object
     ## Every node the stacks of a walk allocate. Stacks and the walk team
-    ## hold references so copied stacks can share its nodes safely. Until a
-    ## stack is copied, a walk that runs on one thread reuses the level and
-    ## the repository it leaves, so memory follows the tree's depth, not its
-    ## directory count.
+    ## hold references so copied stacks can share its nodes safely. A level
+    ## or repository no stack leads to any longer is emptied and reused, so
+    ## memory follows the directories some stack is still below, not the
+    ## tree's directory count.
     lock: Lock
     refs: Atomic[int]
-    shared: Atomic[bool]
-      ## A copy, a borrowed arena or a walk team shares the nodes, so a
-      ## level another stack may still point at cannot be reused.
     levels: seq[ptr LevelNode]
     freeLevels: seq[ptr LevelNode]
-      ## Levels a stack left and no one points at, ready to fill again.
+      ## Levels no stack leads to any longer, emptied and ready to fill again.
     repos: seq[ptr RepoNode]
-    freeRepos: seq[ptr RepoNode] ## Repositories a stack left, kept like `freeLevels`.
+    freeRepos: seq[ptr RepoNode]
+      ## Repositories no stack leads to, kept like `freeLevels`.
     boxes: seq[ptr RulesBox]
     globalOverReported: Atomic[bool]
       ## The global file did not fit a path and was reported; it is reported
@@ -118,7 +123,8 @@ type
 
   IgnoreStack* = object
     ## The ignore state at one directory. A copy shares the nodes of its
-    ## source and stops the arena from reusing them; the arena frees them.
+    ## source and counts a reference to `top` and `repoTop`, which hold their
+    ## parents in turn.
     active: bool
     root: string
     abovePrefix: string
@@ -128,7 +134,7 @@ type
     ignoreFiles: set[IgnoreSource]
     tracksRepos: bool
     top: ptr LevelNode
-    rootLevel: ptr LevelNode
+    rootLevel: ptr LevelNode ## Under `top`, which holds it
     repoTop: ptr RepoNode
     globalRules: ptr RulesBox
     namedRules: ptr RulesBox
@@ -361,16 +367,13 @@ else:
     arena.keptBoxes = @[]
     GC_unref(cast[ref IgnoreArena](arena))
 
-proc newIgnoreArena*(shared = false): ptr IgnoreArena =
-  ## Creates an arena. `shared` marks one several stacks use from the start,
-  ## as a walk team does, so no level is reused behind another stack's back.
-  ## Only ORC and ARC let the arena and the stacks using it cross threads;
-  ## under any other memory manager they stay on the thread that created
-  ## the arena.
+proc newIgnoreArena*(): ptr IgnoreArena =
+  ## Creates an arena. Only ORC and ARC let the arena and the stacks using
+  ## it cross threads; under any other memory manager they stay on the
+  ## thread that created the arena.
   result = allocArena()
   initLock(result.lock)
   result.refs.store(1)
-  result.shared.store(shared)
 
 proc freeIgnoreArena*(arena: ptr IgnoreArena) =
   ## Releases one reference and frees the arena after its last stack or team
@@ -419,15 +422,57 @@ when defined(shirabeTestHooks):
     ## Reports how many repositories a stack's arena holds.
     if stack.arena == nil: 0 else: stack.arena.repos.len
 
-proc markArenaShared(arena: ptr IgnoreArena) =
-  ## Stops the arena from reusing a level a stack leaves: another stack may
-  ## still point at it.
-  if arena != nil and not arena.shared.load():
-    # Copies on other threads only read the flag once it is set.
-    arena.shared.store(true)
+proc resetLevel(level: ptr LevelNode) =
+  ## Empties a level a stack left, so it can be filled for another
+  ## directory. Anything left behind would otherwise leak into the next
+  ## directory's rules.
+  level.parent = nil
+  level.base = PathBase()
+  level.gitGeneration = -1
+  level.gitignore = IgnoreRules()
+  level.ignore = IgnoreRules()
+  level.rgignore = IgnoreRules()
+  level.entered = PathCost()
+  level.startsRepo = false
+
+proc resetRepo(repo: ptr RepoNode) =
+  ## Empties a repository a stack left, as `resetLevel` does a level.
+  repo.parent = nil
+  repo.generation = -1
+  repo.base = PathBase()
+  repo.exclude = IgnoreRules()
+  repo.usesGlobal = false
+
+proc retain(node: ptr LevelNode | ptr RepoNode) {.inline.} =
+  if node != nil:
+    discard fetchAdd(node.refs, 1)
+
+proc release(arena: ptr IgnoreArena, level: ptr LevelNode) =
+  ## Lets go of one reference to `level`. A level no one leads to any longer
+  ## drops its rules and is kept for reuse, and lets go of its parent.
+  var level = level
+  while level != nil and fetchSub(level.refs, 1) == 1:
+    let parent = level.parent
+    resetLevel(level)
+    withLock arena.lock:
+      arena.freeLevels.add level
+    level = parent
+
+proc release(arena: ptr IgnoreArena, repo: ptr RepoNode) =
+  ## Lets go of one reference to `repo`, as the level's `release` does.
+  var repo = repo
+  while repo != nil and fetchSub(repo.refs, 1) == 1:
+    let parent = repo.parent
+    resetRepo(repo)
+    withLock arena.lock:
+      arena.freeRepos.add repo
+    repo = parent
 
 proc releaseStack(stack: var IgnoreStack) =
   let arena = stack.arena
+  if arena != nil:
+    release(arena, stack.top)
+    release(arena, stack.repoTop)
   stack.active = false
   stack.root = ""
   stack.abovePrefix = ""
@@ -465,53 +510,36 @@ proc `=copy`(dest: var IgnoreStack, src: IgnoreStack) =
   dest.nextGeneration = src.nextGeneration
   dest.arena = src.arena
   retainArena(dest.arena)
-  markArenaShared(dest.arena)
+  retain(dest.top)
+  retain(dest.repoTop)
 
 proc closeIgnoreStack*(stack: var IgnoreStack) =
   ## Detaches a stack from its arena. Other copies remain valid, and an arena
   ## supplied by the caller stays alive until that caller releases it.
   releaseStack(stack)
 
-proc resetLevel(level: ptr LevelNode) =
-  ## Empties a level a stack left, so it can be filled for another
-  ## directory. Anything left behind would otherwise leak into the next
-  ## directory's rules.
-  level.parent = nil
-  level.base = PathBase()
-  level.gitGeneration = -1
-  level.gitignore = IgnoreRules()
-  level.ignore = IgnoreRules()
-  level.rgignore = IgnoreRules()
-  level.entered = PathCost()
-  level.startsRepo = false
-
-proc resetRepo(repo: ptr RepoNode) =
-  ## Empties a repository a stack left, as `resetLevel` does a level.
-  repo.parent = nil
-  repo.generation = -1
-  repo.base = PathBase()
-  repo.exclude = IgnoreRules()
-  repo.usesGlobal = false
-
 proc allocLevel(arena: ptr IgnoreArena, parent: ptr LevelNode): ptr LevelNode =
+  ## A level under `parent`, with the one reference of the stack it becomes
+  ## the top of. That stack's reference to `parent` passes to the level.
   withLock arena.lock:
-    if not arena.shared.load() and arena.freeLevels.len > 0:
+    if arena.freeLevels.len > 0:
       result = arena.freeLevels.pop()
-      result.parent = parent
-      return
-    result = newNode(LevelNode, arena.keptLevels)
-    result.parent = parent
-    arena.levels.add result
+    else:
+      result = newNode(LevelNode, arena.keptLevels)
+      arena.levels.add result
+  result.parent = parent
+  result.refs.store(1)
 
 proc allocRepo(arena: ptr IgnoreArena, parent: ptr RepoNode): ptr RepoNode =
+  ## A repository under `parent`, as `allocLevel` makes a level.
   withLock arena.lock:
-    if not arena.shared.load() and arena.freeRepos.len > 0:
+    if arena.freeRepos.len > 0:
       result = arena.freeRepos.pop()
-      result.parent = parent
-      return
-    result = newNode(RepoNode, arena.keptRepos)
-    result.parent = parent
-    arena.repos.add result
+    else:
+      result = newNode(RepoNode, arena.keptRepos)
+      arena.repos.add result
+  result.parent = parent
+  result.refs.store(1)
 
 proc allocRulesBox(arena: ptr IgnoreArena): ptr RulesBox =
   withLock arena.lock:
@@ -968,27 +996,21 @@ proc pushDir*(
 
 proc popDir*(stack: var IgnoreStack) =
   ## Leaves the most recently entered directory. The root stays entered.
-  ## A level or repository the stack leaves is kept for reuse unless the
-  ## arena is shared, so a one-threaded walk allocates only as deep as the
-  ## tree goes and counts only the rules in effect on its path.
+  ## A level or repository no other stack leads to is kept for reuse, so a
+  ## one-threaded walk allocates only as deep as the tree goes and counts
+  ## only the rules in effect on its path.
   if not stack.active or stack.top == nil or stack.top == stack.rootLevel:
     return
   let level = stack.top
-  var repo: ptr RepoNode
-  if level.startsRepo and stack.repoTop != nil:
-    repo = stack.repoTop
-    stack.repoTop = stack.repoTop.parent
-  stack.top = level.parent
   stack.cost = level.entered
-  let arena = stack.arena
-  if arena != nil:
-    withLock arena.lock:
-      if not arena.shared.load():
-        resetLevel(level)
-        arena.freeLevels.add level
-        if repo != nil:
-          resetRepo(repo)
-          arena.freeRepos.add repo
+  if level.startsRepo and stack.repoTop != nil:
+    let repo = stack.repoTop
+    stack.repoTop = repo.parent
+    retain(stack.repoTop)
+    release(stack.arena, repo)
+  stack.top = level.parent
+  retain(stack.top)
+  release(stack.arena, level)
 
 proc newIgnoreStack*(
     root: string,
@@ -1018,8 +1040,9 @@ proc newIgnoreStack*(
   ## and left out. A named FIFO is waited on until a writer opens it, as rg
   ## does, and nothing stops that wait.
   ##
-  ## `arena` lets a caller keep the nodes alive for longer, as a parallel
-  ## walk does. Without it the stack owns an arena reference; copies retain
+  ## `arena` lets stacks a caller builds share one arena, as a parallel
+  ## walk does; the arena outlives them until the caller releases it.
+  ## Without it the stack owns an arena reference; copies retain
   ## it, and the last destruction or `closeIgnoreStack` releases it. Under
   ## a memory manager other than ORC and ARC, the stack and its copies stay
   ## on the thread that created the arena.
@@ -1033,7 +1056,6 @@ proc newIgnoreStack*(
   if result.arena == nil:
     result.arena = newIgnoreArena()
   else:
-    markArenaShared(result.arena)
     retainArena(result.arena)
   var ready = false
   defer:
