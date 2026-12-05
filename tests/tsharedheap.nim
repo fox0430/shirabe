@@ -28,6 +28,11 @@ proc pathArgs(): string =
       result.add " --path:" & quoteShell(path)
   result.add " --path:" & quoteShell(srcDir)
 
+# The inner modules sit outside `tests`, so `tests/config.nims` does not reach
+# them. Without the define they would build other shirabe modules (`walk`,
+# `searcher`, `beneath`) than the ones `expected` runs in this test.
+const hookArgs = when defined(shirabeTestHooks): " -d:shirabeTestHooks" else: ""
+
 proc compileWith(
     dir, mm, command, name, body: string
 ): tuple[output: string, exitCode: int] =
@@ -35,7 +40,7 @@ proc compileWith(
   let source = dir / (name & ".nim")
   writeFile(source, body)
   let line =
-    quoteShell(nimExe) & " " & command & " --mm:" & mm & " --hints:off" &
+    quoteShell(nimExe) & " " & command & " --mm:" & mm & " --hints:off" & hookArgs &
     " --warnings:off --nimcache:" & quoteShell(dir / (name & "-" & mm & "-cache")) &
     " -o:" & quoteShell(dir / (name & "-" & mm).addFileExt(ExeExt)) & pathArgs() & " " &
     quoteShell(source)
