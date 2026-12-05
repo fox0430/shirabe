@@ -942,26 +942,27 @@ proc pushDir*(
 
   var problems: seq[string]
   var cost = stack.cost
-  var repo: ptr RepoNode
-  if stack.tracksRepos and (
-    (dmGit in present and existsAny(absPath / ".git")) or
-    (dmJj in present and existsAny(absPath / ".jj"))
-  ):
-    repo = allocRepo(stack.arena, stack.repoTop)
-    repo.generation = stack.nextGeneration
-    inc stack.nextGeneration
-    repo.base = base
+  # The repository is read into locals and allocated only once nothing more
+  # can raise (`warn` may), so a raise leaves no node behind.
+  let startsRepo =
+    stack.tracksRepos and (
+      (dmGit in present and existsAny(absPath / ".git")) or
+      (dmJj in present and existsAny(absPath / ".jj"))
+    )
+  var usesGlobal = false
+  var exclude: IgnoreRules
+  if startsRepo:
     # The repository's own git rules replace the outer one's.
-    repo.usesGlobal = enterRepoGlobal(cost, stack.globalRules, stack.arena, problems)
+    usesGlobal = enterRepoGlobal(cost, stack.globalRules, stack.arena, problems)
     if isGitExclude in stack.ignoreFiles:
-      var exclude = readRepoExclude(absPath, problems, cost.total)
-      if exclude.rules.isSome:
-        repo.exclude = move exclude.rules.get
-      cost.git += exclude.cost
+      var loaded = readRepoExclude(absPath, problems, cost.total)
+      if loaded.rules.isSome:
+        exclude = move loaded.rules.get
+      cost.git += loaded.cost
 
   let gitGeneration =
-    if repo != nil:
-      repo.generation
+    if startsRepo:
+      stack.nextGeneration
     elif stack.repoTop != nil:
       stack.repoTop.generation
     else:
@@ -976,11 +977,19 @@ proc pushDir*(
     if dmRgignore in present:
       cost.dot += loadInto(rgignore, absPath / ".rgignore", false, problems, cost.total)
   reportProblems(problems, diagnostics, warn)
-  if skipEmpty and repo == nil and gitignore.len == 0 and ignore.len == 0 and
+  if skipEmpty and not startsRepo and gitignore.len == 0 and ignore.len == 0 and
       rgignore.len == 0:
     # Files of comments only are not kept, so they count for nothing.
     return
 
+  var repo: ptr RepoNode
+  if startsRepo:
+    repo = allocRepo(stack.arena, stack.repoTop)
+    repo.generation = gitGeneration
+    inc stack.nextGeneration
+    repo.base = base
+    repo.usesGlobal = usesGlobal
+    repo.exclude = move exclude
   let level = allocLevel(stack.arena, stack.top)
   level.base = base
   level.gitGeneration = gitGeneration
