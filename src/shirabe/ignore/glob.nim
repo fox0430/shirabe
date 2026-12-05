@@ -520,31 +520,43 @@ proc readWord(s: var BitScratch, pattern: string, work: var int): bool =
     s.addWord(WordBits(classFrom: int32(s.classCount)))
   true
 
+proc reserveMask(
+    slot: var ByteSlot, stamp: uint32, wordsRead, last: int, work: var int
+): bool {.inline.} =
+  ## Readies the entry of a byte for its mask to be built up to word `last`,
+  ## and tells whether the mask must move to new room, `slot.maskRoom` words
+  ## at the end of the vector: room for the words read and at least twice
+  ## its old room, so a mask that keeps growing is copied a few times, not
+  ## once a word. The copy of the words built is charged to `work`, but the
+  ## copy itself and the new `slot.maskAt` are left to the caller when this
+  ## tells true. A compiled match calls this only for the room and the
+  ## charge, so its `work` stays that of `buildMask`.
+  if slot.maskStamp != stamp:
+    slot.maskStamp = stamp
+    slot.maskBuilt = 0
+    slot.maskRoom = 0
+    slot.maskSeen = -1
+  if slot.maskBuilt > last or last < slot.maskRoom:
+    return false
+  work -= int(slot.maskBuilt)
+  slot.maskRoom = int32(max(max(wordsRead, last + 1), 2 * int(slot.maskRoom)))
+  true
+
 proc buildMask(s: var BitScratch, c: char, last: int, work: var int) {.noinline.} =
   ## Builds the mask of the tokens other than stars that read `c` up to word
   ## `last`. Each word built is charged to `work` for itself, the classes it
   ## asks and the tokens of `c` it marks.
   let slot = s.slots[c].addr
-  if slot.maskStamp != s.stamp:
-    slot.maskStamp = s.stamp
-    slot.maskBuilt = 0
-    slot.maskRoom = 0
-    slot.maskSeen = -1
+  if reserveMask(slot[], s.stamp, s.words, last, work):
+    let at = s.vecLen
+    let want = int(slot.maskRoom)
+    room(s.vec, at + want)
+    for j in 0 ..< int(slot.maskBuilt):
+      s.vec[at + j] = s.vec[int(slot.maskAt) + j]
+    s.vecLen = at + want
+    slot.maskAt = int32(at)
   var w = int(slot.maskBuilt)
   if w <= last:
-    if last >= slot.maskRoom:
-      # Moves the mask to the end of `vec`, with room for the words read and
-      # at least twice its old room, so a mask that keeps growing is copied
-      # a few times, not once a word. The copy is charged to `work`.
-      let at = s.vecLen
-      let want = max(max(s.words, last + 1), 2 * int(slot.maskRoom))
-      room(s.vec, at + want)
-      work -= w
-      for j in 0 ..< w:
-        s.vec[at + j] = s.vec[int(slot.maskAt) + j]
-      s.vecLen = at + want
-      slot.maskAt = int32(at)
-      slot.maskRoom = int32(want)
     let at = int(slot.maskAt)
     var t =
       if slot.maskSeen >= 0:
@@ -687,16 +699,10 @@ proc chargeMask(r: var CompiledRun, c: char, last: int, work: var int) {.noinlin
   ## word `last`, keeping what it has built and the room it has in the
   ## scratch's entry of `c`.
   let slot = r.s.slots[c].addr
-  if slot.maskStamp != r.s.stamp:
-    slot.maskStamp = r.s.stamp
-    slot.maskBuilt = 0
-    slot.maskRoom = 0
+  discard reserveMask(slot[], r.s.stamp, r.words, last, work)
   let w = int(slot.maskBuilt)
   if w > last:
     return
-  if last >= slot.maskRoom:
-    work -= w
-    slot.maskRoom = int32(max(max(r.words, last + 1), 2 * int(slot.maskRoom)))
   let at = int(r.groupOf[ord(c)]) * (int(r.c.words) + 1)
   work -= int(r.costs[at + last + 1] - r.costs[at + w])
   slot.maskBuilt = int32(last + 1)
