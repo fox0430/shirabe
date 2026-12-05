@@ -153,6 +153,10 @@ type
     ## its reader can still report its diagnostics and exit code.
     file: File
     error: cint ## `errno` of the first failed write; zero while writes work
+    buf: string
+      ## Lines waiting for `send`. Output goes out once per batch, or sooner
+      ## once `sendSize` bytes wait (see `sendIfFull`): writing it piece by
+      ## piece kept the main thread busy on hit-heavy searches.
 
 proc parseSortValue(value: string): bool =
   case value
@@ -330,66 +334,86 @@ proc rootPrefix*(root: string): string =
   else:
     root & DirSep
 
+proc addFile(buf: var string, path: string, nullTerminated: bool, prefix = "") =
+  ## Appends the line `writeFiles` prints for `path`.
+  buf.add prefix
+  buf.add path
+  buf.add(if nullTerminated: '\0' else: '\n')
+
 proc writeFiles*(
     outFile: File, paths: openArray[string], nullTerminated: bool, prefix = ""
 ) =
+  var buf: string
   for path in paths:
-    outFile.write prefix
-    outFile.write path
-    if nullTerminated:
-      outFile.write '\0'
-    else:
-      outFile.write '\n'
+    addFile(buf, path, nullTerminated, prefix)
+  outFile.write buf
 
-proc writePath(outFile: File, format: HitFormat, path: string) =
+proc addPath(buf: var string, format: HitFormat, path: string) =
   if format.showPath:
-    outFile.write format.prefix
-    outFile.write path
-    if format.nullTerminated:
-      outFile.write '\0'
-    else:
-      outFile.write ':'
+    buf.add format.prefix
+    buf.add path
+    buf.add(if format.nullTerminated: '\0' else: ':')
 
-proc writeBinaryStop(outFile: File, format: HitFormat, hit: Hit) =
+proc addBinaryStop(buf: var string, format: HitFormat, hit: Hit) =
   ## rg's note on a file it stopped searching at a NUL after a match. The
   ## path ends with a colon even under `--null`.
   if format.showPath:
-    outFile.write format.prefix
-    outFile.write hit.path
-    outFile.write ": "
-  outFile.write "WARNING: stopped searching binary file after match " &
-    "(found \"\\0\" byte around offset " & $hit.nulOffset & ")\n"
+    buf.add format.prefix
+    buf.add hit.path
+    buf.add ": "
+  buf.add "WARNING: stopped searching binary file after match " &
+    "(found \"\\0\" byte around offset "
+  buf.addInt hit.nulOffset
+  buf.add ")\n"
+
+proc addHitStart(buf: var string, format: HitFormat, hit: Hit) =
+  ## Appends what comes before the text of a matched line.
+  addPath(buf, format, hit.path)
+  if format.lineNumber:
+    buf.addInt hit.line
+    buf.add ':'
+  if format.column:
+    buf.addInt hit.column + 1
+    buf.add ':'
+
+proc addHitEnd(buf: var string, format: HitFormat, hit: Hit) =
+  ## Appends the terminator of a matched line. rg prints the line with its
+  ## own terminator, and ends one at the end of the file with the terminator
+  ## it searches for.
+  case hit.ending
+  of leLf:
+    buf.add '\n'
+  of leCrLf:
+    buf.add "\r\n"
+  of leCr:
+    buf.add "\r\r\n"
+  of leNone:
+    buf.add(if format.crlf: "\r\n" else: "\n")
+
+proc addHit(buf: var string, format: HitFormat, hit: Hit) =
+  ## Appends the line `writeHits` prints for `hit`.
+  if hit.kind == hkBinaryStop:
+    addBinaryStop(buf, format, hit)
+  else:
+    addHitStart(buf, format, hit)
+    buf.add hit.text
+    addHitEnd(buf, format, hit)
 
 proc writeHits*(outFile: File, hits: openArray[Hit], format: HitFormat) =
+  var buf: string
   for hit in hits:
-    if hit.kind == hkBinaryStop:
-      writeBinaryStop(outFile, format, hit)
-      continue
-    writePath(outFile, format, hit.path)
-    if format.lineNumber:
-      outFile.write $hit.line & ":"
-    if format.column:
-      outFile.write $(hit.column + 1) & ":"
-    outFile.write hit.text
-    # rg prints the line with its own terminator, and ends one at the end of
-    # the file with the terminator it searches for.
-    case hit.ending
-    of leLf:
-      outFile.write '\n'
-    of leCrLf:
-      outFile.write "\r\n"
-    of leCr:
-      outFile.write "\r\r\n"
-    of leNone:
-      outFile.write(if format.crlf: "\r\n" else: "\n")
+    addHit(buf, format, hit)
+  outFile.write buf
 
-proc writeCount(outFile: File, format: HitFormat, path: string, count: int) =
-  writePath(outFile, format, path)
-  outFile.write $count & "\n"
+proc addCount(buf: var string, format: HitFormat, path: string, count: int) =
+  addPath(buf, format, path)
+  buf.addInt count
+  buf.add '\n'
 
 proc writeCounts*(outFile: File, hits: openArray[Hit], format: HitFormat) =
   ## One count line per file; the hits of a file must be contiguous. As in
   ## rg, a file that stopped at a NUL after its hits gets no count.
+  var buf: string
   var i = 0
   while i < hits.len:
     let path = hits[i].path
@@ -402,7 +426,8 @@ proc writeCounts*(outFile: File, hits: openArray[Hit], format: HitFormat) =
         inc count
       inc i
     if not stopped:
-      writeCount(outFile, format, path, count)
+      addCount(buf, format, path, count)
+  outFile.write buf
 
 proc lineNumbers*(opts: CliOptions, tty: bool): bool =
   ## As in rg, `-n` asks for line numbers, `--column` implies them unless `-N`
@@ -433,6 +458,38 @@ template writing(output: Output, body: untyped) =
           cErrno
         else:
           cint(-1)
+
+const sendSize = 64 * 1024
+  ## Pending output that `sendIfFull` writes without waiting for the end of a
+  ## batch. A matched line this long skips `output.buf`, so it is not held
+  ## twice.
+
+proc send(output: Output) =
+  ## Writes and empties `output.buf`.
+  if output.buf.len > 0:
+    writing(output):
+      output.file.write output.buf
+    output.buf.setLen(0)
+
+proc sendIfFull(output: Output) =
+  ## Sends `output.buf` once `sendSize` bytes wait in it.
+  if output.buf.len >= sendSize:
+    output.send()
+
+proc put(output: Output, hit: Hit, format: HitFormat) =
+  ## Appends what `writeHits` prints for `hit` to `output.buf`, and sends it
+  ## once `sendSize` bytes wait. Does nothing once a write failed.
+  if output.error != 0:
+    return
+  if hit.kind != hkBinaryStop and hit.text.len >= sendSize:
+    addHitStart(output.buf, format, hit)
+    output.send()
+    writing(output):
+      output.file.write hit.text
+    addHitEnd(output.buf, format, hit)
+  else:
+    addHit(output.buf, format, hit)
+  output.sendIfFull()
 
 proc report(errFile: File, line: string) =
   ## Writes one line to standard error. A failure there has nowhere to be
@@ -480,8 +537,8 @@ proc runFiles(opts: CliOptions, output: Output, errFile: File): int =
   let root = opts.root
   if not dirExists(root):
     if fileRoot(root):
-      writing(output):
-        writeFiles(output.file, [root], opts.nullTerminated)
+      addFile(output.buf, root, opts.nullTerminated)
+      output.send()
       return QuitSuccess
     report(errFile, "sb: " & root & ": " & rootError(root))
     return exitError
@@ -498,8 +555,10 @@ proc runFiles(opts: CliOptions, output: Output, errFile: File): int =
   while true:
     let paths = run.take(4096)
     if paths.len > 0:
-      writing(output):
-        writeFiles(output.file, paths, opts.nullTerminated, prefix)
+      for path in paths:
+        addFile(output.buf, path, opts.nullTerminated, prefix)
+        output.sendIfFull()
+      output.send()
       inc listed, paths.len
       if output.error != 0:
         run.stop()
@@ -575,8 +634,9 @@ proc searchOneFile(
         elif searcher.binary and searcher.hitNulOffset >= 0:
           noteOffset = searcher.hitNulOffset
         else:
-          writing(output):
-            writeHits(output.file, batch, format)
+          for hit in batch:
+            output.put(hit, format)
+          output.send()
           printed = true
       batch.setLen(0)
     for message in diags:
@@ -638,8 +698,8 @@ proc searchOneFile(
   discard flush(hits, diagnostics)
   if opts.count:
     if searcher.hitsProduced > 0:
-      writing(output):
-        writeCount(output.file, format, opts.root, searcher.hitsProduced)
+      addCount(output.buf, format, opts.root, searcher.hitsProduced)
+      output.send()
   elif searcher.binary and searcher.hitsProduced > 0 and (
     # Like rg, a file read in chunks ends with the note whenever it matched
     # and held a NUL, even when no match came after that NUL. A mapped file
@@ -772,8 +832,8 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
             inc found
           else:
             if counting:
-              writing(output):
-                writeCount(output.file, format, countPath, countTotal)
+              addCount(output.buf, format, countPath, countTotal)
+              output.sendIfFull()
             countPath = hit.path
             countTotal = 1
             counting = true
@@ -782,8 +842,8 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
         for hit in hits:
           if hit.kind == hkMatch:
             inc found
-        writing(output):
-          writeHits(output.file, hits, format)
+          output.put(hit, format)
+      output.send()
       if output.error != 0:
         run.stop()
         # Files being read when the output closed still report their
@@ -795,8 +855,8 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
       break
     run.wait()
   if counting:
-    writing(output):
-      writeCount(output.file, format, countPath, countTotal)
+    addCount(output.buf, format, countPath, countTotal)
+    output.send()
   finishRun(run.warnings(), run.diagnostics(), errFile, found)
 
 proc cliRun(argv: openArray[string], output: Output, errFile: File, input: File): int =
