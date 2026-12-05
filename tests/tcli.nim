@@ -962,6 +962,26 @@ suite "cli files":
     check res.output == prefix & "a.txt\n" & prefix & nativePath("sub/b.txt") & "\n"
     check res.error.len == 0
 
+  test "paths past 64 KiB in one batch come out whole and in order":
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    var expected: string
+    let prefix = rootPrefix(tree.root)
+    for i in 1 .. 1500:
+      let name = align($i, 4, '0') & repeat('n', 60) & ".txt"
+      discard tree.file(name)
+      expected.add prefix & name & "\n"
+
+    let res = capture(output, ["--files", "--sort", "path", tree.root])
+    check res.code == QuitSuccess
+    check expected.len > 64 * 1024
+    check res.output == expected
+    check res.error.len == 0
+
   test "paths carry the root only when one is given":
     # rg prints paths relative to the working directory without a PATH, and
     # prefixes the PATH as typed otherwise.
@@ -1481,6 +1501,49 @@ suite "cli search":
     let res = capture(output, ["--column", "beta", file])
     check res.code == QuitSuccess
     check res.output == "1:5001:" & line & "\n"
+
+  test "a line of 64 KiB or more keeps its path, number and terminator":
+    # Such a line is written past the output buffer, between its start and
+    # its terminator.
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    let line = repeat('x', 50_000) & "beta" & repeat('y', 50_000)
+    discard tree.file("a.txt", "beta\n")
+    discard tree.file("b.txt", "zero\n" & line & "\nbeta end\n")
+    discard tree.file("c.txt", "beta\n")
+
+    let prefix = rootPrefix(tree.root)
+    let res = capture(output, ["--sort", "path", "-n", "beta", tree.root])
+    check res.code == QuitSuccess
+    check res.output ==
+      prefix & "a.txt:1:beta\n" & prefix & "b.txt:2:" & line & "\n" & prefix &
+      "b.txt:3:beta end\n" & prefix & "c.txt:1:beta\n"
+    check res.error.len == 0
+
+  test "lines past 64 KiB in one batch come out whole and in order":
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    var content, expected: string
+    let prefix = rootPrefix(tree.root)
+    for i in 1 .. 3000:
+      let line = "beta " & $i & " " & repeat('z', 40)
+      content.add line & "\n"
+      expected.add prefix & "many.txt:" & $i & ":" & line & "\n"
+    discard tree.file("many.txt", content)
+
+    let res = capture(output, ["-n", "beta", tree.root])
+    check res.code == QuitSuccess
+    check expected.len > 2 * 64 * 1024
+    check res.output == expected
+    check res.error.len == 0
 
   test "a line over the read limit is an error and the rest is searched":
     let tree = newFixture()
