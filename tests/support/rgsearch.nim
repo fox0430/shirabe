@@ -501,9 +501,11 @@ proc compareHits*(
   ## leave out without reading them (a file the tree changed under the run,
   ## say); they are reported as excluded too. The lists come back sorted.
   ##
-  ## `carriedBuffers` is for trees whose files were not built for the
-  ## comparison: a file rg may have read with a buffer an earlier file grew
-  ## is kept out (`carriedBufferStops`).
+  ## `carriedBuffers` keeps out a file rg may have read with a buffer an
+  ## earlier file grew (`carriedBufferStops`). A tree is safe without it only
+  ## when no file with a NUL can come after a line longer than rg's 64 KiB
+  ## buffer: when it lacks either, or when rg reads in a fixed order
+  ## (`--sort path`) that puts those files first.
   ##
   ## A differing line is kept out when rg reads a `\B` just past the
   ## continuation bytes that open it: rg sees the `\n` of the line before

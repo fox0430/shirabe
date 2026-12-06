@@ -165,6 +165,8 @@ proc buildEdgeTree(fixture: Fixture) =
   discard fixture.file("latin1.txt", "caf\xE9 alpha\nbad \xC3 byte beta\n")
   discard fixture.file("empty.txt", "")
   discard fixture.file("blank.txt", "\n\n\n")
+  # The table test runs rg with `--sort path` and no `carriedBuffers`, so every
+  # file with a NUL must sort before `long.txt`, as `bin/` does.
   discard fixture.file(
     "long.txt",
     repeat('x', 70_000) & " alpha\nalpha after\n" & repeat("y ", 40_000) & "word\n",
@@ -684,7 +686,12 @@ suite "search agrees with rg":
               fail()
             continue
           let ours = shirabeHits(workers, fixture.root, c)
-          let theirs = isolated.rgSearch(fixture.root, c.pattern, rgArgs(c))
+          # rg keeps the buffer `long.txt` grows for the files it reads after
+          # it, which moves where it meets the NUL of `bin/carry.bin` and
+          # `bin/nul-65536.bin`. Sorting reads `bin/` first, so no file with a
+          # NUL comes after `long.txt`, whatever order the file system lists.
+          let theirs =
+            isolated.rgSearch(fixture.root, c.pattern, rgArgs(c) & @["--sort", "path"])
           let diff = compareHits(fixture.root, c, triples(ours.hits), theirs)
           let unplanned = unplannedExclusions(diff)
           if ours.state != rsDone or ours.diagnostics.len > 0 or diff.missing.len > 0 or
