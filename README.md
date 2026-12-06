@@ -64,7 +64,9 @@ the config files left unread (see Features) and the glob limits (see Options):
 
 ## Requirements
 
-- Nim >= 2.0.10, with threads on (the default)
+- Nim >= 2.0.10, with threads on (the default) for the pool. Importing the
+  pool with `--threads:off`, even through `pkg/shirabe`, fails to compile;
+  `walkFiles` and `Searcher.searchFile` still work.
 - For the parallel runs, ORC (the default) or ARC: workers allocate the paths
   and hits that the caller frees, since the heap is shared across threads.
   Importing the pool under another memory manager, even through `pkg/shirabe`,
