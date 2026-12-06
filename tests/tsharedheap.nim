@@ -1,6 +1,7 @@
-## Checks the build-time contract: the parallel runs need one heap shared by
-## their threads, while the single-threaded entry points also run under the
-## memory managers that give each thread its own heap.
+## Checks the build-time contract: the parallel runs need threads and one
+## heap shared by them, while the single-threaded entry points also run
+## without threads and under the memory managers that give each thread its own
+## heap.
 
 import
   std/[algorithm, compilesettings, options, os, osproc, strutils, tempfiles, unittest]
@@ -39,15 +40,18 @@ proc pathArgs(): string =
 const hookArgs = when defined(shirabeTestHooks): " -d:shirabeTestHooks" else: ""
 
 proc compileWith(
-    dir, mm, command, name, body: string
+    dir, mm, command, name, body: string, threads = true
 ): tuple[output: string, exitCode: int] =
-  ## Runs `nim <command>` on a module holding `body`, with `mm` selected.
+  ## Runs `nim <command>` on a module holding `body`, with `mm` selected, and
+  ## with threads off unless `threads`.
   let source = dir / (name & ".nim")
   writeFile(source, body)
+  let threadArg = if threads: "" else: " --threads:off"
   let line =
-    quoteShell(nimExe) & " " & command & " --mm:" & mm & " --hints:off" & hookArgs &
-    " --warnings:off --nimcache:" & quoteShell(dir / (name & "-" & mm & "-cache")) &
-    " -o:" & quoteShell(dir / (name & "-" & mm).addFileExt(ExeExt)) & pathArgs() & " " &
+    quoteShell(nimExe) & " " & command & " --mm:" & mm & threadArg & " --hints:off" &
+    hookArgs & " --warnings:off --nimcache:" &
+    quoteShell(dir / (name & "-" & mm & "-cache")) & " -o:" &
+    quoteShell(dir / (name & "-" & mm).addFileExt(ExeExt)) & pathArgs() & " " &
     quoteShell(source)
   execCmdEx(line)
 
@@ -166,3 +170,30 @@ suite "memory manager":
       checkpoint(run.output)
       check run.exitCode == 0
       check run.output.strip() == expected(tree)
+
+suite "threads off":
+  test "a build that imports the pool is refused":
+    let dir = createTempDir("shirabe-threads", "")
+    defer:
+      removeDir(dir)
+    let (output, code) =
+      compileWith(dir, "orc", "check", "pool", "import shirabe/pool\n", threads = false)
+    check code != 0
+    check output.contains("every listing and search on worker threads")
+
+  test "the walk and the searcher run":
+    let dir = createTempDir("shirabe-threads", "")
+    defer:
+      removeDir(dir)
+    let tree = dir / "tree"
+    makeTree(tree)
+    let (output, code) =
+      compileWith(dir, "orc", "c", "single", walkAndSearch, threads = false)
+    if code != 0:
+      checkpoint(output)
+    require code == 0
+    let exe = dir / "single-orc".addFileExt(ExeExt)
+    let run = execCmdEx(quoteShell(exe) & " " & quoteShell(tree))
+    checkpoint(run.output)
+    check run.exitCode == 0
+    check run.output.strip() == expected(tree)

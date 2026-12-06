@@ -15,6 +15,19 @@
 ## job counts in its run only when it starts, so the run's end never waits for
 ## a helper that got no worker.
 
+# Every run goes on the pool's worker threads, and a job that finds the
+# result queue full waits there for the caller to drain it, so the pool has
+# no form without threads. Refused here, before std/typedthreads fails on its
+# own with an error that does not say why.
+when not compileOption("threads"):
+  {.
+    error:
+      "the pool runs every listing and search on worker threads: build with " &
+      "--threads:on (the default). Without threads, walkFiles in " &
+      "shirabe/walk and Searcher.searchFile in shirabe/searcher still run " &
+      "on the calling thread"
+  .}
+
 # Workers allocate the paths and hits they hand over and the caller frees
 # them, and the ignore nodes move between threads. Only ORC and ARC (with
 # atomicArc), the memory managers that define gcDestructors, are built and
