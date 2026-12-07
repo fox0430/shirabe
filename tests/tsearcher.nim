@@ -1136,6 +1136,102 @@ suite "stop and errors":
     check outcome.diagnostics.len == 1
     check "NUL byte" in outcome.diagnostics[0]
 
+  test "a read refused for O_NONBLOCK clears it and is made again":
+    when defined(posix) and defined(shirabeTestHooks):
+      # The file system is taken for one that ignores the flag, so the file
+      # keeps it, and then honors it: the first read is refused. Every
+      # later read, of this chunk and the next ones, must go through.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("lines.txt", "hit 1\nmiss\nhit 3\nmiss\nhit 5\n")
+      testNonblockIgnored = 1
+      testHonorNonblock = true
+      testRefusedReads = 0
+      defer:
+        testNonblockIgnored = 0
+        testHonorNonblock = false
+      let outcome = searchFixture(fixture, "lines.txt", "hit", chunkSize = 8)
+      check outcome.status == ssDone
+      check outcome.diagnostics.len == 0
+      check outcome.hits.mapIt(it.line) == @[1, 3, 5]
+      check testRefusedReads == 1
+    else:
+      skip()
+
+  test "O_NONBLOCK is cleared at open on a file system not known to ignore it":
+    when defined(posix) and defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("lines.txt", "hit 1\nmiss\nhit 3\n")
+      testNonblockIgnored = -1
+      testHonorNonblock = true
+      testRefusedReads = 0
+      defer:
+        testNonblockIgnored = 0
+        testHonorNonblock = false
+      let outcome = searchFixture(fixture, "lines.txt", "hit")
+      check outcome.status == ssDone
+      check outcome.diagnostics.len == 0
+      check outcome.hits.mapIt(it.line) == @[1, 3]
+      check testRefusedReads == 0
+    else:
+      skip()
+
+  test "a device's file system is asked once for its files in a row":
+    when defined(posix) and defined(shirabeTestHooks):
+      # The devices are made up: the file stays on one file system.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let path = fixture.file("lines.txt", "hit 1\nmiss\nhit 3\n")
+      testNonblockAsks = 0
+      defer:
+        testNonblockDev = 0
+      var searcher = newSearcher(defaultSearchOptions("hit"))
+      var asks: seq[int]
+      for dev in [1, 1, 2, 2, 1, 1]:
+        if asks.len == 5:
+          # A new searcher, as for a new run, asks again.
+          searcher = newSearcher(defaultSearchOptions("hit"))
+        testNonblockDev = dev
+        var hits: seq[LineHit]
+        var diagnostics: seq[string]
+        check searchFile(searcher, path, "lines.txt", hits, diagnostics) == ssDone
+        check diagnostics.len == 0
+        check hits.mapIt(it.line) == @[1, 3]
+        asks.add testNonblockAsks
+      check asks == @[1, 1, 2, 2, 3, 4]
+    else:
+      skip()
+
+  test "a file keeps O_NONBLOCK on tmpfs or APFS, not on procfs":
+    when (defined(linux) or defined(macosx)) and defined(shirabeTestHooks):
+      # Reads are refused while the flag is set, so a file that kept it has
+      # its first read refused, once.
+      testHonorNonblock = true
+      defer:
+        testHonorNonblock = false
+      template refusedReads(fixture: Fixture, rel, pattern: string): int =
+        testRefusedReads = 0
+        let outcome = searchFixture(fixture, rel, pattern)
+        check outcome.status == ssDone
+        check outcome.diagnostics.len == 0
+        check outcome.hits.len == 1
+        testRefusedReads
+
+      # /dev/shm is a tmpfs; the temporary directory of macOS is on APFS.
+      let fixture = newFixture(dir = when defined(linux): "/dev/shm" else: "")
+      defer:
+        fixture.remove()
+      discard fixture.file("lines.txt", "hit\n")
+      check refusedReads(fixture, "lines.txt", "hit") == 1
+      when defined(linux):
+        check refusedReads(Fixture(root: "/proc/self"), "status", "Name:") == 0
+    else:
+      skip()
+
 when defined(posix):
   import std/[monotimes, posix, times]
 

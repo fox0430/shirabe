@@ -13,8 +13,9 @@ proc nativePath*(path: string): string =
   ## Converts a slash-separated relative path to the OS separators.
   path.replace('/', DirSep)
 
-proc newFixture*(prefix = "shirabe-test-"): Fixture =
-  Fixture(root: createTempDir(prefix, ""))
+proc newFixture*(prefix = "shirabe-test-", dir = ""): Fixture =
+  ## Makes the tree in `dir`, or in the temporary directory when it is empty.
+  Fixture(root: createTempDir(prefix, "", dir))
 
 proc path*(fixture: Fixture, rel: string): string =
   if rel.len == 0:
