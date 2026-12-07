@@ -11,40 +11,37 @@ Oniguruma-compatible regex engine, so no external tools are needed.
 
 - `.gitignore`, `.git/info/exclude`, the global git ignore file, `.ignore` and
   `.rgignore`; the git ones apply only inside a git repository
-- Ignore files the caller names, as rg's and fd's `--ignore-file` take them
 - The global ignore file is found as git finds it, from `core.excludesFile` in
   the system and global git config, honoring `GIT_CONFIG_SYSTEM`,
-  `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_GLOBAL`; includes and the repository's
-  config are not read. The system config is `/etc/gitconfig` unless
-  `GIT_CONFIG_SYSTEM` names another; on Windows, only a named one is read
+  `GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_GLOBAL`
+- Ignore files the caller names, like rg's and fd's `--ignore-file`
 - A parallel walk and a parallel search, or a sorted run on one thread
 - Regex or literal patterns, case-insensitive and smart-case matching, CRLF lines
 - Hidden files are skipped by default, and a symlink below the root is not
   listed
-- A search stops at the first chunk with a NUL byte, keeping the earlier hits
-  and marking the stop as rg warns of it; UTF-16 with a BOM is decoded
+- A search stops at the first chunk with a NUL byte, keeping the earlier hits;
+  UTF-16 with a BOM is decoded
 - Limits on files, hits and line text; an oversized ignore file, config or
   line is reported instead of read whole
-- Runs can be stopped at any time with `stop`
 
-The regex syntax is Oniguruma's; patterns are matched one line at a time, so a
-pattern cannot match a newline or, under `crlf`, a `\r`.
+Patterns are matched one line at a time, so a pattern cannot match a newline
+or, under `crlf`, a `\r`.
 
 ## Known differences
 
 Where rg and git differ in ignore rules, shirabe mostly follows git. Besides
-the config files left unread (see Features) and the glob limits (see Options):
+the limits (see Limits):
 
 - Ignore patterns are matched case-sensitively, as in rg, even where git's
   `core.ignorecase` is on (the default on macOS and Windows).
-- An ignore file line longer than 4 KiB is skipped with a warning; git has no
-  such limit. A path whose matching runs out of its work budget is treated as
-  matching no ignore rule, so a directory a rule such as `node_modules/` would
-  prune may be walked. The first such path of a walk is reported.
 - The patterns of `ignoreFilePaths` (the CLI's `--ignore-file`) count from the
   root; rg and fd count them from the process's current directory. The two
   agree when no `PATH` is given or it is `.`, and on patterns with no `/`
   other than a trailing one, such as `*.log` or `node_modules/`.
+- `core.excludesFile` is read from the system and global git config only, not
+  from the repository's config or from included files. The system config is
+  `/etc/gitconfig` unless `GIT_CONFIG_SYSTEM` names another; on Windows, only
+  a named one is read.
 - A relative `core.excludesFile`, `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_GLOBAL` is
   resolved from the process's current directory; git resolves it from the top
   of its working tree. rg resolves `core.excludesFile` as shirabe does.
@@ -64,13 +61,9 @@ the config files left unread (see Features) and the glob limits (see Options):
 
 ## Requirements
 
-- Nim >= 2.0.10, with threads on (the default) for the pool. Importing the
-  pool with `--threads:off`, even through `pkg/shirabe`, fails to compile;
-  `walkFiles` and `Searcher.searchFile` still work.
-- For the parallel runs, ORC (the default) or ARC: workers allocate the paths
-  and hits that the caller frees, since the heap is shared across threads.
-  Importing the pool under another memory manager, even through `pkg/shirabe`,
-  fails to compile; `walkFiles` and `Searcher.searchFile` still work.
+Nim >= 2.0.10. The pool needs threads on and ORC or ARC, as by default;
+without them, importing it, even through `pkg/shirabe`, fails to compile,
+while `walkFiles` and `Searcher.searchFile` still work.
 
 Developed on Linux; CI also runs the tests on Windows and macOS.
 
@@ -86,18 +79,12 @@ Or add it to your `.nimble` dependencies:
 requires "shirabe >= 0.1.0"
 ```
 
-## Public API
-
-`import pkg/shirabe` exports the handle API: `Pool`, `FilesRun`,
-`SearchRun`, `RunState`, `WalkOptions`, `SearchOptions`, `CaseMode`,
-`FileHits`, `LineHit`, `LineEnd`, `PatternError`, `GlobError`, `IgnoreSource`,
-`allIgnoreSources`, `defaultWalkOptions`, `newPool`, `startFiles`,
-`startSearch` and the handle operations `take`, `wait`, `state`,
-`diagnostics`, `warnings`, `stop` and `settle`. The lower-level `walkFiles` and
-`Searcher.searchFile` stay in `pkg/shirabe/walk` and `pkg/shirabe/searcher`;
-they run on the calling thread.
-
 ## Usage
+
+`import pkg/shirabe` exports the pool, the runs started on it, their options
+and the results they hand over. The lower-level `walkFiles` and
+`Searcher.searchFile` stay in `pkg/shirabe/walk` and `pkg/shirabe/searcher`
+and run on the calling thread.
 
 ### List files
 
@@ -134,9 +121,7 @@ try:
     SearchOptions(pattern: "todo", caseMode: cmSmart, maxHits: 100_000),
   )
   while true:
-    # Up to 1000 lines in groups of one file; a group without lines, such as
-    # a count under `countLines`, counts as one.
-    let groups = run.take(1000)
+    let groups = run.take(1000) # Up to 1000 lines, in groups of one file.
     for group in groups:
       for hit in group.lines:
         echo group.path, ":", hit.line, ":", hit.column, ": ", hit.text
@@ -163,13 +148,12 @@ swapped in for a parent can still be followed; an AF_UNIX socket or a WSL-made
 FIFO or device is skipped, and a cloud placeholder such as a OneDrive file is
 searched for its data.
 
-A run cannot be copied and stops when its handle is destroyed, so take all the
-results before dropping it. The result queue is bounded: when it is full,
-workers wait for `take`. If you need no more results, call `stop` or drop the
-handle. After `stop` or a cut, `settle` waits up to a timeout in milliseconds
-for the jobs still at work, so `diagnostics` and `warnings` keep their
-messages, and tells whether they all ended; `settle(high(int))` waits until
-they do.
+A run cannot be copied. It stops when `stop` is called or its handle is
+destroyed, so take all the results before dropping it. The result queue is
+bounded: when it is full, workers wait for `take`. After `stop` or a cut,
+`settle` waits up to a timeout in milliseconds for the jobs still at work, so
+`diagnostics` and `warnings` keep their messages, and tells whether they all
+ended; `settle(high(int))` waits until they do.
 
 A search hands its hits over in groups of one file: a `FileHits` holds the
 file's `path`, its matching lines in `lines` and their number in `count`. A file
@@ -182,11 +166,11 @@ lines. With `countLines`, a file that matched hands over one group without
 lines instead, with its number of matching lines in `count`.
 
 A `LineHit` is one matching line. `line` is 1-based; `column` is the 0-based
-byte offset of the first match. `text` is cut to `maxLineBytes` (512 by
-default), with `truncated` set and `textStart` giving its offset in the line.
-In a UTF-16 file, `column` and `textStart` count bytes of the line decoded to
-UTF-8. `ending` is `leLf`, `leNone` at the end of the file, or under `crlf`
-`leCrLf` or `leCr`; `text` leaves out the `\r`.
+byte offset of the first match. `text` is cut to `maxLineBytes`, with
+`truncated` set and `textStart` giving its offset in the line. In a UTF-16
+file, `column` and `textStart` count bytes of the line decoded to UTF-8.
+`ending` is `leLf`, `leNone` at the end of the file, or under `crlf` `leCrLf`
+or `leCr`; `text` leaves out the `\r`.
 
 `state` is `rsRunning` while results are left to take, even if the work is done;
 after that it is `rsDone`, `rsCut` (a limit was reached) or `rsStopped`.
@@ -194,15 +178,6 @@ after that it is `rsDone`, `rsCut` (a limit was reached) or `rsStopped`.
 could not be read or why a run could not start. `warnings` lists problems that
 leave the result complete, such as an unreadable ignore file, though files its
 rules would drop may then appear.
-
-An ignore file over 8 MiB or a git config over 1 MiB is a warning: it is
-skipped and the run carries on. So is an ignore file that would take the rules
-in effect on a path past 64 MiB of rule lines (blank lines and comments do
-not count), a million rules or 16 KiB of
-wildcard patterns (patterns a plain compare decides, such as `foo`, `*.o` or
-`build*`, do not count); the limit is per path, so a walk lists the same files
-on any number of threads. A line over 16 MiB is a diagnostic, and the rest of
-that file is skipped. A run keeps at most 1000 warnings and 1000 diagnostics.
 
 ### Options
 
@@ -216,7 +191,7 @@ unassigned `result`, an array element) honors no ignore file.
 | `ignoreFiles` | `allIgnoreSources` | Ignore files to honor: a set of `isGit`, `isGitExclude`, `isGitGlobal` and `isDotIgnore` |
 | `sorted` | `false` | Walk in the order of rg's `--sort path`, on one thread |
 | `globs` | `@[]` | Paths to include, or with a leading `!` exclude, as rg's `--glob` takes them |
-| `ignoreFilePaths` | `@[]` | More gitignore files to honor, as rg's and fd's `--ignore-file` take them |
+| `ignoreFilePaths` | `@[]` | More gitignore files to honor |
 
 `globs` are gitignore patterns matched against the path relative to the root;
 the last match decides, ahead of the ignore files and the hidden flag. Once any
@@ -224,28 +199,22 @@ glob includes paths, a file no glob matches is dropped, while a directory no
 glob matches is left to the ignore files and the hidden flag:
 `@["*.nim", "!vendor"]` lists the Nim files outside `vendor` and outside the
 ignored directories. An included path is walked even if an ignore file drops
-it, as in rg. Unlike rg, `{a,b}` groups may expand one glob to at most 65536
-patterns holding at most 4 MiB of text. A pattern longer than 4 KiB, a merged
-trie of more than 262144 nodes, and all globs together passing 4 MiB or 65536
-patterns are refused too. A path whose glob matching runs out of its work
-budget is left to the ignore files and the hidden flag. A glob rg would refuse
-(an unclosed `[` or `{`, a reversed range, invalid UTF-8) makes `startFiles`
-and `startSearch` raise `GlobError` before any work starts.
+it, as in rg. A glob rg would refuse (an unclosed `[` or `{`, a reversed range,
+invalid UTF-8) or one past the glob limits below makes `startFiles` and
+`startSearch` raise `GlobError` before any work starts.
 
 `ignoreFilePaths` apply whatever `ignoreFiles` holds, in and out of
-repositories, and their patterns count from the root. Every other ignore file
-wins over them, and a later one wins over an earlier one; `globs` and the
-hidden flag treat their rules as those of any ignore file. A relative path is
-resolved from the process's current directory when the walk starts, and `~`
-is not expanded. A FIFO or a device is read like a file, so `<(...)` and
-`/dev/null` work. A file that cannot be read, a missing one included, is a
-warning. The CLI reads none of them for a file `PATH` or standard input.
-Every path counts them first against the limits above.
+repositories. Every other ignore file wins over them, and a later one wins over
+an earlier one; `globs` and the hidden flag treat their rules as those of any
+ignore file. A relative path is resolved from the process's current directory
+when the walk starts, and `~` is not expanded. A FIFO or a device is read like
+a file, so `<(...)` and `/dev/null` work. A file that cannot be read, a missing
+one included, is a warning.
 
 | `SearchOptions` | Default | Meaning |
 | --- | --- | --- |
-| `pattern` | `""` | Regex, or literal text with `fixed` |
-| `fixed` | `false` | Read `pattern` as literal text |
+| `pattern` | `""` | Regex to search for |
+| `fixed` | `false` | Read `pattern` as literal text instead |
 | `caseMode` | `cmSensitive` | `cmSensitive`, `cmInsensitive` or `cmSmart` |
 | `crlf` | `false` | `$` matches before a line-final `\r`, and `.` does not match it |
 | `maxHits` | `0` | Most hits the run keeps; zero means no limit |
@@ -253,6 +222,27 @@ Every path counts them first against the limits above.
 | `countLines` | `false` | Hand over one count per file instead of its lines; `maxHits` still counts lines |
 
 `maxFiles` of `startFiles` limits the paths; zero means no limit.
+
+### Limits
+
+- An ignore file over 8 MiB, an ignore file line over 4 KiB (git has no such
+  limit) and a git config over 1 MiB are skipped with a warning.
+- So is an ignore file that would take the rules in effect on a path past
+  64 MiB of rule lines (blank lines and comments do not count), a million
+  rules or 16 KiB of wildcard patterns (patterns a plain compare decides, such
+  as `foo`, `*.o` or `build*`, do not count). `ignoreFilePaths` count against
+  these limits first.
+- A path whose ignore matching runs out of its work budget is treated as
+  matching no ignore rule, so a directory a rule such as `node_modules/` would
+  prune may be walked; the first such path of a walk is reported. A path whose
+  glob matching runs out is left to the ignore files and the hidden flag.
+- Unlike rg, `{a,b}` groups may expand a glob to at most 65536 patterns
+  holding at most 4 MiB of text. A pattern longer than 4 KiB, a glob too large
+  to compile, and all globs together past 65536 patterns or 4 MiB are refused
+  too.
+- A searched line over 16 MiB is a diagnostic, and the rest of that file is
+  skipped.
+- A run keeps at most 1000 warnings and 1000 diagnostics.
 
 ## Command line
 
@@ -267,7 +257,8 @@ NUL bytes. A file that is binary from the start prints a note about its
 matches instead of its lines; any other binary file ends with that note.
 Standard input is searched for a PATH of `-`, or with no PATH when standard
 input is a file, a FIFO or a socket (on Windows a file or a pipe other than an
-MSYS2 or Cygwin terminal).
+MSYS2 or Cygwin terminal). `--ignore-file` is not read for a file PATH or
+standard input.
 
 ```sh
 sb --files src
