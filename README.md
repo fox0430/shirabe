@@ -76,7 +76,7 @@ nimble install shirabe
 Or add it to your `.nimble` dependencies:
 
 ```nim
-requires "shirabe >= 0.1.0"
+requires "shirabe >= 0.1.1"
 ```
 
 ## Usage
@@ -246,11 +246,12 @@ one included, is a warning.
 
 ## Command line
 
-Installing the package also builds a small CLI to compare it with rg. Its
-`--column` is 1-based. As in rg, line numbers show by default when standard
-output is a terminal, unless only standard input is searched; `-n` forces them
-and `-N` turns them off. Exit codes are rg's: 0 when something was found, 1
-when nothing was, 2 on an error, including one that left the result incomplete.
+A small CLI, `sb`, is there to compare it with rg. `nimble cli` builds it in the
+root of a clone; installing the package does not. Its `--column` is 1-based.
+As in rg, line numbers show by default when standard output is a terminal,
+unless only standard input is searched; `-n` forces them and `-N` turns them
+off. Exit codes are rg's: 0 when something was found, 1 when nothing was, 2 on
+an error, including one that left the result incomplete.
 
 Unlike the library, it also takes a single file as PATH and searches it past
 NUL bytes. A file that is binary from the start prints a note about its
@@ -261,10 +262,10 @@ MSYS2 or Cygwin terminal). `--ignore-file` is not read for a file PATH or
 standard input.
 
 ```sh
-sb --files src
-sb --files -g '*.nim' -g '!tests' .
-sb -n -S 'proc \w+' src
-sb --help
+./sb --files src
+./sb --files -g '*.nim' -g '!tests' .
+./sb -n -S 'proc \w+' src
+./sb --help
 ```
 
 ## Development
