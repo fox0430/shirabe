@@ -6,3 +6,6 @@ htmldocs/
 !/tests/*.nim
 !/tests/*.nims
 !/tests/*/
+# Built by nimble cli
+/sb
+/sb.exe

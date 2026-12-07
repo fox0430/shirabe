@@ -56,6 +56,6 @@ jobs:
       - name: Build and run the CLI
         shell: bash
         run: |
-          nimble build -y
+          nimble cli
           ./sb --version
           test "$(./sb -c -F 'proc main*' src/shirabe/cli.nim)" = 1
