@@ -398,6 +398,93 @@ suite "chunks":
     let outcome = searchFixture(fixture, "nonl.txt", "last", chunkSize = 4)
     check rows(outcome.hits) == @[(2, 0, "last")]
 
+  test "the next file starts with none of the last file's bytes":
+    # The searcher keeps its buffers for the next file. A file cut while a
+    # tail was carried, one whose long line grew the buffer past what is
+    # kept, a UTF-16 file and a stream are each followed by a file that must
+    # read as it would alone.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # With 16-byte chunks the second chunk reads "needle two\ncd\nef" and
+    # carries "ef" when its match cuts the file.
+    discard fixture.file("cut.txt", "needle one\nab\nneedle two\ncd\nef\n")
+    let long = "needle" & "x".repeat(300 * 1024)
+    discard fixture.file("long.txt", long & "\n")
+    discard fixture.file("le.txt", utf16("x\nneedle 16\n", littleEndian = true))
+    let streamed = fixture.file("stream.txt", "y\nneedle s\nz")
+    discard fixture.file("next.txt", "a needle\nb\n")
+
+    var searcher = newSearcher(defaultSearchOptions("needle"))
+    var hits: seq[LineHit]
+    var diagnostics: seq[string]
+    proc searchNext(searcher: var Searcher) =
+      check searchFile(
+        searcher, fixture.path("next.txt"), "next.txt", hits, diagnostics
+      ) == ssDone
+      # A file without a long line leaves room the next one reuses.
+      check searcher.keptBufferRoom.line > 0
+
+    block:
+      let previousChunkSize = testChunkSize
+      testChunkSize = 16
+      defer:
+        testChunkSize = previousChunkSize
+      check searchFile(
+        searcher, fixture.path("cut.txt"), "cut.txt", hits, diagnostics, maxHits = 1
+      ) == ssCut
+      searcher.searchNext()
+    check searchFile(searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics) ==
+      ssDone
+    # The long line grew the read buffer past what is kept, so it was freed.
+    check searcher.keptBufferRoom.line == 0
+    searcher.searchNext()
+    check searchFile(searcher, fixture.path("le.txt"), "le.txt", hits, diagnostics) ==
+      ssDone
+    searcher.searchNext()
+    block:
+      var file = open(streamed)
+      defer:
+        file.close()
+      check searchStream(searcher, file, "<stdin>", hits, diagnostics) == ssDone
+    searcher.searchNext()
+    check diagnostics.len == 0
+    check rows(hits) ==
+      @[
+        (1, 0, "needle one"),
+        (1, 2, "a needle"),
+        (1, 0, long[0 ..< 512]),
+        (1, 2, "a needle"),
+        (2, 0, "needle 16"),
+        (1, 2, "a needle"),
+        (2, 0, "needle s"),
+        (1, 2, "a needle"),
+      ]
+
+  test "a UTF-16 file of CJK text leaves its buffers for the next file":
+    # A raw chunk of UTF-16 CJK text decodes to half as many bytes again,
+    # and each chunk carries the tail of a line cut by its end. The first
+    # file grows the buffers; the second must find them big enough.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let line = "漢字".repeat(1000) & "\n"
+    discard fixture.file("cjk.txt", utf16(line.repeat(40), littleEndian = true))
+
+    var searcher = newSearcher(defaultSearchOptions("needle"))
+    var hits: seq[LineHit]
+    var diagnostics: seq[string]
+    check searchFile(searcher, fixture.path("cjk.txt"), "cjk.txt", hits, diagnostics) ==
+      ssDone
+    let room = searcher.keptBufferRoom
+    check room.line > 0
+    check room.carry > 0
+    check searchFile(searcher, fixture.path("cjk.txt"), "cjk.txt", hits, diagnostics) ==
+      ssDone
+    check searcher.keptBufferRoom == room
+    check hits.len == 0
+    check diagnostics.len == 0
+
 suite "encodings":
   test "a UTF-8 byte order mark is dropped":
     let fixture = newFixture()
