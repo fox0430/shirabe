@@ -689,6 +689,44 @@ suite "search run":
         check "d/victim.txt" in messages
         check "d/other.txt" in messages
 
+  test "a run with no worker left is refused and says why":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("a.txt", "beta\n")
+
+    let workers = newPool(1)
+    openHold.store(true)
+    openHeld.store(false)
+    defer:
+      openHold.store(false)
+    # Each run's job holds a worker at the open of the file, so every run
+    # needs another worker until the extra-worker limit refuses one.
+    var held: seq[SearchRun]
+    var refusal = ""
+    for i in 0 ..< 32:
+      var run = startSearch(
+        workers, fixture.root, sortedOptions(), defaultSearchOptions("beta")
+      )
+      if run.refused:
+        check run.state() == rsDone
+        check run.take(10).len == 0
+        let diagnostics = run.diagnostics()
+        check diagnostics.len == 1
+        if diagnostics.len == 1:
+          refusal = diagnostics[0]
+        break
+      check run.state() == rsRunning
+      held.add move(run)
+    check held.len > 0
+    check refusal == "not starting the run: the extra worker limit is reached"
+    openHold.store(false)
+    for run in held.mitems:
+      let outcome = drain(run)
+      check outcome.state == rsDone
+      check outcome.hits.len == 1
+      check not run.refused
+
 suite "parallel search run":
   setup:
     isolateEnv()

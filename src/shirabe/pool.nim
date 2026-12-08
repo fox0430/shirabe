@@ -222,6 +222,7 @@ type
     stopped: bool
     cut: bool
     finished: bool
+    refused: bool ## Never started; set before the handle is handed out
     pendingJobs: int
     queue: seq[seq[T]]
     queueHead: int
@@ -631,6 +632,13 @@ proc keepMessage(messages: var seq[string], message: string) =
 proc addWarning[T](core: ptr RunCore[T], message: string) =
   withLock core.lock:
     keepMessage(core.warnings, message)
+
+proc refuse[T](core: ptr RunCore[T], why: string) =
+  ## Ends a run that never started, `why` its first diagnostic.
+  withLock core.lock:
+    core.finished = true
+    core.refused = true
+    keepMessage(core.diagnostics, why)
 
 proc loadGlobalRulesInto[T](
     core: ptr RunCore[T], ignoreFiles: set[IgnoreSource]
@@ -1534,9 +1542,7 @@ proc startFiles*(pool: Pool, root: string, opts: WalkOptions, maxFiles: int): Fi
   let s = newRun(root, opts, maxFiles)
   s.overrides = overrides
   if pool.shared == nil:
-    withLock s.core.lock:
-      s.core.finished = true
-      keepMessage(s.core.diagnostics, "the pool is not initialized")
+    refuse(addr s.core, "the pool is not initialized")
     return FilesRun(shared: s)
 
   let helpers =
@@ -1574,9 +1580,7 @@ proc startFiles*(pool: Pool, root: string, opts: WalkOptions, maxFiles: int): Fi
   if refusal.len > 0:
     destroyWalkTeam(s.team)
     s.team = WalkTeam()
-    withLock s.core.lock:
-      s.core.finished = true
-      keepMessage(s.core.diagnostics, refusal)
+    refuse(addr s.core, refusal)
   FilesRun(shared: s)
 
 proc enqueueHelpers(s: ptr FilesRunShared, count: int) {.gcsafe.} =
@@ -1622,6 +1626,15 @@ proc state*(run: FilesRun): RunState =
     return rsDone
   stateOf(addr run.shared.core)
 
+proc refused*(run: FilesRun): bool =
+  ## Whether the run never started: the pool was not initialized, or had no
+  ## worker for it (none idle and the extra-worker limit reached, or no
+  ## thread could be created). Such a run reports `rsDone` with nothing
+  ## listed, as one that found nothing does, and its first diagnostic says
+  ## why. A handle that `startFiles` did not return, such as a default one,
+  ## is not refused.
+  run.shared != nil and run.shared.core.refused
+
 when defined(shirabeTestHooks):
   proc queuedHits*(run: SearchRun): tuple[hits, bytes: int] =
     ## Reports what the hits a search run holds for the caller count for, as
@@ -1645,9 +1658,10 @@ when defined(shirabeTestHooks):
     parkedJobs(run.shared.team)
 
 proc diagnostics*(run: FilesRun): seq[string] =
-  ## Unreadable paths, a failed thread replacement, and similar messages. A
-  ## run reports `rsCut` or `rsStopped` without waiting for its other jobs,
-  ## so messages from directories they were still listing may be added after
+  ## Unreadable paths, a failed thread replacement, and similar messages;
+  ## for a `refused` run, the first says why it did not start. A run
+  ## reports `rsCut` or `rsStopped` without waiting for its other jobs, so
+  ## messages from directories they were still listing may be added after
   ## that.
   if run.shared == nil:
     return @[]
@@ -1719,9 +1733,7 @@ proc startSearch*(
   let s = newSearchRun(root, walk, opts)
   s.overrides = overrides
   if pool.shared == nil:
-    withLock s.core.lock:
-      s.core.finished = true
-      keepMessage(s.core.diagnostics, "the pool is not initialized")
+    refuse(addr s.core, "the pool is not initialized")
     return SearchRun(shared: s)
 
   let helpers =
@@ -1757,9 +1769,7 @@ proc startSearch*(
   if refusal.len > 0:
     destroyWalkTeam(s.team)
     s.team = WalkTeam()
-    withLock s.core.lock:
-      s.core.finished = true
-      keepMessage(s.core.diagnostics, refusal)
+    refuse(addr s.core, refusal)
   SearchRun(shared: s)
 
 proc take*(run: SearchRun, max: int): seq[FileHits] =
@@ -1781,10 +1791,16 @@ proc state*(run: SearchRun): RunState =
     return rsDone
   stateOf(addr run.shared.core)
 
+proc refused*(run: SearchRun): bool =
+  ## As `refused` for a `FilesRun`, with no hits. A handle that
+  ## `startSearch` did not return is not refused.
+  run.shared != nil and run.shared.core.refused
+
 proc diagnostics*(run: SearchRun): seq[string] =
   ## Unreadable files, the matcher's step limit, a failed thread
-  ## replacement, and similar messages. A run reports `rsCut` or `rsStopped`
-  ## without waiting for its other jobs, so messages of files they were still
+  ## replacement, and similar messages; for a `refused` run, the first says
+  ## why it did not start. A run reports `rsCut` or `rsStopped` without
+  ## waiting for its other jobs, so messages of files they were still
   ## searching may be added after that.
   if run.shared == nil:
     return @[]

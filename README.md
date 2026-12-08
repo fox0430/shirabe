@@ -166,16 +166,21 @@ lines. With `countLines`, a file that matched hands over one group without
 lines instead, with its number of matching lines in `count`.
 
 A `LineHit` is one matching line. `line` is 1-based; `column` is the 0-based
-byte offset of the first match. `text` is cut to `maxLineBytes`, with
-`truncated` set and `textStart` giving its offset in the line. In a UTF-16
-file, `column` and `textStart` count bytes of the line decoded to UTF-8.
+byte offset of the first match and `matchEnd` the offset after it. `text` is
+cut to `maxLineBytes`: `textStart` gives its offset in the line and `lineBytes`
+the line's length, so its start is cut when `textStart` is not zero and its end
+when it ends short of `lineBytes`; `truncated` tells either. In a UTF-16 file,
+these offsets count bytes of the line decoded to UTF-8.
 `ending` is `leLf`, `leNone` at the end of the file, or under `crlf` `leCrLf`
-or `leCr`; `text` leaves out the `\r`.
+or `leCr`; `text` and `lineBytes` leave out the `\r`.
 
 `state` is `rsRunning` while results are left to take, even if the work is done;
 after that it is `rsDone`, `rsCut` (a limit was reached) or `rsStopped`.
 `rsDone` does not mean the result is complete: check `diagnostics` for what
-could not be read or why a run could not start. `warnings` lists problems that
+could not be read. A run that never started, as the pool had no worker for it
+or was not initialized, is `rsDone` with `refused` set and says why in its first
+diagnostic. A handle that `startFiles` or `startSearch` did not return, such as
+a default one, is `rsDone` too but not `refused`. `warnings` lists problems that
 leave the result complete, such as an unreadable ignore file, though files its
 rules would drop may then appear.
 

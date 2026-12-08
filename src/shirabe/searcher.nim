@@ -108,11 +108,16 @@ type
     ## file, and a search run hands lines over in groups that carry the path.
     line*: int ## 1-based
     column*: int ## Byte offset of the first match in the line, 0-based
+    matchEnd*: int
+      ## Byte offset after the first match in the line; `column` for an
+      ## empty match
     text*: string
       ## The line or a cut of it, without its `\n`. Under `crlf` the line's
       ## last `\r` is left out too, as the matcher does not see it.
     textStart*: int ## Byte offset of `text` in the line
-    truncated*: bool
+    lineBytes*: int
+      ## Bytes of the line `text` is taken from, without what it leaves out
+      ## at the line's end: `text` was cut where it ends short of them
     ending*: LineEnd
 
   SearchStatus* = enum
@@ -208,6 +213,11 @@ type
     boCut
     boStopped ## The flush callback stopped the file
     boLimit
+
+proc truncated*(hit: LineHit): bool =
+  ## Whether `text` is a cut of the line: its start is left out when
+  ## `textStart` is not zero, its end when it ends short of `lineBytes`.
+  hit.textStart > 0 or hit.textStart + hit.text.len < hit.lineBytes
 
 proc `=copy`(dest: var Searcher, src: Searcher) {.error.}
   ## A copy made during a search would keep `busy` set, and every entry
@@ -684,17 +694,17 @@ proc copyBytes(bytes: string, start, stop: int): string =
 
 proc makeText(
     bytes: string, lineStart, contentEnd, matchStart, matchEnd, cap: int
-): tuple[text: string, textStart: int, truncated: bool] =
+): tuple[text: string, textStart: int] =
   ## Takes the line's text, cutting it to `cap` bytes. A match past the cut
   ## keeps up to `maxTextHead` bytes before it in the text. The first
   ## character of a non-empty match stays in the text when the cap fits it.
   let contentLen = contentEnd - lineStart
   if contentLen <= cap:
-    return (copyBytes(bytes, lineStart, contentEnd), 0, false)
+    return (copyBytes(bytes, lineStart, contentEnd), 0)
   if matchStart - lineStart < cap:
     let stop = cutBefore(bytes, lineStart + cap, lineStart)
     if matchEnd == matchStart or stop > matchStart:
-      return (copyBytes(bytes, lineStart, stop), 0, true)
+      return (copyBytes(bytes, lineStart, stop), 0)
     # The cap splits the match's first character and the head cut ends
     # before it, so fall through to a window that holds that character.
   let firstCharEnd = charEndAt(bytes, matchStart, contentEnd)
@@ -703,7 +713,7 @@ proc makeText(
   start = cutAfter(bytes, start, matchStart)
   var stop = min(contentEnd, start + cap)
   stop = cutBefore(bytes, stop, start)
-  (copyBytes(bytes, start, stop), start - lineStart, true)
+  (copyBytes(bytes, start, stop), start - lineStart)
 
 proc searchBuffer(
     searcher: var Searcher,
@@ -788,9 +798,10 @@ proc searchBuffer(
     hits.add LineHit(
       line: line,
       column: matchStart - lineStart,
+      matchEnd: span.b - lineStart,
       text: text.text,
       textStart: text.textStart,
-      truncated: text.truncated,
+      lineBytes: contentEnd - lineStart,
       ending:
         if lineEnd < searchLen:
           (if contentEnd < lineEnd: leCrLf else: leLf)
