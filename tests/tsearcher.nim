@@ -715,6 +715,50 @@ suite "binary":
     check searcher.hitsProduced == 1
     check rows(hits) == @[(1, 6, "aaa\0hhhit")]
 
+suite "match end":
+  test "a hit holds where its first match ends":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("end.txt", "ab needle cd needle\n")
+
+    let hit = searchFixture(fixture, "end.txt", "needle").hits[0]
+    check hit.column == 3
+    check hit.matchEnd == 9
+
+  test "an empty match ends where it starts":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("empty.txt", "abc\n")
+
+    let hit = searchFixture(fixture, "empty.txt", "x*").hits[0]
+    check hit.column == 0
+    check hit.matchEnd == 0
+
+  test "a match past a cut keeps its end in the line":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("far.txt", "x".repeat(600) & "needle\n")
+
+    let hit = searchFixture(fixture, "far.txt", "needle", maxLineBytes = 20).hits[0]
+    check hit.column == 600
+    check hit.matchEnd == 606
+    check hit.lineBytes == 606
+
+  test "a match ends before the line's \\r under crlf":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("crlf.txt", "a needle\r\n")
+
+    let hit = searchFixture(fixture, "crlf.txt", "needle\\s*$", crlf = true).hits[0]
+    check hit.column == 2
+    check hit.matchEnd == 8
+    check hit.lineBytes == 8
+    check hit.text == "a needle"
+
 suite "text cut":
   test "a match past the cap keeps context before it":
     let fixture = newFixture()
@@ -730,6 +774,8 @@ suite "text cut":
     check hit.textStart == 600 - maxTextHead
     check hit.text.len == defaultMaxLineBytes
     check hit.text.find("needle") == maxTextHead
+    check hit.lineBytes == line.len
+    check hit.textStart + hit.text.len < hit.lineBytes
     check hit.truncated
 
   test "a match before the cap keeps the head":
@@ -744,6 +790,7 @@ suite "text cut":
     check hit.textStart == 0
     check hit.text.len == defaultMaxLineBytes
     check hit.text.startsWith("needle")
+    check hit.lineBytes == line.len
     check hit.truncated
 
   test "a short line is not cut":
@@ -755,6 +802,7 @@ suite "text cut":
     let hit = searchFixture(fixture, "short.txt", "needle").hits[0]
     check hit.text == "needle here"
     check hit.textStart == 0
+    check hit.lineBytes == hit.text.len
     check not hit.truncated
 
   test "the cap comes from the options":
@@ -792,6 +840,8 @@ suite "text cut":
     check hit.text.len == 132
     check hit.text.endsWith("needle")
     check validateUtf8(hit.text) == -1
+    # The window reaches the line's end, so only its start is left out.
+    check hit.textStart + hit.text.len == hit.lineBytes
     check hit.truncated
 
   test "a match on the character at the cap stays in the text":

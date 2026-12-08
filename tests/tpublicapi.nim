@@ -68,6 +68,7 @@ suite "facade":
         let paths = takeAll(run)
         check paths.sorted == @[nativePath("a.txt"), nativePath("sub/b.log")].sorted
         check run.state() == rsDone
+        check not run.refused
         check run.diagnostics().len == 0
         check run.warnings().len == 0
         check run.settle(1_000)
@@ -95,11 +96,14 @@ suite "facade":
         let hit = groups[0].lines[0]
         check hit.line == 2
         check hit.column == 0
+        check hit.matchEnd == 5
         check hit.text == "ALPHA"
         check hit.textStart == 0
+        check hit.lineBytes == 5
         check not hit.truncated
         check hit.ending == leLf
         check run.state() == rsDone
+        check not run.refused
         check run.diagnostics().len == 0
         check run.warnings().len == 0
         check run.settle(1_000)
@@ -144,13 +148,23 @@ suite "facade":
     check states.len == 4
 
     let hit = LineHit(
-      line: 2, column: 3, text: "slice", textStart: 1, truncated: true, ending: leCrLf
+      line: 2,
+      column: 3,
+      matchEnd: 5,
+      text: "slice",
+      textStart: 1,
+      lineBytes: 6,
+      ending: leCrLf,
     )
     check hit.line == 2
     check hit.column == 3
+    check hit.matchEnd == 5
     check hit.text == "slice"
     check hit.textStart == 1
+    check hit.lineBytes == 6
     check hit.truncated
+    check not LineHit(text: "slice", lineBytes: 5).truncated
+    check LineHit(text: "slic", lineBytes: 5).truncated
     check hit.ending == leCrLf
 
     let group = FileHits(
@@ -211,3 +225,16 @@ suite "facade":
     let pool: Pool = newPool(1)
     expect PatternError:
       discard startSearch(pool, ".", defaultWalkOptions(), SearchOptions(pattern: "("))
+
+  test "says that a run on a pool never made did not start":
+    var none: Pool
+    var files = startFiles(none, ".", defaultWalkOptions(), 0)
+    check files.state() == rsDone
+    check files.refused
+    check files.diagnostics() == @["the pool is not initialized"]
+    var search =
+      startSearch(none, ".", defaultWalkOptions(), SearchOptions(pattern: "x"))
+    check search.state() == rsDone
+    check search.refused
+    check search.take(10).len == 0
+    check search.diagnostics() == @["the pool is not initialized"]
