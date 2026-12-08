@@ -26,9 +26,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: jiro4989/setup-nim-action@v2
+        if: runner.os != 'macOS'
         with:
           nim-version: ${{ matrix.nim-version }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # setup-nim-action has no macOS binaries and builds Nim from source,
+      # which takes minutes. Homebrew's bottle tracks the latest stable.
+      - name: Install Nim (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew install nim
+          nim -v
+          nimble -v
 
       # The rg oracle tests skip themselves when rg is missing.
       - name: Install ripgrep (Linux)
