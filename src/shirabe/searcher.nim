@@ -45,6 +45,18 @@ const
     ## Room the transcoder decodes into when a read has less than four bytes.
   unboundedRoom = high(int) div 2 ## Room for a decode that is not limited
 
+  keptBufferBytes = 5 * defaultChunkSize
+    ## Most room a `Searcher` keeps in each of its buffers for the next file.
+    ## A buffer grown past it by a long line is freed when the search ends.
+    ## Without one a raw file's read buffer holds a chunk and three bytes. A
+    ## UTF-16 file's chunk decodes to at most one and a half chunks and a few
+    ## bytes, which is also the most its carried tail holds, so its read
+    ## buffer holds at most three chunks and a few bytes. Nim grows a string
+    ## past 32 KiB to the larger of what it needs and half its room again,
+    ## and only while its room is short of what it needs, so neither buffer's
+    ## room passes four and a half chunks and a few bytes. Five chunks keeps
+    ## both.
+
 when defined(shirabeTestHooks):
   var testChunkSize* = defaultChunkSize
     ## Test hook: shorten the reads so chunk boundaries land where a test
@@ -123,7 +135,8 @@ type
     ## one for the life of the process: outside Windows it remembers whether
     ## the device of the last file it opened ignores O_NONBLOCK on reads, and
     ## a device number freed by an unmount can come back for another file
-    ## system.
+    ## system. It also keeps its read buffers, up to `keptBufferBytes` each,
+    ## from one file to the next until it is destroyed.
     matcher: Matcher
     initialized: bool ## Set by `newSearcher`; the entry points refuse a zero value
     busy: bool ## A search is running; a second one would reset its state
@@ -147,6 +160,10 @@ type
     bom*: bool ## The last search read a byte order mark and dropped it
     when not defined(windows):
       nonblock: NonblockCache
+    lineBuffer, carryBuffer: string
+      ## The read buffer and the carried tail, kept from one search to the
+      ## next so that a file does not allocate them again. Only their room
+      ## is kept; each search starts them empty.
 
   Encoding = enum
     encRaw
@@ -199,6 +216,11 @@ proc `=copy`(dest: var Searcher, src: Searcher) {.error.}
 proc c_memchr(
   s: pointer, c: cint, n: csize_t
 ): pointer {.importc: "memchr", header: "<string.h>".}
+
+when defined(shirabeTestHooks):
+  proc keptBufferRoom*(searcher: Searcher): tuple[line, carry: int] =
+    ## Test hook: the room of the buffers `searcher` keeps for its next file.
+    (searcher.lineBuffer.capacity, searcher.carryBuffer.capacity)
 
 proc indexOfByte(bytes: string, b: char, first, last: int): int =
   ## Index of the first `b` in `bytes[first ..< last]`, or -1.
@@ -1107,9 +1129,17 @@ proc searchOpened(
     bufferSize: bufferSize,
   )
   # One buffer serves every chunk, so a capacity grown by a long line is not
-  # allocated again for each later chunk.
-  var bytes = ""
-  var carry = ""
+  # allocated again for each later chunk. The searcher lends its buffers, so
+  # that the next file does not allocate them either.
+  var bytes = move searcher.lineBuffer
+  var carry = move searcher.carryBuffer
+  bytes.setLen(0)
+  carry.setLen(0)
+  defer:
+    if bytes.capacity <= keptBufferBytes:
+      searcher.lineBuffer = move bytes
+    if carry.capacity <= keptBufferBytes:
+      searcher.carryBuffer = move carry
   var lineBase = 1
   var atEof = false
   var streamPos = 0
