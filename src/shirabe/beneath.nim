@@ -1,10 +1,11 @@
 ## Opens a path below an open directory without following a link in any of
-## its components (POSIX only).
+## its components (POSIX only), or, for a walk that follows links, through
+## every link with no guarantee that it stays below the directory.
 ##
-## Linux 5.6 and later do it in one `openat2` call with RESOLVE_NO_SYMLINKS
-## and RESOLVE_BENEATH. Elsewhere, and where `openat2` is missing or refused
-## (an older kernel, a seccomp filter), each component is opened with
-## O_NOFOLLOW from the descriptor of the one before.
+## Linux 5.6 and later do the first in one `openat2` call with
+## RESOLVE_NO_SYMLINKS and RESOLVE_BENEATH. Elsewhere, and where `openat2` is
+## missing or refused (an older kernel, a seccomp filter), each component is
+## opened with O_NOFOLLOW from the descriptor of the one before.
 
 import std/[atomics, os, posix]
 
@@ -52,8 +53,13 @@ proc isInterrupted(error: OSErrorCode): bool =
   error == OSErrorCode(EINTR)
 
 proc openByComponent(
-    root: cint, relPath: string, flags: cint, fd: var cint
+    root: cint, relPath: string, flags: cint, fd: var cint, follow = false
 ): OSErrorCode =
+  let noFollow =
+    if follow:
+      cint(0)
+    else:
+      O_NOFOLLOW
   var parent = root
   var owned = false
   var at = 0
@@ -69,9 +75,9 @@ proc openByComponent(
         "."
     let stepFlags =
       if last:
-        flags or O_NOFOLLOW
+        flags or noFollow
       else:
-        O_RDONLY or O_DIRECTORY or O_NOFOLLOW or O_CLOEXEC
+        O_RDONLY or O_DIRECTORY or noFollow or O_CLOEXEC
     var opened: cint
     while true:
       opened = openAt(parent, name.cstring, stepFlags)
@@ -121,3 +127,13 @@ proc openBeneath*(root: cint, relPath: string, flags: cint, fd: var cint): OSErr
           break
         return error
   openByComponent(root, relPath, flags, fd)
+
+proc openFollowing*(
+    root: cint, relPath: string, flags: cint, fd: var cint
+): OSErrorCode =
+  ## Opens `relPath` relative to `root` with `flags`, following every link.
+  ## Each component is opened from the one before, so a path crossing more
+  ## links than one lookup allows (40 on Linux) or longer than PATH_MAX
+  ## still opens. An empty `relPath` opens `root` itself. Returns 0 and sets
+  ## `fd`, or returns the error.
+  openByComponent(root, relPath, flags, fd, follow = true)

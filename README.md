@@ -18,7 +18,7 @@ Oniguruma-compatible regex engine, so no external tools are needed.
 - A parallel walk and a parallel search, or a sorted run on one thread
 - Regex or literal patterns, case-insensitive and smart-case matching, CRLF lines
 - Hidden files are skipped by default, and a symlink below the root is not
-  listed
+  listed unless the walk follows links, as rg's `--follow`
 - A search stops at the first chunk with a NUL byte, keeping the earlier hits;
   UTF-16 with a BOM is decoded
 - Limits on files, hits and line text; an oversized ignore file, config or
@@ -143,6 +143,8 @@ The library's root must be a directory; anything else is reported in
 A symlink or special file below the root is neither listed nor followed, and a
 directory must stay readable while it is walked or searched. On POSIX, a
 directory or file replaced by a link as it is entered or searched is refused.
+With `followLinks` links are listed and followed instead, as rg's `--follow`,
+so the walk may leave the root through them.
 Windows checks the directory it enters and the file it opens, though a link
 swapped in for a parent can still be followed; an AF_UNIX socket or a WSL-made
 FIFO or device is skipped, and a cloud placeholder such as a OneDrive file is
@@ -192,6 +194,7 @@ unassigned `result`, an array element) honors no ignore file.
 | `sorted` | `false` | Walk in the order of rg's `--sort path`, on one thread |
 | `globs` | `@[]` | Paths to include, or with a leading `!` exclude, as rg's `--glob` takes them |
 | `ignoreFilePaths` | `@[]` | More gitignore files to honor |
+| `followLinks` | `false` | Follow symlinks, as rg's `--follow`: a link to a directory the walk is inside is reported as a loop, and one that cannot be resolved as unreadable unless the ignore files, globs or hidden flag leave it out |
 
 `globs` are gitignore patterns matched against the path relative to the root;
 the last match decides, ahead of the ignore files and the hidden flag. Once any

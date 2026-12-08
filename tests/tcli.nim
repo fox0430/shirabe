@@ -97,6 +97,9 @@ suite "cli parsing":
 
   test "ignore sources":
     check parseArgs(["--files", "--no-ignore"]).walk.ignoreFiles.len == 0
+    check not parseArgs(["--files"]).walk.followLinks
+    check parseArgs(["--files", "-L"]).walk.followLinks
+    check parseArgs(["--files", "--follow"]).walk.followLinks
     check parseArgs(["--files", "--no-ignore-vcs"]).walk.ignoreFiles ==
       allIgnoreSources - {isGit, isGitExclude, isGitGlobal}
     check parseArgs(["--files", "--no-ignore-exclude"]).walk.ignoreFiles ==
