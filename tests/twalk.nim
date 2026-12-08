@@ -990,7 +990,9 @@ suite "walk enumeration":
       if hasRg() and rgAtLeast(16, 0):
         let res = isolated.rg(root, ["--no-config", "--files", "--follow"])
         let line = res.errorOutput.strip()
-        check DirSep & "up points to an ancestor " in line
+        # rg is given no path, so it names the link from its implicit `./`,
+        # which it joins with `/` on Windows too.
+        check "./up points to an ancestor " in line
         # rg names the ancestor by its canonical path, which on Windows has a
         # `\\?\` prefix and long names where the temp path has 8.3 ones.
         check line.endsWith(DirSep & fixture.root.lastPathPart)
