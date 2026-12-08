@@ -1006,9 +1006,9 @@ else:
       message: var string,
   ): bool =
     ## Opens one name below an already opened directory, refusing a link in
-    ## the last component. Every call comes from `searchFileBody`, which has
-    ## already refused a path holding a NUL.
-    if name.len == 0 or name == "." or name == ".." or name.holdsByte(DirSep):
+    ## the last component.
+    if name.len == 0 or name == "." or name == ".." or name.holdsByte(DirSep) or
+        name.holdsByte('\0'):
       message = "not a name below the directory"
       return false
     while true:
