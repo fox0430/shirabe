@@ -56,6 +56,32 @@ when defined(shirabeTestHooks):
   var testReadCount* = 0 ## Test hook: how many entries of `testReadSizes` are set.
   var testRecordReads* = false
     ## Test hook: records the read sizes while a test asks for it.
+  var testHonorNonblock* = false
+    ## Test hook: a file's read is refused with EAGAIN while its descriptor
+    ## has O_NONBLOCK, as on a file system that honors the flag.
+  var testRefusedReads* = 0 ## Test hook: how many reads `testHonorNonblock` refused.
+  var testNonblockIgnored* = 0
+    ## Test hook: 1 takes every file system for one known to ignore
+    ## O_NONBLOCK on reads, -1 for one that is not; 0 asks the file system.
+  var testNonblockAsks* = 0
+    ## Test hook: how many times a file system was asked whether it ignores
+    ## O_NONBLOCK on reads.
+  var testNonblockDev* = 0
+    ## Test hook: when not 0, taken as the device of every file opened.
+
+when not defined(windows):
+  type NonblockCache = object
+    ## Whether the device of the last file opened is known to ignore
+    ## O_NONBLOCK on reads. It lasts as long as its `Searcher`, which is
+    ## meant for one search run (see `Searcher`): a device number freed by
+    ## an unmount can come back for another file system, and an answer kept
+    ## longer could then be wrong. The key is st_dev, which for an overlayfs
+    ## file can name its layer's device; overlayfs reads through to the
+    ## layer's file, so a file there sharing that device's answer only costs
+    ## speed.
+    dev: Dev
+    known: bool
+    ignored: bool
 
 type
   LineEnd* = enum
@@ -93,7 +119,11 @@ type
   Searcher* = object
     ## Built by `newSearcher`; the search entry points raise `ValueError` on
     ## a zero `Searcher`, and when a flush calls them on the `Searcher` whose
-    ## search it serves.
+    ## search it serves. Build one for each search run rather than keeping
+    ## one for the life of the process: outside Windows it remembers whether
+    ## the device of the last file it opened ignores O_NONBLOCK on reads, and
+    ## a device number freed by an unmount can come back for another file
+    ## system.
     matcher: Matcher
     initialized: bool ## Set by `newSearcher`; the entry points refuse a zero value
     busy: bool ## A search is running; a second one would reset its state
@@ -115,6 +145,8 @@ type
       ## Hits the last search added, flushed ones included; under
       ## `countLines`, the matching lines it counted
     bom*: bool ## The last search read a byte order mark and dropped it
+    when not defined(windows):
+      nonblock: NonblockCache
 
   Encoding = enum
     encRaw
@@ -277,6 +309,21 @@ when defined(windows):
     if result.len == 0:
       result = fallback
 
+when not defined(windows):
+  proc clearNonblock(fd: cint): bool =
+    ## Clears O_NONBLOCK on a file `finishOpen` checked. Its open sets no
+    ## other status flag F_SETFL changes (O_CLOEXEC is a descriptor flag), so
+    ## setting none takes one call instead of reading the flags first.
+    fcntl(fd, F_SETFL, cint(0)) != -1
+
+  proc readFd(fd: cint, dest: pointer, count: int): int {.inline.} =
+    when defined(shirabeTestHooks):
+      if testHonorNonblock and (fcntl(fd, F_GETFL) and O_NONBLOCK) != 0:
+        inc testRefusedReads
+        errno = EAGAIN
+        return -1
+    int(posix.read(fd, dest, count))
+
 proc readChunk(
     source: var ChunkReader, dest: pointer, size: int, atEof: var bool
 ): int =
@@ -293,15 +340,24 @@ proc readChunk(
     else:
       # The descriptor is read without stdio, which would add an fstat and
       # a buffer per file.
+      var cleared = false
       while result < size:
-        let n = int(
-          posix.read(source.fd, cast[pointer](cast[int](dest) + result), size - result)
-        )
+        let n =
+          readFd(source.fd, cast[pointer](cast[int](dest) + result), size - result)
         if n > 0:
           result += n
         elif n == 0:
           break
-        elif errno != EINTR:
+        elif errno == EINTR:
+          discard
+        elif (errno == EAGAIN or errno == EWOULDBLOCK) and not cleared:
+          # The file kept O_NONBLOCK because its file system is known to
+          # ignore it on reads (see `finishOpen`). If a read is refused for it
+          # anyway, it is cleared here, once, and the read is made again.
+          if not clearNonblock(source.fd):
+            raise newException(IOError, $strerror(errno))
+          cleared = true
+        else:
           raise newException(IOError, $strerror(errno))
     atEof = result < size
     return
@@ -789,7 +845,76 @@ else:
     dir: cint, path: cstring, flags: cint
   ): cint {.importc: "openat", header: "<fcntl.h>", sideEffect.}
 
-  proc finishOpen(fd: cint, message: var string): bool =
+  when defined(linux):
+    type StatFs {.importc: "struct statfs", header: "<sys/vfs.h>", final, pure.} = object
+      f_type: clong
+
+    proc fstatfs(
+      fd: cint, buf: var StatFs
+    ): cint {.importc: "fstatfs", header: "<sys/vfs.h>", sideEffect.}
+
+  elif defined(macosx):
+    type StatFs {.importc: "struct statfs", header: "<sys/mount.h>", final, pure.} = object
+      f_fstypename: array[16, char]
+
+    proc fstatfs(
+      fd: cint, buf: var StatFs
+    ): cint {.importc: "fstatfs", header: "<sys/mount.h>", sideEffect.}
+
+  proc askNonblockIgnored(fd: cint, ignored: var bool): bool =
+    ## Sets `ignored` to whether `fd` is on a local disk or memory file
+    ## system, which reads a regular file the same with O_NONBLOCK set.
+    ## Others may hand the flag on, as FUSE does to its server, so they are
+    ## not trusted with it. Returns false when the file system gave no
+    ## answer.
+    when defined(linux) or defined(macosx):
+      var info: StatFs
+      while fstatfs(fd, info) != 0:
+        if errno != EINTR:
+          return false
+      ignored =
+        when defined(linux):
+          case uint64(cast[culong](info.f_type)) and 0xFFFF_FFFF'u64
+          of 0xEF53'u64, # ext2, ext3, ext4
+              0x9123683E'u64, # btrfs
+              0x58465342'u64, # xfs
+              0x01021994'u64, # tmpfs
+              0xF2F52010'u64, # f2fs
+              0x2FC12FC1'u64, # zfs
+              0xCA451A4E'u64: # bcachefs
+            true
+          else:
+            false
+        else:
+          $cast[cstring](addr info.f_fstypename[0]) in ["apfs", "hfs"]
+    else:
+      ignored = false
+    true
+
+  proc nonblockIgnored(cache: var NonblockCache, fd: cint, dev: Dev): bool =
+    ## `askNonblockIgnored`, asked once per device in a row: the files of a
+    ## walk come mostly from one device. A file system that gave no answer
+    ## is not trusted with the flag, and is asked again for the next file.
+    when defined(shirabeTestHooks):
+      if testNonblockIgnored != 0:
+        return testNonblockIgnored > 0
+      let dev =
+        if testNonblockDev != 0:
+          Dev(testNonblockDev)
+        else:
+          dev
+    if not cache.known or cache.dev != dev:
+      when defined(shirabeTestHooks):
+        inc testNonblockAsks
+      var ignored = false
+      if not askNonblockIgnored(fd, ignored):
+        return false
+      cache.ignored = ignored
+      cache.dev = dev
+      cache.known = true
+    cache.ignored
+
+  proc finishOpen(cache: var NonblockCache, fd: cint, message: var string): bool =
     ## Checks that the opened handle is a regular file. Closes `fd` on
     ## failure.
     var info: Stat
@@ -805,12 +930,20 @@ else:
       message = "it is not a regular file"
       discard posix.close(fd)
       return false
-    # A regular file ignores O_NONBLOCK on reads; clear it for the reader.
-    discard fcntl(fd, F_SETFL, cint(0))
+    # O_NONBLOCK only stays set on a file system known to ignore it on a
+    # regular file's reads, which saves a call per file; `readChunk` still
+    # clears it if a read is refused for it. Elsewhere it is cleared now: a
+    # file system that honors it might end a read short instead of refusing.
+    if not cache.nonblockIgnored(fd, info.st_dev):
+      discard clearNonblock(fd)
     true
 
   proc openSearchFile(
-      path: string, follow: bool, fd: var cint, message: var string
+      cache: var NonblockCache,
+      path: string,
+      follow: bool,
+      fd: var cint,
+      message: var string,
   ): bool =
     ## Opens the regular file to search. Without `follow`, a path whose last
     ## component is a symlink is refused.
@@ -828,7 +961,7 @@ else:
       if error != OSErrorCode(EINTR):
         message = osErrorMsg(error)
         return false
-    finishOpen(fd, message)
+    cache.finishOpen(fd, message)
 
   proc openSearchDirBelow*(
       rootDir: RootDirHandle, relDir: string, message: var string
@@ -861,7 +994,11 @@ else:
       discard posix.close(dir)
 
   proc openSearchFileAt(
-      dir: RootDirHandle, name: string, fd: var cint, message: var string
+      cache: var NonblockCache,
+      dir: RootDirHandle,
+      name: string,
+      fd: var cint,
+      message: var string,
   ): bool =
     ## Opens one name below an already opened directory, refusing a link in
     ## the last component.
@@ -877,10 +1014,14 @@ else:
       if error != OSErrorCode(EINTR):
         message = osErrorMsg(error)
         return false
-    finishOpen(fd, message)
+    cache.finishOpen(fd, message)
 
   proc openSearchFileBelow(
-      rootDir: RootDirHandle, relPath: string, fd: var cint, message: var string
+      cache: var NonblockCache,
+      rootDir: RootDirHandle,
+      relPath: string,
+      fd: var cint,
+      message: var string,
   ): bool =
     ## Opens `relPath` below `rootDir`, refusing a link in every component.
     if relPath.len == 0 or relPath[0] == DirSep:
@@ -902,7 +1043,7 @@ else:
       return false
     defer:
       closeSearchDir(dir)
-    openSearchFileAt(dir, name, fd, message)
+    cache.openSearchFileAt(dir, name, fd, message)
 
 proc reportLongLine(path: string, diagnostics: var seq[string]) =
   diagnostics.add "line too long in '" & path &
@@ -1110,11 +1251,11 @@ proc searchFileBody(
   let opened =
     when defined(posix):
       if not followSymlinks and dir != noRootDirHandle:
-        openSearchFileAt(dir, name, fd, message)
+        searcher.nonblock.openSearchFileAt(dir, name, fd, message)
       elif not followSymlinks and rootDir != noRootDirHandle:
-        openSearchFileBelow(rootDir, path, fd, message)
+        searcher.nonblock.openSearchFileBelow(rootDir, path, fd, message)
       else:
-        openSearchFile(absPath, followSymlinks, fd, message)
+        searcher.nonblock.openSearchFile(absPath, followSymlinks, fd, message)
     else:
       # Windows keeps no directory handle: the open checks the reparse point
       # of the last component and a swapped parent is still followed.
