@@ -210,6 +210,11 @@ proc indexOfByte(bytes: string, b: char, first, last: int): int =
   else:
     cast[int](found) - cast[int](unsafeAddr bytes[0])
 
+proc holdsByte(bytes: string, b: char): bool =
+  ## Whether `bytes` holds `b`. `contains` reads a byte at a time, which shows
+  ## in the checks every searched file's path goes through.
+  indexOfByte(bytes, b, 0, bytes.len) >= 0
+
 when defined(linux):
   proc c_memrchr(
     s: pointer, c: cint, n: csize_t
@@ -829,7 +834,7 @@ when defined(windows):
       rootDir: RootDirHandle, relDir: string, message: var string
   ): RootDirHandle =
     ## Windows opens files by path, so a walk keeps no directory handle.
-    if relDir.contains('\0'):
+    if relDir.holdsByte('\0'):
       message = "not a path below the root"
       return noRootDirHandle
     RootDirHandle(0)
@@ -968,7 +973,7 @@ else:
   ): RootDirHandle =
     ## Opens `relDir` below `rootDir`, refusing a link in every component.
     ## An empty `relDir` opens the root itself.
-    if relDir.contains('\0') or (relDir.len > 0 and relDir[0] == DirSep):
+    if relDir.holdsByte('\0') or (relDir.len > 0 and relDir[0] == DirSep):
       message = "not a path below the root"
       return noRootDirHandle
     var at = 0
@@ -1001,9 +1006,9 @@ else:
       message: var string,
   ): bool =
     ## Opens one name below an already opened directory, refusing a link in
-    ## the last component.
-    if name.len == 0 or name == "." or name == ".." or name.contains(DirSep) or
-        name.contains('\0'):
+    ## the last component. Every call comes from `searchFileBody`, which has
+    ## already refused a path holding a NUL.
+    if name.len == 0 or name == "." or name == ".." or name.holdsByte(DirSep):
       message = "not a name below the directory"
       return false
     while true:
@@ -1238,7 +1243,7 @@ proc searchFileBody(
   searcher.busy = true
   defer:
     searcher.busy = false
-  if path.contains('\0') or absPath.contains('\0') or name.contains('\0'):
+  if path.holdsByte('\0') or absPath.holdsByte('\0') or name.holdsByte('\0'):
     # A C string ends at the first NUL, so opening one would resolve a
     # different path than the one named here.
     diagnostics.add "unable to read '" & path & "': the path contains a NUL byte"
