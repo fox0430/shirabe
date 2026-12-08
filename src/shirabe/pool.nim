@@ -1069,10 +1069,10 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       # On POSIX a known directory or root opens the file by its handle and
       # the absolute path goes unread, so it is joined only when an open
       # needs it: the join normalizes the path, a cost on every file. This
-      # mirrors the open choice in `searchFileBody`, which never follows a
-      # link for these two calls. The NUL check there then sees `path` but
-      # not the root; the walk refuses a root holding a NUL before it lists
-      # a file.
+      # mirrors the open choice in `searchFileBody`, which takes the handle
+      # for these two calls whether it follows links or not. The NUL check
+      # there then sees `path` but not the root; the walk refuses a root
+      # holding a NUL before it lists a file.
       let absPath =
         when defined(posix):
           if dir != noRootDirHandle or rootDir != noRootDirHandle:
@@ -1096,6 +1096,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           flush = flush,
           flushAt = flushAt,
           flushBytes = flushBytes,
+          followSymlinks = s.walkOpts.followLinks,
         )
       else:
         searchFileBelow(
@@ -1111,6 +1112,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           flush = flush,
           flushAt = flushAt,
           flushBytes = flushBytes,
+          followSymlinks = s.walkOpts.followLinks,
         )
 
     proc fileEnd(path: string): FileHits =
@@ -1252,7 +1254,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         else:
           walkRoot(s.team)
       var message: string
-      let dir = openSearchDirBelow(rootDir, relDir, message)
+      let dir = openSearchDirBelow(rootDir, relDir, message, s.walkOpts.followLinks)
       if dir == noRootDirHandle:
         for path in paths:
           diagnostics.add "unable to read '" & path & "': " & message

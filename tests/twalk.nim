@@ -414,6 +414,8 @@ proc rgArgs(opts: WalkOptions): seq[string] =
     result.add "--glob=" & glob
   for path in opts.ignoreFilePaths:
     result.add "--ignore-file=" & path
+  if opts.followLinks:
+    result.add "--follow"
 
 template checkAgainstRg(isolated, root: untyped, opts = defaultWalkOptions()) =
   ## A template, not a proc, so the checks inside `checkPaths` mark the test
@@ -703,6 +705,20 @@ suite "walk enumeration":
       check fallback.status == wsDone
       check fallback.diagnostics.len == 0
 
+      opts.followLinks = true
+      let followed = runWalk(isolated, fixture.root, opts)
+      checkPaths(
+        followed.paths,
+        [
+          nativePath("dir-link/inside.txt"),
+          "file-link",
+          "real.txt",
+          nativePath("realdir/inside.txt"),
+        ],
+      )
+      forceLstatTypes = false
+      check runWalk(isolated, fixture.root, opts).paths == followed.paths
+
   test "a symlinked root is followed":
     let fixture = newFixture()
     defer:
@@ -725,6 +741,261 @@ suite "walk enumeration":
       var opts = defaultWalkOptions()
       opts.sorted = true
       checkPaths(runWalk(isolated, fixture.path("w/link"), opts).paths, ["a.txt"])
+
+  test "links are followed with followLinks, as rg's --follow follows them":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let outside = newFixture()
+    defer:
+      outside.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("real.txt")
+    discard fixture.file("realdir/inside.txt")
+    discard fixture.file(".target/t.txt")
+    discard outside.file("o/out.txt")
+    var created = false
+    try:
+      discard fixture.symlink("file-link", "real.txt")
+      discard fixture.symlink("dir-link", "realdir")
+      discard fixture.symlink("away", outside.path("o"))
+      discard fixture.symlink("shown", ".target")
+      discard fixture.symlink(".hidden-link", "realdir")
+      discard fixture.symlink("realdir/up", "..")
+      discard fixture.symlink("realdir/inner", ".")
+      discard fixture.symlink("broken", "nowhere")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      opts.sorted = true
+      let expected = [
+        nativePath("away/out.txt"),
+        nativePath("dir-link/inside.txt"),
+        "file-link",
+        "real.txt",
+        nativePath("realdir/inside.txt"),
+        nativePath("shown/t.txt"),
+      ]
+      let sorted = runWalk(isolated, fixture.root, opts)
+      checkPaths(sorted.paths, expected)
+      check sorted.status == wsDone
+      # Each copy of `realdir` holds a link up and one to itself.
+      let loops = sorted.diagnostics.filterIt(it.startsWith("File system loop found: "))
+      check loops.sorted ==
+        @[
+          "File system loop found: " & fixture.path("dir-link/inner") &
+            " points to an ancestor " & fixture.path("dir-link"),
+          "File system loop found: " & fixture.path("dir-link/up") &
+            " points to an ancestor " & fixture.root,
+          "File system loop found: " & fixture.path("realdir/inner") &
+            " points to an ancestor " & fixture.path("realdir"),
+          "File system loop found: " & fixture.path("realdir/up") &
+            " points to an ancestor " & fixture.root,
+        ]
+      let broken = sorted.diagnostics.filterIt(it.startsWith("unable to read '"))
+      check broken.len == 1
+      check broken[0].startsWith("unable to read '" & fixture.path("broken") & "': ")
+      check sorted.diagnostics.len == 5
+
+      opts.sorted = false
+      let unsorted = runWalk(isolated, fixture.root, opts)
+      checkPaths(unsorted.paths.sorted, expected)
+      check unsorted.diagnostics.sorted == sorted.diagnostics.sorted
+      let team = runTeamWalk(fixture.root, opts)
+      checkPaths(team.paths.sorted, expected)
+      check team.diagnostics.sorted == sorted.diagnostics.sorted
+
+      opts.followLinks = false
+      checkPaths(
+        runWalk(isolated, fixture.root, opts).paths.sorted,
+        ["real.txt", nativePath("realdir/inside.txt")],
+      )
+
+      if hasRg():
+        for sortedWalk in [true, false]:
+          opts.followLinks = true
+          opts.sorted = sortedWalk
+          var found = rgFiles(isolated, fixture.root, rgArgs(opts), allowErrors = true)
+          found.sort()
+          checkPaths(found, expected)
+
+  test "a path through more links than one lookup allows is followed":
+    # Linux resolves at most 40 links in one lookup; the walk opens one
+    # component at a time, so a deeper chain still opens.
+    when not defined(windows):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let outside = newFixture()
+      defer:
+        outside.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      const depth = 45
+      discard outside.file("r" & $depth & "/deep.txt")
+      # Read through the same chain, the ignore file still applies there.
+      discard outside.file("r" & $depth & "/.ignore", "*.log\n")
+      discard outside.file("r" & $depth & "/x.log")
+      for i in 0 ..< depth:
+        discard outside.dir("r" & $i)
+        discard outside.symlink("r" & $i & "/next", outside.path("r" & $(i + 1)))
+      discard fixture.symlink("start", outside.path("r0"))
+
+      var deep = "start"
+      for i in 0 ..< depth:
+        deep = deep / "next"
+      deep = deep / "deep.txt"
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      for sorted in [true, false]:
+        opts.sorted = sorted
+        let walked = runWalk(isolated, fixture.root, opts)
+        checkPaths(walked.paths, [deep])
+        check walked.diagnostics.len == 0
+      let team = runTeamWalk(fixture.root, opts)
+      checkPaths(team.paths, [deep])
+      check team.diagnostics.len == 0
+
+  test "a followed link changed into a loop after it was listed is not entered":
+    # The listing found `d/b` leading to `x`; by the time it is entered it
+    # leads back to the root, which the open is checked against.
+    when not defined(windows):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+
+      discard fixture.file("d/a.txt")
+      discard fixture.file("x/in.txt")
+      discard fixture.symlink("d/b", "../x")
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      opts.sorted = true
+      var paths: seq[string]
+      let link = fixture.path("d/b")
+      let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+        {.cast(gcsafe).}:
+          paths.add path
+          if path == nativePath("d/a.txt"):
+            removeFile(link)
+            createSymlink("..", link)
+        true
+      var diagnostics: seq[string]
+      check walkFiles(
+        fixture.root, opts, visit, diagnostics, env = tableLookup(isolated.env)
+      ) == wsDone
+      checkPaths(paths, [nativePath("d/a.txt"), nativePath("x/in.txt")])
+      check diagnostics ==
+        @[
+          "File system loop found: " & fixture.path("d/b") & " points to an ancestor " &
+            fixture.root
+        ]
+
+  test "a followed loop is reported even when left out, a broken link only when not":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("d/.ignore", "up\nbroken\n")
+    discard fixture.file("d/keep.txt")
+    var created = false
+    try:
+      discard fixture.symlink("d/up", "..")
+      discard fixture.symlink("d/.hup", "..")
+      discard fixture.symlink("d/broken", "nowhere")
+      discard fixture.symlink("d/.hbroken", "nowhere")
+      discard fixture.symlink("d/shown-broken", "nowhere")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      opts.sorted = true
+      let walked = runWalk(isolated, fixture.root, opts)
+      checkPaths(walked.paths, [nativePath("d/keep.txt")])
+      let diagnostics = walked.diagnostics.sorted
+      check diagnostics.len == 3
+      check diagnostics[0 .. 1] ==
+        @[
+          "File system loop found: " & fixture.path("d/.hup") & " points to an ancestor " &
+            fixture.root,
+          "File system loop found: " & fixture.path("d/up") & " points to an ancestor " &
+            fixture.root,
+        ]
+      check diagnostics[2].startsWith(
+        "unable to read '" & fixture.path("d/shown-broken") & "': "
+      )
+      opts.sorted = false
+      let team = runTeamWalk(fixture.root, opts)
+      checkPaths(team.paths, [nativePath("d/keep.txt")])
+      check team.diagnostics.sorted == walked.diagnostics.sorted
+      # rg before 16.0 also reports ignored broken links (ripgrep #2552).
+      if hasRg() and rgAtLeast(16, 0):
+        let res = isolated.rg(fixture.root, ["--no-config", "--files", "--follow"])
+        check res.errorOutput.count("File system loop found") == 2
+        check res.errorOutput.count("shown-broken") == 1
+        check res.errorOutput.splitLines().filterIt(it.len > 0).len == 3
+
+  test "a followed link to a directory above the root is a loop":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let isolated = newIsolatedEnv()
+    defer:
+      isolated.remove()
+
+    discard fixture.file("root/f.txt")
+    discard fixture.file("sibling/s.txt")
+    var created = false
+    try:
+      discard fixture.symlink("root/up", "..")
+      created = true
+    except OSError:
+      discard
+
+    if created:
+      let root = fixture.path("root")
+      # Named as rg names it, by the path with no link in it.
+      let expected = @[
+        "File system loop found: " & root / "up" & " points to an ancestor " &
+          expandFilename(fixture.root)
+      ]
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      for sorted in [true, false]:
+        opts.sorted = sorted
+        let walked = runWalk(isolated, root, opts)
+        checkPaths(walked.paths, ["f.txt"])
+        check walked.diagnostics == expected
+      let team = runTeamWalk(root, opts)
+      checkPaths(team.paths, ["f.txt"])
+      check team.diagnostics == expected
+      # rg misses loops above the root before 16.0 (ripgrep #3534).
+      if hasRg() and rgAtLeast(16, 0):
+        let res = isolated.rg(root, ["--no-config", "--files", "--follow"])
+        let line = res.errorOutput.strip()
+        # rg is given no path, so it names the link from its implicit `./`,
+        # which it joins with `/` on Windows too.
+        check "./up points to an ancestor " in line
+        # rg names the ancestor by its canonical path, which on Windows has a
+        # `\\?\` prefix and long names where the temp path has 8.3 ones.
+        check line.endsWith(DirSep & fixture.root.lastPathPart)
 
   when defined(posix):
     test "a directory replaced by a symlink after its parent is listed is refused":

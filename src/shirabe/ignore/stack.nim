@@ -928,6 +928,11 @@ proc reportProblems(
     else:
       warn(message)
 
+proc readsDirFiles*(stack: IgnoreStack): bool =
+  ## Whether entering a directory may read files in it: an ignore file, or
+  ## the `.git` or `.jj` that starts a repository.
+  stack.active and stack.ignoreFiles != {}
+
 proc pushDir*(
     stack: var IgnoreStack,
     rel: string,
@@ -935,6 +940,7 @@ proc pushDir*(
     skipEmpty = false,
     warn: IgnoreWarning = nil,
     present: set[DirMarker] = allDirMarkers,
+    dir = "",
 ) =
   ## Enters a directory below the root. `rel` is relative to the root and
   ## may use native separators; the root itself is entered by the constructor.
@@ -945,7 +951,9 @@ proc pushDir*(
   ## lines, a million rules or 16 KiB of wildcard patterns only drops its
   ## rules; the message goes to `warn`, or to `diagnostics` without one.
   ## `present` holds the names the directory's listing showed; the others
-  ## are not looked for.
+  ## are not looked for. `dir`, when given, is read from instead of `rel`
+  ## below the root: a walk that follows links passes a path with no link in
+  ## it, which opens where `rel` may cross too many.
   if not stack.active:
     return
   let relSlash = slashForm(rel)
@@ -955,6 +963,8 @@ proc pushDir*(
     elif present == {}:
       # Nothing is looked for, so the path is not built.
       ""
+    elif dir.len > 0:
+      dir
     else:
       stack.root / relSlash.replace('/', DirSep)
   let base =
@@ -1025,6 +1035,10 @@ proc pushDir*(
     stack.repoTop = repo
     level.startsRepo = true
   stack.top = level
+
+proc readRoot*(stack: IgnoreStack): string =
+  ## The root the stack reads below, canonical when it could be resolved.
+  stack.root
 
 proc popDir*(stack: var IgnoreStack) =
   ## Leaves the most recently entered directory. The root stays entered.

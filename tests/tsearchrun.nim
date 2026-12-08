@@ -1,7 +1,10 @@
 ## Tests the search run handle: hit order, limits, stopping, diagnostics and
 ## the global ignore warnings, on one job and on a walker with helpers.
 
-import std/[algorithm, atomics, monotimes, os, random, sets, strutils, times, unittest]
+import
+  std/[
+    algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, times, unittest
+  ]
 when defined(posix):
   import std/posix
 import shirabe/[pool, searcher, walk]
@@ -646,6 +649,49 @@ suite "search run":
       check outcome.hits.len == 0
       check outcome.diagnostics.len == 1
       check "victim.txt" in outcome.diagnostics[0]
+    else:
+      skip()
+
+  test "a walk that follows links searches the files through them":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let outside = newFixture()
+    defer:
+      outside.remove()
+    discard fixture.file("real.txt", "beta\n")
+    discard fixture.file("realdir/inside.txt", "beta\n")
+    discard outside.file("o/out.txt", "beta\n")
+    var canLink = false
+    try:
+      discard fixture.symlink("file-link", "real.txt")
+      discard fixture.symlink("dir-link", "realdir")
+      discard fixture.symlink("away", outside.path("o"))
+      canLink = true
+    except OSError:
+      discard
+
+    if canLink:
+      let followed = [
+        nativePath("away/out.txt"),
+        nativePath("dir-link/inside.txt"),
+        "file-link",
+        "real.txt",
+        nativePath("realdir/inside.txt"),
+      ]
+      for (sorted, threads) in [(true, 1), (false, 1), (false, 4)]:
+        var walk = defaultWalkOptions()
+        walk.sorted = sorted
+        walk.followLinks = true
+        let outcome = searchTree(fixture.root, "beta", walk, threads = threads)
+        check outcome.state == rsDone
+        check outcome.diagnostics.len == 0
+        check rows(outcome.hits).mapIt(it[0]).sorted == @followed
+        walk.followLinks = false
+        let plain = searchTree(fixture.root, "beta", walk, threads = threads)
+        check plain.diagnostics.len == 0
+        check rows(plain.hits).mapIt(it[0]).sorted ==
+          @["real.txt", nativePath("realdir/inside.txt")]
     else:
       skip()
 

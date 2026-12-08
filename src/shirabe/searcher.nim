@@ -835,20 +835,23 @@ proc newSearcher*(options: SearchOptions): Searcher {.raises: [PatternError].} =
 
 when defined(windows):
   proc openSearchFile(
-      path: string, follow: bool, file: var File, message: var string
+      path: string, follow, walked: bool, file: var File, message: var string
   ): bool =
     ## Opens the file to search. Without `follow`, a path that is a symlink
     ## or another name-surrogate reparse point is refused, and so is an
-    ## AF_UNIX socket or a FIFO or device made by WSL. A cloud placeholder
-    ## is read through its filter, so its data is searched, not its stub.
-    if follow:
+    ## AF_UNIX socket or a FIFO or device made by WSL. A file the walk found
+    ## while following links must still be a file, not a directory; one named
+    ## on the command line, not `walked`, is opened as it is. A cloud
+    ## placeholder is read through its filter, so its data is searched, not
+    ## its stub.
+    if follow and not walked:
       clearCrtError()
       if open(file, path, fmRead):
         return true
       message = crtError("cannot open")
       return false
     var error: OSErrorCode
-    case openRegularFile(path, noFollow = true, file, error)
+    case openRegularFile(path, noFollow = not follow, file, error)
     of openOk:
       return true
     of openSymlink:
@@ -864,7 +867,7 @@ when defined(windows):
     false
 
   proc openSearchDirBelow*(
-      rootDir: RootDirHandle, relDir: string, message: var string
+      rootDir: RootDirHandle, relDir: string, message: var string, follow = false
   ): RootDirHandle =
     ## Windows opens files by path, so a walk keeps no directory handle.
     if relDir.holdsByte('\0'):
@@ -1002,10 +1005,10 @@ else:
     cache.finishOpen(fd, message)
 
   proc openSearchDirBelow*(
-      rootDir: RootDirHandle, relDir: string, message: var string
+      rootDir: RootDirHandle, relDir: string, message: var string, follow = false
   ): RootDirHandle =
-    ## Opens `relDir` below `rootDir`, refusing a link in every component.
-    ## An empty `relDir` opens the root itself.
+    ## Opens `relDir` below `rootDir`, refusing a link in every component
+    ## unless `follow`. An empty `relDir` opens the root itself.
     if relDir.holdsByte('\0') or (relDir.len > 0 and relDir[0] == DirSep):
       message = "not a path below the root"
       return noRootDirHandle
@@ -1020,7 +1023,12 @@ else:
         return noRootDirHandle
       at = stop + 1
     var fd: cint
-    let error = openBeneath(rootDir, relDir, O_RDONLY or O_DIRECTORY or O_CLOEXEC, fd)
+    let flags = O_RDONLY or O_DIRECTORY or O_CLOEXEC
+    let error =
+      if follow:
+        openFollowing(rootDir, relDir, flags, fd)
+      else:
+        openBeneath(rootDir, relDir, flags, fd)
     if error.int32 != 0:
       message = osErrorMsg(error)
       return noRootDirHandle
@@ -1035,17 +1043,23 @@ else:
       cache: var NonblockCache,
       dir: RootDirHandle,
       name: string,
+      follow: bool,
       fd: var cint,
       message: var string,
   ): bool =
     ## Opens one name below an already opened directory, refusing a link in
-    ## the last component.
+    ## the last component unless `follow`.
     if name.len == 0 or name == "." or name == ".." or name.holdsByte(DirSep) or
         name.holdsByte('\0'):
       message = "not a name below the directory"
       return false
     while true:
-      fd = openAt(dir, name.cstring, O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK)
+      let flags =
+        if follow:
+          O_RDONLY or O_CLOEXEC or O_NONBLOCK
+        else:
+          O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK
+      fd = openAt(dir, name.cstring, flags)
       if fd >= 0:
         break
       let error = osLastError()
@@ -1058,10 +1072,12 @@ else:
       cache: var NonblockCache,
       rootDir: RootDirHandle,
       relPath: string,
+      follow: bool,
       fd: var cint,
       message: var string,
   ): bool =
-    ## Opens `relPath` below `rootDir`, refusing a link in every component.
+    ## Opens `relPath` below `rootDir`, refusing a link in every component
+    ## unless `follow`.
     if relPath.len == 0 or relPath[0] == DirSep:
       message = "not a path below the root"
       return false
@@ -1076,12 +1092,12 @@ else:
         relPath
       else:
         relPath[split + 1 .. ^1]
-    let dir = openSearchDirBelow(rootDir, parentRel, message)
+    let dir = openSearchDirBelow(rootDir, parentRel, message, follow)
     if dir == noRootDirHandle:
       return false
     defer:
       closeSearchDir(dir)
-    cache.openSearchFileAt(dir, name, fd, message)
+    cache.openSearchFileAt(dir, name, follow, fd, message)
 
 proc reportLongLine(path: string, diagnostics: var seq[string]) =
   diagnostics.add "line too long in '" & path &
@@ -1278,8 +1294,8 @@ proc searchFileBody(
 ): SearchStatus =
   ## Opens and searches one file. A real `dir` opens `name` below that
   ## directory; a real `rootDir` resolves `path` below it, refusing every
-  ## component that became a link; `searchFile`, `searchFileBelow` and
-  ## `searchFileAt` choose which opening policy to use.
+  ## component that became a link unless `followSymlinks`; `searchFile`,
+  ## `searchFileBelow` and `searchFileAt` choose which opening policy to use.
   resetFileState(searcher)
   searcher.busy = true
   defer:
@@ -1296,16 +1312,24 @@ proc searchFileBody(
   var message: string
   let opened =
     when defined(posix):
-      if not followSymlinks and dir != noRootDirHandle:
-        searcher.nonblock.openSearchFileAt(dir, name, fd, message)
-      elif not followSymlinks and rootDir != noRootDirHandle:
-        searcher.nonblock.openSearchFileBelow(rootDir, path, fd, message)
+      if dir != noRootDirHandle:
+        searcher.nonblock.openSearchFileAt(dir, name, followSymlinks, fd, message)
+      elif rootDir != noRootDirHandle:
+        searcher.nonblock.openSearchFileBelow(
+          rootDir, path, followSymlinks, fd, message
+        )
       else:
         searcher.nonblock.openSearchFile(absPath, followSymlinks, fd, message)
     else:
       # Windows keeps no directory handle: the open checks the reparse point
       # of the last component and a swapped parent is still followed.
-      openSearchFile(absPath, followSymlinks, file, message)
+      openSearchFile(
+        absPath,
+        followSymlinks,
+        dir != noRootDirHandle or rootDir != noRootDirHandle,
+        file,
+        message,
+      )
   if not opened:
     diagnostics.add "unable to read '" & path & "': " & message
     return ssDone
@@ -1368,12 +1392,12 @@ proc searchFile*(
   ## hits included, or under `countLines` the matching lines it counted.
   ##
   ## `followSymlinks` opens `absPath` through a symlink, as a path named on
-  ## the command line is searched. A walker passes it false: its files were
-  ## typed while the directory was listed, so a symlink swapped in for one is
-  ## reported as unreadable instead of searched. A parent directory swapped in
-  ## for a link is refused as well when the walk opens the file below its root
-  ## with `searchFileBelow`. A path that holds a NUL byte is reported as
-  ## unreadable instead of being truncated.
+  ## the command line is searched. A walker passes it false unless it follows
+  ## links: its files were typed while the directory was listed, so a symlink
+  ## swapped in for one is reported as unreadable instead of searched. A
+  ## parent directory swapped in for a link is refused as well when the walk
+  ## opens the file below its root with `searchFileBelow`. A path that holds
+  ## a NUL byte is reported as unreadable instead of being truncated.
   ##
   ## On POSIX only a regular file is searched: a directory, a FIFO or a
   ## device is reported as unreadable, and `searchStream` reads one of them.
@@ -1394,34 +1418,23 @@ proc searchFileBelow*(
     flush: HitFlusher = nil,
     flushAt = 0,
     flushBytes = 0,
+    followSymlinks = false,
 ): SearchStatus =
   ## Searches `path` below `rootDir`, the root a walk opened. Every component
   ## is opened below that handle, so a directory replaced by a link after the
-  ## walk listed it is refused instead of followed. `absPath` names the same
-  ## file; it is used on Windows, where a walk keeps no root handle, and when
-  ## `rootDir` is `noRootDirHandle`; on POSIX with a real `rootDir` it goes
-  ## unread and may be "". `path` is what each diagnostic names.
+  ## walk listed it is refused instead of followed, unless `followSymlinks`.
+  ## `absPath` names the same file; it is used on Windows, where a walk keeps
+  ## no root handle, and when `rootDir` is `noRootDirHandle`; on POSIX with a
+  ## real `rootDir` it goes unread and may be "". `path` is what each
+  ## diagnostic names.
   ##
   ## Every directory below the root has to stay readable while the call runs,
   ## since it is opened again.
   ##
   ## The rest works as in `searchFile`.
   searchFileBody(
-    searcher,
-    rootDir,
-    noRootDirHandle,
-    "",
-    absPath,
-    path,
-    hits,
-    diagnostics,
-    maxHits,
-    stop,
-    allowBinary,
-    flush,
-    flushAt,
-    flushBytes,
-    followSymlinks = false,
+    searcher, rootDir, noRootDirHandle, "", absPath, path, hits, diagnostics, maxHits,
+    stop, allowBinary, flush, flushAt, flushBytes, followSymlinks,
   )
 
 proc searchFileAt*(
@@ -1436,31 +1449,19 @@ proc searchFileAt*(
     flush: HitFlusher = nil,
     flushAt = 0,
     flushBytes = 0,
+    followSymlinks = false,
 ): SearchStatus =
   ## Searches `name` below `dir`, a directory a walk opened. Every file of
   ## that directory is then opened by name, so its path is not resolved again
-  ## and a link swapped in for the last component is refused. `absPath` names
-  ## the same file and is used on Windows, where a walk keeps no directory
-  ## handle; on POSIX with a real `dir` it goes unread and may be "". `path`
-  ## is what each diagnostic names.
+  ## and a link swapped in for the last component is refused, unless
+  ## `followSymlinks`. `absPath` names the same file and is used on Windows,
+  ## where a walk keeps no directory handle; on POSIX with a real `dir` it
+  ## goes unread and may be "". `path` is what each diagnostic names.
   ##
   ## The rest works as in `searchFile`.
   searchFileBody(
-    searcher,
-    noRootDirHandle,
-    dir,
-    name,
-    absPath,
-    path,
-    hits,
-    diagnostics,
-    maxHits,
-    stop,
-    allowBinary,
-    flush,
-    flushAt,
-    flushBytes,
-    followSymlinks = false,
+    searcher, noRootDirHandle, dir, name, absPath, path, hits, diagnostics, maxHits,
+    stop, allowBinary, flush, flushAt, flushBytes, followSymlinks,
   )
 
 proc searchStream*(

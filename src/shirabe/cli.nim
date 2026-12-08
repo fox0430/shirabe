@@ -84,6 +84,7 @@ Walk options:
                         default) picks one per CPU, at most 12. The limit is
                         1024. '--sort path' uses one thread
   -., --hidden          Also list or search hidden files and directories
+  -L, --follow          Follow symbolic links
   -g, --glob <GLOB>     Include or, with a leading '!', exclude the files and
                         directories that match GLOB, ahead of the ignore files;
                         repeatable, and the last match wins. GLOB is relative
@@ -217,6 +218,8 @@ proc parseArgs*(args: openArray[string]): CliOptions =
       result.mode = cmFiles
     elif arg == "-." or arg == "--hidden":
       result.walk.hidden = true
+    elif arg == "-L" or arg == "--follow":
+      result.walk.followLinks = true
     elif arg == "-g" or arg == "--glob":
       if i >= args.len:
         raise newException(CliError, "option '" & arg & "' requires a value")

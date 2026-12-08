@@ -17,8 +17,13 @@
 ## has only those files read through the link. On Windows the reparse check
 ## and the listing are separate opens, so a link swapped in between them is
 ## followed, like a link swapped in for a parent.
+##
+## `WalkOptions.followLinks` turns all of this off: links are resolved as they
+## are listed and directories are opened through them, as rg's `--follow`.
 
 import std/[algorithm, atomics, deques, locks, options, os]
+when defined(linux):
+  from std/strutils import endsWith
 import ./ignore/[override, stack]
 from ./ignore/gitconfig import systemEnv
 
@@ -61,6 +66,16 @@ type
       ## the walk starts; one that cannot be read is reported and left out.
       ## A named FIFO is waited on until a writer opens it, as rg does, and
       ## `stop` does not end that wait.
+    followLinks*: bool
+      ## Follow symlinks, as rg's `--follow` does: a link to a file is listed
+      ## under the link's own path, and a link to a directory is walked
+      ## below it. The ignore files and the hidden flag look at the link's
+      ## path, not the target's. A link to a directory the walk is already
+      ## inside is reported as a loop and not entered, even when the ignore
+      ## files or the hidden flag would leave it out; a link that cannot be
+      ## resolved is reported unless they leave it out. Directories are then
+      ## opened through links, so the guarantee that the walk stays below
+      ## the root is gone.
 
   WalkVisitor* = proc(path: string): bool {.closure, gcsafe.}
     ## Receives each file path relative to the walk root, with OS
@@ -107,11 +122,28 @@ type
   EntryKind = enum
     ekFile
     ekDirectory
+    ekBroken ## A followed link that could not be resolved
+
+  FileKey = tuple[device: DeviceId, file: FileId]
+    ## What tells one directory from another, for finding loops
+
+  Ancestor = tuple[key: FileKey, path: string]
+    ## A directory above the root, for finding a link that leads back to it
 
   Entry = object
     name: string
     kind: EntryKind
     hidden: bool ## The platform's hidden attribute, if it has one
+    link: bool ## A followed link; `kind` is its target's
+    target: FileKey ## A followed link to a directory: the directory's key
+    problem: string ## Why an `ekBroken` link could not be resolved
+
+  FollowTrail = object
+    ## How a walk that follows links reached a directory. Empty when links
+    ## are not followed.
+    dir: string ## Where to read its ignore files: no link in it unless `link`
+    link: bool ## `dir` ends in the link followed to get there
+    above: seq[FileKey] ## The keys of the directories above it, root first
 
   WalkTask = object
     ## The files of one directory to visit, or, when `files` is empty, one
@@ -121,6 +153,7 @@ type
     relDir: string ## The directory to read, or the parent of the files in `files`
     stack: IgnoreStack
     files: seq[string] ## Paths relative to the root, all below `relDir`
+    trail: FollowTrail ## Where a walk that follows links has come from
 
   WalkTeamState = enum
     wtsPending ## The first job has not read the ignore files above the root
@@ -150,6 +183,7 @@ type
     pause: WalkSignal ## While raised, optional jobs leave between two tasks
     root: string
     rootDir: RootDirHandle
+    ancestors: seq[Ancestor] ## Following links: the directories above the root
     opts: WalkOptions
     overrides: Overrides
     setup: WalkSetup
@@ -305,13 +339,91 @@ when defined(windows):
 
   type OpenedDir = object
     ok: bool
+    follow: bool ## Resolve links instead of skipping them
+    key: Option[FileKey] ## With `follow`, the directory's key, when it was read
+
+  proc openFollowed(path: string): Handle =
+    ## Opens `path` through every link on the way, for its attributes.
+    createFileW(
+      newWideCString(path),
+      fileReadAttributes,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS,
+      Handle(0),
+    )
+
+  proc handleKey(handle: Handle): Option[FileKey] =
+    var info: BY_HANDLE_FILE_INFORMATION
+    if getFileInformationByHandle(handle, addr info) == 0:
+      return none(FileKey)
+    some(
+      (
+        device: DeviceId(info.dwVolumeSerialNumber),
+        file: cast[FileId]((uint64(cast[uint32](info.nFileIndexHigh)) shl 32) or
+          uint64(cast[uint32](info.nFileIndexLow))),
+      )
+    )
+
+  proc pathKey(path: string): Option[FileKey] =
+    let handle = openFollowed(path)
+    if handle == INVALID_HANDLE_VALUE:
+      return none(FileKey)
+    result = handleKey(handle)
+    discard closeHandle(handle)
 
   proc openEntries(
-      root: RootDirHandle, relDir, dir: string, diagnostics: var seq[string]
+      root: RootDirHandle,
+      relDir, dir: string,
+      diagnostics: var seq[string],
+      follow: bool,
   ): OpenedDir =
     ## Checks a directory below the root again, so a link swapped in for it
-    ## since the parent was listed is refused before it is read.
-    result.ok = relDir.len == 0 or enterable(dir, diagnostics)
+    ## since the parent was listed is refused before it is read. With
+    ## `follow` links are walked through, so there is nothing to check; the
+    ## directory's key is read instead, to find loops.
+    result.follow = follow
+    result.ok = follow or relDir.len == 0 or enterable(dir, diagnostics)
+    if follow:
+      let handle = openFollowed(dir)
+      if handle != INVALID_HANDLE_VALUE:
+        result.key = handleKey(handle)
+        discard closeHandle(handle)
+
+  proc linkEntry(dir, name: string, hidden: bool, entry: var Entry): bool =
+    ## Resolves a link the listing found by opening it without
+    ## FILE_FLAG_OPEN_REPARSE_POINT, so its kind is the target's. Returns
+    ## false for a target that is a special file, as the POSIX walk leaves
+    ## one out; a link Win32 cannot follow (a dangling one, a WSL symlink) is
+    ## `ekBroken`.
+    entry = Entry(name: name, hidden: hidden, link: true)
+    template broken(code: OSErrorCode) =
+      entry.kind = ekBroken
+      entry.problem = osErrorMsg(code).strip(leading = false)
+      return true
+
+    let handle = openFollowed(dir / name)
+    if handle == INVALID_HANDLE_VALUE:
+      broken(OSErrorCode(getLastError()))
+    defer:
+      discard closeHandle(handle)
+    var info: FileAttributeTagInfo
+    if getFileInformationByHandleEx(
+      handle, fileAttributeTagInfo, addr info, int32(sizeof(info))
+    ) == 0:
+      broken(OSErrorCode(getLastError()))
+    if isSpecial(info.fileAttributes, info.reparseTag):
+      return false
+    if (info.fileAttributes and FILE_ATTRIBUTE_DIRECTORY) == 0:
+      entry.kind = ekFile
+      return true
+    let key = handleKey(handle)
+    if key.isNone:
+      broken(OSErrorCode(getLastError()))
+    entry.kind = ekDirectory
+    entry.target = key.get
+    true
 
   proc valid(opened: OpenedDir): bool =
     opened.ok
@@ -327,7 +439,8 @@ when defined(windows):
   ): seq[Entry] =
     ## Reads one directory through FindFirstFileW so that the hidden
     ## attribute and the reparse tag are available. Name-surrogate reparse
-    ## points are skipped and not descended into, and so are AF_UNIX sockets
+    ## points are skipped and not descended into unless the walk follows
+    ## links, when they take their target's type, and so are AF_UNIX sockets
     ## and WSL's FIFOs and devices, as the POSIX walk skips special files;
     ## other reparse points take the type their attributes give, as rg does.
     ## Every name is noted in `found`, and a listing that fails notes all.
@@ -353,13 +466,17 @@ when defined(windows):
       if name != "." and name != "..":
         noteDirMarker(name, found)
         let attributes = data.dwFileAttributes
-        if not isLink(attributes, data.dwReserved0) and
-            not isSpecial(attributes, data.dwReserved0):
+        let hidden = (attributes and FILE_ATTRIBUTE_HIDDEN) != 0
+        if isLink(attributes, data.dwReserved0):
+          var entry: Entry
+          if opened.follow and linkEntry(dir, name, hidden, entry):
+            result.add entry
+        elif not isSpecial(attributes, data.dwReserved0):
           result.add Entry(
             name: name,
             kind:
               if (attributes and FILE_ATTRIBUTE_DIRECTORY) != 0: ekDirectory else: ekFile,
-            hidden: (attributes and FILE_ATTRIBUTE_HIDDEN) != 0,
+            hidden: hidden,
           )
       if findNext(handle, data) == 0:
         let error = getLastError()
@@ -415,27 +532,111 @@ else:
       discard close(root)
 
   proc openSubDir(
-      root: RootDirHandle, relDir, dir: string, diagnostics: var seq[string]
+      root: RootDirHandle,
+      relDir, dir: string,
+      diagnostics: var seq[string],
+      follow: bool,
   ): cint =
     ## Opens `relDir` below `root` and returns the descriptor. A symlink
-    ## swapped in for any component is refused instead of followed.
+    ## swapped in for any component is refused instead of followed, unless
+    ## the walk follows links.
     if relDir.len > 0 and relDir[0] == DirSep:
       diagnostics.add "unable to read '" & dir & "': not a path below the root"
       return -1
-    let error = openBeneath(root, relDir, O_RDONLY or O_DIRECTORY or O_CLOEXEC, result)
+    let flags = O_RDONLY or O_DIRECTORY or O_CLOEXEC
+    let error =
+      if follow:
+        openFollowing(root, relDir, flags, result)
+      else:
+        openBeneath(root, relDir, flags, result)
     if error.int32 != 0:
       diagnostics.add "unable to read '" & dir & "': " & osErrorMsg(error)
       return -1
 
+  proc statKey(info: Stat): FileKey =
+    (device: DeviceId(info.st_dev), file: FileId(info.st_ino))
+
+  proc fdKey(fd: cint): Option[FileKey] =
+    var info: Stat
+    while fstat(fd, info) != 0:
+      if not isInterrupted(osLastError()):
+        return none(FileKey)
+    some(statKey(info))
+
+  proc pathKey(path: string): Option[FileKey] =
+    var info: Stat
+    while stat(path.cstring, info) != 0:
+      if not isInterrupted(osLastError()):
+        return none(FileKey)
+    some(statKey(info))
+
+  proc physicalDir(fd: cint, unresolved: string, key: Option[FileKey]): Option[string] =
+    ## The path with no link in it of the directory open at `fd`, reached
+    ## through the link `unresolved` ends in, or none when it cannot be told.
+    ## Linux and macOS ask the descriptor, so a link changed since does not
+    ## matter; elsewhere the link is resolved again and must still lead to
+    ## the directory with `key`.
+    when defined(linux):
+      try:
+        let path = expandSymlink("/proc/self/fd/" & $fd)
+        if path.isAbsolute and not path.endsWith(" (deleted)"):
+          return some(path)
+      except OSError:
+        discard
+    elif defined(macosx):
+      const getPath = cint(50) # F_GETPATH
+      var buffer: array[1024, char] # MAXPATHLEN
+      if fcntl(fd, getPath, addr buffer[0]) != -1:
+        return some($cast[cstring](addr buffer[0]))
+    if key.isNone:
+      return none(string)
+    try:
+      let path = expandFilename(unresolved)
+      var info: Stat
+      if stat(path.cstring, info) == 0 and statKey(info) == key.get:
+        return some(path)
+    except OSError:
+      discard
+    none(string)
+
+  proc resolveLink(dirFd: cint, name: string, entry: var Entry): bool =
+    ## Resolves a link the listing found, through every link on the way.
+    ## Returns false for a target that is not a plain file or directory; one
+    ## that cannot be resolved is `ekBroken`.
+    entry.link = true
+    var info: Stat
+    while true:
+      if statAt(dirFd, name.cstring, info, 0) == 0:
+        break
+      let error = osLastError()
+      if isInterrupted(error):
+        continue
+      entry.kind = ekBroken
+      entry.problem = osErrorMsg(error)
+      return true
+    if S_ISDIR(info.st_mode):
+      entry.kind = ekDirectory
+      entry.target = statKey(info)
+      true
+    elif S_ISREG(info.st_mode):
+      entry.kind = ekFile
+      true
+    else:
+      false
+
   proc entryKind(
-      dirFd: cint, dir, name: string, diagnostics: var seq[string], kind: var EntryKind
+      dirFd: cint,
+      dir, name: string,
+      diagnostics: var seq[string],
+      follow: bool,
+      entry: var Entry,
   ): bool =
     ## Asks fstatat for the type of an entry the listing did not type. Returns
-    ## false for anything that is not a plain file or directory, and for
-    ## entries fstatat cannot read. A failed fstatat is reported once per
-    ## entry, even when the whole directory fails the same way or the entry
-    ## vanished after readdir: rg reports `file_type()` errors per entry as
-    ## well.
+    ## false for anything that is not a plain file or directory, a link that
+    ## is not followed among them, and for entries fstatat cannot read. A
+    ## failed fstatat is reported once per entry, even when the whole
+    ## directory fails the same way or the entry vanished after readdir: rg
+    ## reports `file_type()` errors per entry as well.
     let path = dir / name
     var info: Stat
     while true:
@@ -447,11 +648,13 @@ else:
       diagnostics.add "unable to read '" & path & "': " & osErrorMsg(error)
       return false
     if S_ISDIR(info.st_mode):
-      kind = ekDirectory
+      entry.kind = ekDirectory
       true
     elif S_ISREG(info.st_mode):
-      kind = ekFile
+      entry.kind = ekFile
       true
+    elif follow and S_ISLNK(info.st_mode):
+      resolveLink(dirFd, name, entry)
     else:
       false
 
@@ -460,25 +663,28 @@ else:
       dir, name: string,
       dType: int,
       diagnostics: var seq[string],
-      kind: var EntryKind,
+      follow: bool,
+      entry: var Entry,
   ): bool =
     ## Takes the kind of an entry from its `d_type`, asking fstatat only when
-    ## the file system did not say. Returns false for anything that is not a
-    ## plain file or directory.
+    ## the file system did not say or, with `follow`, for a link. Returns
+    ## false for anything that is not a plain file or directory.
     var useLstat = false
     when defined(shirabeTestHooks):
       useLstat = forceLstatTypes
     if useLstat:
-      return entryKind(dirFd, dir, name, diagnostics, kind)
+      return entryKind(dirFd, dir, name, diagnostics, follow, entry)
     case dType
     of DT_DIR:
-      kind = ekDirectory
+      entry.kind = ekDirectory
       true
     of DT_REG:
-      kind = ekFile
+      entry.kind = ekFile
       true
+    of DT_LNK:
+      follow and resolveLink(dirFd, name, entry)
     of DT_UNKNOWN:
-      entryKind(dirFd, dir, name, diagnostics, kind)
+      entryKind(dirFd, dir, name, diagnostics, follow, entry)
     else:
       false
 
@@ -515,12 +721,21 @@ when defined(posix) and defined(linux):
     buffer: seq[byte]
     pos, len: int ## The unread records are `buffer[pos ..< len]`.
     ended: bool
+    follow: bool ## Resolve links instead of skipping them
+    key: Option[FileKey] ## With `follow`, the directory's key, when it was read
 
   proc openEntries(
-      root: RootDirHandle, relDir, dir: string, diagnostics: var seq[string]
+      root: RootDirHandle,
+      relDir, dir: string,
+      diagnostics: var seq[string],
+      follow: bool,
   ): OpenedDir =
-    ## Opens the directory without following a link in its last component.
-    result.fd = openSubDir(root, relDir, dir, diagnostics)
+    ## Opens the directory without following a link in its last component,
+    ## unless the walk follows links.
+    result.follow = follow
+    result.fd = openSubDir(root, relDir, dir, diagnostics, follow)
+    if follow and result.fd >= 0:
+      result.key = fdKey(result.fd)
 
   proc valid(opened: OpenedDir): bool =
     opened.fd >= 0
@@ -538,9 +753,10 @@ when defined(posix) and defined(linux):
   ): Entry =
     ## Reads one opened directory. Only the entry type is inspected, and a stat
     ## is done only when the file system does not report it. Anything that is
-    ## not a plain file or directory is skipped: symlinks, FIFOs, sockets and
-    ## devices. Every name is noted in `found` first, and a listing that fails
-    ## notes all. Leaving the loop early leaves the rest for the next one.
+    ## not a plain file or directory is skipped: symlinks, unless the walk
+    ## follows them, FIFOs, sockets and devices. Every name is noted in
+    ## `found` first, and a listing that fails notes all. Leaving the loop
+    ## early leaves the rest for the next one.
     if opened.fd >= 0 and opened.buffer.len == 0:
       # getdents64 fails with EINVAL when the next record does not fit.
       let bytes = max(direntBufferBytes, direntMaxRecord)
@@ -582,22 +798,33 @@ when defined(posix) and defined(linux):
       if name == "." or name == "..":
         continue
       noteDirMarker(name, found)
-      var kind: EntryKind
-      if typedEntry(opened.fd, dir, name, int(record[direntType]), diagnostics, kind):
-        yield Entry(name: name, kind: kind)
+      var entry = Entry(name: name)
+      if typedEntry(
+        opened.fd, dir, name, int(record[direntType]), diagnostics, opened.follow, entry
+      ):
+        yield entry
 
 elif defined(posix):
   type OpenedDir = object
     handle: ptr DIR
     fd: cint
+    follow: bool ## Resolve links instead of skipping them
+    key: Option[FileKey] ## With `follow`, the directory's key, when it was read
 
   proc openEntries(
-      root: RootDirHandle, relDir, dir: string, diagnostics: var seq[string]
+      root: RootDirHandle,
+      relDir, dir: string,
+      diagnostics: var seq[string],
+      follow: bool,
   ): OpenedDir =
-    ## Opens the directory without following a link in its last component.
-    result.fd = openSubDir(root, relDir, dir, diagnostics)
+    ## Opens the directory without following a link in its last component,
+    ## unless the walk follows links.
+    result.follow = follow
+    result.fd = openSubDir(root, relDir, dir, diagnostics, follow)
     if result.fd < 0:
       return
+    if follow:
+      result.key = fdKey(result.fd)
     result.handle = fdOpenDir(result.fd)
     if result.handle == nil:
       diagnostics.add "unable to read '" & dir & "': " & osErrorMsg(osLastError())
@@ -623,9 +850,9 @@ elif defined(posix):
     ## is done only when the file system does not report it, or when the
     ## platform's dirent has no `d_type` at all (Solaris, illumos, Haiku).
     ## Anything that is not a plain file or directory is skipped: symlinks,
-    ## FIFOs, sockets, devices, and whiteouts. Every name is noted in `found`
-    ## first, and a listing that fails notes all. Leaving the loop early
-    ## leaves the rest for the next one.
+    ## unless the walk follows them, FIFOs, sockets, devices, and whiteouts.
+    ## Every name is noted in `found` first, and a listing that fails notes
+    ## all. Leaving the loop early leaves the rest for the next one.
     if opened.handle != nil:
       while true:
         errno = 0
@@ -644,15 +871,17 @@ elif defined(posix):
         if name == "." or name == "..":
           continue
         noteDirMarker(name, found)
-        var kind: EntryKind
+        var entry = Entry(name: name)
         when compiles(dirent.d_type):
           # d_type is int8 on most targets but uint8 on some (DragonFly), so
           # it is widened before being compared with std/posix's int DT_*.
-          if typedEntry(opened.fd, dir, name, int(dirent.d_type), diagnostics, kind):
-            yield Entry(name: name, kind: kind)
+          if typedEntry(
+            opened.fd, dir, name, int(dirent.d_type), diagnostics, opened.follow, entry
+          ):
+            yield entry
         else:
-          if entryKind(opened.fd, dir, name, diagnostics, kind):
-            yield Entry(name: name, kind: kind)
+          if entryKind(opened.fd, dir, name, diagnostics, opened.follow, entry):
+            yield entry
 
 proc compareEntries(a, b: Entry): int =
   cmp(a.name, b.name)
@@ -752,6 +981,120 @@ proc skipEntry(
   if undecided:
     reportUndecided(reported, root / relPath, false, diagnostics, warn)
 
+proc rootPathOf(root, relPath: string): string =
+  ## `relPath` below `root`, or `root` itself for the root.
+  if relPath.len == 0:
+    root
+  else:
+    root / relPath
+
+proc readRootOf(stack: IgnoreStack, root: string): string =
+  ## Where the ignore stack reads the root's files, which a walk that follows
+  ## links reads below. A stack that reads nothing may not know it.
+  result = stack.readRoot
+  if result.len == 0:
+    result = root
+
+proc leadingPath(relDir: string, count: int): string =
+  ## The first `count` components of `relDir`: the directory `count` levels
+  ## below the root on its way.
+  if count == 0:
+    return ""
+  var seen = 0
+  for i, c in relDir:
+    if c == DirSep:
+      inc seen
+      if seen == count:
+        return relDir[0 ..< i]
+  relDir
+
+proc rootAncestors(root: string): seq[Ancestor] =
+  ## The directories above the root, nearest first, by the path with no link
+  ## in it, as rg names them. One that cannot be read is left out.
+  var path: string
+  try:
+    path = expandFilename(root)
+  except OSError:
+    return
+  while true:
+    let parent = parentDir(path)
+    if parent.len == 0 or parent == path:
+      break
+    path = parent
+    let key = pathKey(path)
+    if key.isSome:
+      result.add (key: key.get, path: path)
+
+proc reportLoop(
+    root, relPath: string,
+    keys: openArray[FileKey],
+    ancestors: openArray[Ancestor],
+    target: FileKey,
+    diagnostics: var seq[string],
+): bool =
+  ## Reports the directory at `relPath` as a loop when `target`, its key, is
+  ## among `keys`, those of the directories on its way from the root down,
+  ## or among the `ancestors` of the root, as rg reports one.
+  for level in countdown(keys.high, 0):
+    if keys[level] == target:
+      diagnostics.add "File system loop found: " & root / relPath &
+        " points to an ancestor " & rootPathOf(root, leadingPath(relPath, level))
+      return true
+  for ancestor in ancestors:
+    if ancestor.key == target:
+      diagnostics.add "File system loop found: " & root / relPath &
+        " points to an ancestor " & ancestor.path
+      return true
+  false
+
+proc enclosesLink(
+    root, relPath: string,
+    entry: Entry,
+    keys: openArray[FileKey],
+    ancestors: openArray[Ancestor],
+    diagnostics: var seq[string],
+): bool =
+  ## Reports a followed link to a directory the walk is already inside, so it
+  ## is not entered, with `keys` and `ancestors` as in `reportLoop`. Comes
+  ## before the ignore files and the hidden flag, as in rg.
+  entry.link and entry.kind == ekDirectory and
+    reportLoop(root, relPath, keys, ancestors, entry.target, diagnostics)
+
+proc followInto(
+    opened: OpenedDir,
+    root, relDir, absDir: string,
+    above: openArray[FileKey],
+    ancestors: openArray[Ancestor],
+    unresolved: string,
+    link: bool,
+    resolve: bool,
+    diagnostics: var seq[string],
+    dir: var string,
+): bool =
+  ## For a walk that follows links, checks a directory just opened against
+  ## those above it, as a link checked when its parent was listed may have
+  ## changed since. Returns false for a loop, reported. Sets `dir` to where
+  ## to read the directory's ignore files: for a link with `resolve`, a path
+  ## with no link in it, or `absDir` when that cannot be told; otherwise
+  ## `unresolved`.
+  if opened.key.isSome and
+      reportLoop(root, relDir, above, ancestors, opened.key.get, diagnostics):
+    return false
+  when defined(windows):
+    # The listing goes by path as well, so the ignore files read by path
+    # below the root as before.
+    dir = ""
+  else:
+    if not link or not resolve:
+      dir = unresolved
+      return true
+    let resolved = physicalDir(opened.fd, unresolved, opened.key)
+    dir = if resolved.isSome: resolved.get else: absDir
+  true
+
+proc reportBroken(root, relPath: string, entry: Entry, diagnostics: var seq[string]) =
+  diagnostics.add "unable to read '" & root / relPath & "': " & entry.problem
+
 proc visitFile(
     stack: var IgnoreStack,
     opts: WalkOptions,
@@ -778,6 +1121,9 @@ proc visitFile(
     warn,
   ):
     return wsDone
+  if entry.kind == ekBroken:
+    reportBroken(root, relPath, entry, diagnostics)
+    return wsDone
   if visitBatch != nil:
     batch.add relPath
     return wsDone
@@ -790,6 +1136,7 @@ type DirFrame = object
   ## walk keeps these on a heap stack rather than the call stack, so a deep
   ## tree cannot overflow a worker's stack.
   absDir, relDir: string
+  dir: string ## Following links: where to read the ignore files of subdirectories
   pending: seq[Entry]
     ## Sorted: every entry left to process. Unsorted: the subdirectories.
   next: int
@@ -808,20 +1155,32 @@ proc enterDirectory(
     root: RootDirHandle,
     rootPath, absDir, relDir: string,
     frames: var seq[DirFrame],
+    keys: var seq[FileKey],
+    ancestors: openArray[Ancestor],
+    unresolved: string,
+    link: bool,
 ): WalkStatus {.gcsafe.} =
   ## Opens a directory, pushes its ignore files and adds its frame to
-  ## `frames`. An unsorted walk visits the files right away, so only the
-  ## subdirectories are left in the frame. A directory that cannot be opened
-  ## adds no frame.
+  ## `frames` and its key to `keys`. An unsorted walk visits the files right
+  ## away, so only the subdirectories are left in the frame. A directory that
+  ## cannot be opened adds no frame. Following links, `unresolved` is where
+  ## to read its ignore files, unless `link` says it ends in a link.
   if stop != nil and stop[].load():
     return wsStopped
   # Open before reading the ignore files, so a directory refused as a link
   # has nothing read through it.
-  var opened = openEntries(root, relDir, absDir, diagnostics)
+  var opened = openEntries(root, relDir, absDir, diagnostics, opts.followLinks)
   if not valid(opened):
     return wsDone
   defer:
     closeEntries(opened)
+  var dir = ""
+  if opts.followLinks and
+      not followInto(
+        opened, rootPath, relDir, absDir, keys, ancestors, unresolved, link,
+        stack.readsDirFiles, diagnostics, dir,
+      ):
+    return wsDone
   # The ignore files are read once the listing shows which there are, so
   # most directories need no lookup for them.
   var found: set[DirMarker]
@@ -836,9 +1195,15 @@ proc enterDirectory(
     closeEntries(opened)
   if relDir.len > 0:
     stack.pushDir(
-      relDir, diagnostics, warn = warn, present = (if whole: found else: allDirMarkers)
+      relDir,
+      diagnostics,
+      warn = warn,
+      present = (if whole: found else: allDirMarkers),
+      dir = dir,
     )
-  frames.add DirFrame(absDir: absDir, relDir: relDir)
+  frames.add DirFrame(absDir: absDir, relDir: relDir, dir: dir)
+  if opts.followLinks:
+    keys.add opened.key.get(default(FileKey))
   let top = frames.high
   if opts.sorted:
     entries.sort(compareEntries)
@@ -885,9 +1250,12 @@ proc walkDirectory(
     report: WalkReport,
     root: RootDirHandle,
     absDir, relDir: string,
+    ancestors: openArray[Ancestor],
 ): WalkStatus {.gcsafe.} =
   ## Walks `absDir` depth-first with an explicit stack of directories.
+  ## Following links, `ancestors` are the directories above it.
   var frames: seq[DirFrame]
+  var keys: seq[FileKey] ## Following links: the key of each frame's directory
   var reported: Atomic[bool]
   let rootPath = absDir
 
@@ -900,6 +1268,8 @@ proc walkDirectory(
   template leave() =
     let entered = frames[^1].relDir.len > 0
     frames.setLen(frames.len - 1)
+    if opts.followLinks:
+      keys.setLen(frames.len)
     if entered:
       stack.popDir()
       reportGathered()
@@ -919,6 +1289,10 @@ proc walkDirectory(
     absDir,
     relDir,
     frames,
+    keys,
+    ancestors,
+    readRootOf(stack, rootPath),
+    false,
   )
   while result == wsDone and frames.len > 0:
     let top = frames.high
@@ -936,6 +1310,9 @@ proc walkDirectory(
       if result != wsDone:
         break
       let relPath = entryPath(frames[top].relDir, entry)
+      if enclosesLink(rootPath, relPath, entry, keys, ancestors, diagnostics):
+        reportGathered()
+        continue
       if skipEntry(
         addr stack,
         overrides,
@@ -963,6 +1340,10 @@ proc walkDirectory(
         frames[top].absDir / entry.name,
         relPath,
         frames,
+        keys,
+        ancestors,
+        (if opts.followLinks: frames[top].dir / entry.name else: ""),
+        entry.link,
       )
       if frames.len == top + 1:
         # Not entered: unreadable, refused or stopped.
@@ -1036,9 +1417,14 @@ proc walkParsed*(
   defer:
     closeRootDir(rootDir)
     rootDir = noRootDirHandle
+  let ancestors =
+    if opts.followLinks:
+      rootAncestors(root)
+    else:
+      @[]
   walkDirectory(
     stack, opts, overrides, visit, visitBatch, stop, diagnostics, warn, report, rootDir,
-    root, "",
+    root, "", ancestors,
   )
 
 proc walkFilesWithRoot*(
@@ -1226,6 +1612,7 @@ proc destroyWalkTeam*(team: var WalkTeam) {.raises: [].} =
   deallocShared(s.slotTaken)
   freeIgnoreArena(s.arena)
   s.root = ""
+  s.ancestors = @[]
   s.opts = default(WalkOptions)
   s.overrides = default(Overrides)
   s.setup = nil
@@ -1582,13 +1969,26 @@ proc processWalkTask(
       s.root
     else:
       s.root / task.relDir
-  var opened = openEntries(s.rootDir, task.relDir, absDir, diagnostics)
+  var opened =
+    openEntries(s.rootDir, task.relDir, absDir, diagnostics, s.opts.followLinks)
   if not valid(opened):
     if diagnostics.len > 0 and report != nil:
       report()
     return true
   defer:
     closeEntries(opened)
+  var dir = ""
+  var keys: seq[FileKey] ## Following links: those of this directory and above
+  if s.opts.followLinks:
+    if not followInto(
+      opened, s.root, task.relDir, absDir, task.trail.above, s.ancestors,
+      task.trail.dir, task.trail.link, stack.readsDirFiles, diagnostics, dir,
+    ):
+      if report != nil:
+        report()
+      return true
+    keys = task.trail.above
+    keys.add opened.key.get(default(FileKey))
   # As in `enterDirectory`, the listing shows which ignore files to read.
   var found: set[DirMarker]
   var entries: seq[Entry]
@@ -1600,6 +2000,7 @@ proc processWalkTask(
       skipEmpty = true,
       warn = warn,
       present = (if whole: found else: allDirMarkers),
+      dir = dir,
     )
     if halting(s):
       return false
@@ -1618,6 +2019,8 @@ proc processWalkTask(
     let hidden = not s.opts.hidden and (e.hidden or hiddenName(e.name))
     case e.kind
     of ekDirectory:
+      if enclosesLink(s.root, relPath, e, keys, s.ancestors, diagnostics):
+        continue
       if skipEntry(
         addr stack,
         s.overrides,
@@ -1630,8 +2033,15 @@ proc processWalkTask(
         warn,
       ):
         continue
-      children.add WalkTask(relDir: relPath, stack: stack)
-    of ekFile:
+      if s.opts.followLinks:
+        children.add WalkTask(
+          relDir: relPath,
+          stack: stack,
+          trail: FollowTrail(dir: dir / e.name, link: e.link, above: keys),
+        )
+      else:
+        children.add WalkTask(relDir: relPath, stack: stack)
+    of ekFile, ekBroken:
       if skipEntry(
         addr stack,
         s.overrides,
@@ -1643,6 +2053,9 @@ proc processWalkTask(
         diagnostics,
         warn,
       ):
+        continue
+      if e.kind == ekBroken:
+        reportBroken(s.root, relPath, e, diagnostics)
         continue
       if s.queueFiles:
         files.add relPath
@@ -1728,8 +2141,14 @@ proc startWalk(
     if stopped(s):
       return
     let rootDir = openRootDir(s.root, diagnostics)
+    let ancestors =
+      if s.opts.followLinks and rootDir != noRootDirHandle:
+        rootAncestors(s.root)
+      else:
+        @[]
     withLock s.lock:
       s.rootDir = rootDir
+      s.ancestors = ancestors
     if diagnostics.len > 0 and report != nil:
       report()
     withLock s.lock:
@@ -1740,7 +2159,10 @@ proc startWalk(
         s.state = wtsStarted
       else:
         withLock s.slots[slot].lock:
-          s.slots[slot].dirs.addLast WalkTask(relDir: "", stack: move(stack))
+          let trail = FollowTrail(dir: readRootOf(stack, s.root))
+          s.slots[slot].dirs.addLast WalkTask(
+            relDir: "", stack: move(stack), trail: trail
+          )
           noteLengths(s.slots[slot])
           discard s.counts.fetchAdd(1)
         s.state = wtsStarted
