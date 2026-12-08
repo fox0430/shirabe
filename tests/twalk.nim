@@ -945,7 +945,8 @@ suite "walk enumeration":
       let team = runTeamWalk(fixture.root, opts)
       checkPaths(team.paths, [nativePath("d/keep.txt")])
       check team.diagnostics.sorted == walked.diagnostics.sorted
-      if hasRg():
+      # rg before 16.0 also reports ignored broken links (ripgrep #2552).
+      if hasRg() and rgAtLeast(16, 0):
         let res = isolated.rg(fixture.root, ["--no-config", "--files", "--follow"])
         check res.errorOutput.count("File system loop found") == 2
         check res.errorOutput.count("shown-broken") == 1
@@ -985,7 +986,8 @@ suite "walk enumeration":
       let team = runTeamWalk(root, opts)
       checkPaths(team.paths, ["f.txt"])
       check team.diagnostics == expected
-      if hasRg():
+      # rg misses loops above the root before 16.0 (ripgrep #3534).
+      if hasRg() and rgAtLeast(16, 0):
         let res = isolated.rg(root, ["--no-config", "--files", "--follow"])
         check res.errorOutput.strip().endsWith(
           DirSep & "up points to an ancestor " & expandFilename(fixture.root)
