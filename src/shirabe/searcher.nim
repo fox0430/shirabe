@@ -635,6 +635,7 @@ proc searchBuffer(
     flushAt, flushBytes: int,
     nextLine: var int,
     streamBase: int,
+    lastChunk: bool,
 ): BufferOutcome =
   ## Searches the complete lines in `bytes[0 ..< searchLen]` and appends one
   ## hit per matching line. `maxHits` is the number of hits to add for the
@@ -642,9 +643,9 @@ proc searchBuffer(
   ## `boCut` and is not added. `flush` is called once a positive `flushAt`
   ## of hits or a positive `flushBytes` of their text has gathered, whichever
   ## comes first. `nextLine` is the number of the line that follows the last
-  ## newline, for the carried tail; once `maxHits` hits are in, and under
-  ## `countLines`, it stops counting and no longer holds a line number, so it
-  ## must not be read.
+  ## newline, for the carried tail. It stops counting, no longer holds a line
+  ## number and must not be read when any one of these holds: `maxHits` hits
+  ## are in, `countLines` is set, or this is the `lastChunk` of the file.
   var pos = 0
   var line = firstLine
   while pos < searchLen:
@@ -656,9 +657,11 @@ proc searchBuffer(
       return boLimit
     let full = maxHits > 0 and searcher.hitsProduced >= maxHits
     if found.isNone:
-      # Past the limit a match only cuts the file and adds no hit, and a
-      # count reads no line number, so the line numbers are not needed.
-      if not full and not searcher.countLines:
+      # Past the limit a match only cuts the file and adds no hit, a count
+      # reads no line number, and no chunk follows the last one, so the line
+      # numbers are not needed. Most files fit in one chunk, so most of the
+      # counting would go to lines past a file's last hit.
+      if not full and not searcher.countLines and not lastChunk:
         line += countNewlines(bytes, pos, searchLen)
       break
     if full:
@@ -1057,7 +1060,7 @@ proc searchOpened(
     if searchLen > 0:
       case searchBuffer(
         searcher, bytes, searchLen, path, lineBase, hits, diagnostics, maxHits, flush,
-        flushAt, flushBytes, nextLine, chunkStart,
+        flushAt, flushBytes, nextLine, chunkStart, atEof,
       )
       of boCut:
         return ssCut
