@@ -989,9 +989,11 @@ suite "walk enumeration":
       # rg misses loops above the root before 16.0 (ripgrep #3534).
       if hasRg() and rgAtLeast(16, 0):
         let res = isolated.rg(root, ["--no-config", "--files", "--follow"])
-        check res.errorOutput.strip().endsWith(
-          DirSep & "up points to an ancestor " & expandFilename(fixture.root)
-        )
+        let line = res.errorOutput.strip()
+        check DirSep & "up points to an ancestor " in line
+        # rg names the ancestor by its canonical path, which on Windows has a
+        # `\\?\` prefix and long names where the temp path has 8.3 ones.
+        check line.endsWith(DirSep & fixture.root.lastPathPart)
 
   when defined(posix):
     test "a directory replaced by a symlink after its parent is listed is refused":
