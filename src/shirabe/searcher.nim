@@ -81,6 +81,12 @@ when defined(shirabeTestHooks):
     ## O_NONBLOCK on reads.
   var testNonblockDev* = 0
     ## Test hook: when not 0, taken as the device of every file opened.
+  var testFileReads* = 0 ## Test hook: how many reads of a file were made.
+  var testEmptyReads* = 0
+    ## Test hook: how many reads of a file were made and returned nothing.
+  var testSizeShift* = 0
+    ## Test hook: added to a file's size when its file system is trusted
+    ## with it, to stand for a file that grew or shrank after it was opened.
 
 when not defined(windows):
   type NonblockCache = object
@@ -209,6 +215,13 @@ type
       ## A character decoded for a read with less than four bytes of room,
       ## and not handed on whole yet
     tinyPos: int
+    left: int
+      ## The bytes of a file still to read before its size at open, or -1
+      ## when its size is not trusted. At 0 a read is taken to return
+      ## nothing without being made, which saves a call per file. A file
+      ## that grew after the open is read to its end only when a read
+      ## returns more than `left`; one that grew once it was read to its
+      ## size ends there, as if it had been read a moment sooner.
 
   BufferOutcome = enum
     boFinished
@@ -361,7 +374,11 @@ when not defined(windows):
         inc testRefusedReads
         errno = EAGAIN
         return -1
-    int(posix.read(fd, dest, count))
+    result = int(posix.read(fd, dest, count))
+    when defined(shirabeTestHooks):
+      inc testFileReads
+      if result == 0:
+        inc testEmptyReads
 
 proc readChunk(
     source: var ChunkReader, dest: pointer, size: int, atEof: var bool
@@ -381,10 +398,20 @@ proc readChunk(
       # a buffer per file.
       var cleared = false
       while result < size:
+        if source.left == 0:
+          break
         let n =
           readFd(source.fd, cast[pointer](cast[int](dest) + result), size - result)
         if n > 0:
           result += n
+          if source.left > 0:
+            # A file that grew past its size is read to its end as a stream
+            # of unknown size would be.
+            source.left =
+              if n <= source.left:
+                source.left - n
+              else:
+                -1
         elif n == 0:
           break
         elif errno == EINTR:
@@ -909,7 +936,8 @@ else:
     ## system, which reads a regular file the same with O_NONBLOCK set.
     ## Others may hand the flag on, as FUSE does to its server, so they are
     ## not trusted with it. Returns false when the file system gave no
-    ## answer.
+    ## answer. A file system named here must also report a regular file's
+    ## size as reads find it: `finishOpen` ends a file's reads there.
     when defined(linux) or defined(macosx):
       var info: StatFs
       while fstatfs(fd, info) != 0:
@@ -957,9 +985,13 @@ else:
       cache.known = true
     cache.ignored
 
-  proc finishOpen(cache: var NonblockCache, fd: cint, message: var string): bool =
+  proc finishOpen(
+      cache: var NonblockCache, fd: cint, message: var string, size: var int
+  ): bool =
     ## Checks that the opened handle is a regular file. Closes `fd` on
-    ## failure.
+    ## failure. `size` is set to the file's size when its file system is
+    ## known to report it as reads find it, and to -1 otherwise: a /proc
+    ## file is 0 bytes long by fstat and still reads.
     var info: Stat
     while true:
       if fstat(fd, info) == 0:
@@ -977,7 +1009,19 @@ else:
     # regular file's reads, which saves a call per file; `readChunk` still
     # clears it if a read is refused for it. Elsewhere it is cleared now: a
     # file system that honors it might end a read short instead of refusing.
-    if not cache.nonblockIgnored(fd, info.st_dev):
+    # The same local file systems report a regular file's size as reads
+    # find it, so the read that would return nothing at the end is skipped.
+    if cache.nonblockIgnored(fd, info.st_dev):
+      # A size past `int`, on a 32-bit build, is not taken.
+      size =
+        if info.st_size <= Off(high(int)):
+          int(info.st_size)
+        else:
+          -1
+      when defined(shirabeTestHooks):
+        size = max(0, size + testSizeShift)
+    else:
+      size = -1
       discard clearNonblock(fd)
     true
 
@@ -987,6 +1031,7 @@ else:
       follow: bool,
       fd: var cint,
       message: var string,
+      size: var int,
   ): bool =
     ## Opens the regular file to search. Without `follow`, a path whose last
     ## component is a symlink is refused.
@@ -1004,7 +1049,7 @@ else:
       if error != OSErrorCode(EINTR):
         message = osErrorMsg(error)
         return false
-    cache.finishOpen(fd, message)
+    cache.finishOpen(fd, message, size)
 
   proc openSearchDirBelow*(
       rootDir: RootDirHandle, relDir: string, message: var string, follow = false
@@ -1048,6 +1093,7 @@ else:
       follow: bool,
       fd: var cint,
       message: var string,
+      size: var int,
   ): bool =
     ## Opens one name below an already opened directory, refusing a link in
     ## the last component unless `follow`.
@@ -1068,7 +1114,7 @@ else:
       if error != OSErrorCode(EINTR):
         message = osErrorMsg(error)
         return false
-    cache.finishOpen(fd, message)
+    cache.finishOpen(fd, message, size)
 
   proc openSearchFileBelow(
       cache: var NonblockCache,
@@ -1077,6 +1123,7 @@ else:
       follow: bool,
       fd: var cint,
       message: var string,
+      size: var int,
   ): bool =
     ## Opens `relPath` below `rootDir`, refusing a link in every component
     ## unless `follow`.
@@ -1099,7 +1146,7 @@ else:
       return false
     defer:
       closeSearchDir(dir)
-    cache.openSearchFileAt(dir, name, follow, fd, message)
+    cache.openSearchFileAt(dir, name, follow, fd, message, size)
 
 proc reportLongLine(path: string, diagnostics: var seq[Diagnostic]) =
   diagnostics.add "line too long in '" & path &
@@ -1132,11 +1179,13 @@ proc searchOpened(
     flushAt, flushBytes: int,
     stream = false,
     bufferSize = 0,
+    knownSize = -1,
 ): SearchStatus =
   ## Reads and searches an open file in chunks, or a `stream` one read at a
   ## time. Windows reads a file through `file`; a stream, and every file on
   ## POSIX, is read through `fd`. A positive `bufferSize` reads a stream
-  ## through a buffer of that size.
+  ## through a buffer of that size. A file's `knownSize`, when not -1, ends
+  ## its reads there unless one finds it grew.
   ##
   ## A stream, and a file unless it is UTF-16, is read as rg fills its line
   ## buffer: each read asks for the room left in a buffer of `capacity`
@@ -1156,6 +1205,7 @@ proc searchOpened(
     first: true,
     stream: stream,
     bufferSize: bufferSize,
+    left: if stream: -1 else: knownSize,
   )
   # One buffer serves every chunk, so a capacity grown by a long line is not
   # allocated again for each later chunk. The searcher lends its buffers, so
@@ -1312,16 +1362,17 @@ proc searchFileBody(
   var file: File
   var fd = FileHandle(-1)
   var message: string
+  var size = -1
   let opened =
     when defined(posix):
       if dir != noRootDirHandle:
-        searcher.nonblock.openSearchFileAt(dir, name, followSymlinks, fd, message)
+        searcher.nonblock.openSearchFileAt(dir, name, followSymlinks, fd, message, size)
       elif rootDir != noRootDirHandle:
         searcher.nonblock.openSearchFileBelow(
-          rootDir, path, followSymlinks, fd, message
+          rootDir, path, followSymlinks, fd, message, size
         )
       else:
-        searcher.nonblock.openSearchFile(absPath, followSymlinks, fd, message)
+        searcher.nonblock.openSearchFile(absPath, followSymlinks, fd, message, size)
     else:
       # Windows keeps no directory handle: the open checks the reparse point
       # of the last component and a swapped parent is still followed.
@@ -1342,8 +1393,19 @@ proc searchFileBody(
       when defined(posix):
         discard posix.close(fd)
   searchOpened(
-    searcher, file, fd, path, hits, diagnostics, maxHits, stop, allowBinary, flush,
-    flushAt, flushBytes,
+    searcher,
+    file,
+    fd,
+    path,
+    hits,
+    diagnostics,
+    maxHits,
+    stop,
+    allowBinary,
+    flush,
+    flushAt,
+    flushBytes,
+    knownSize = size,
   )
 
 proc searchFile*(

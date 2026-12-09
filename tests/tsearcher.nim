@@ -1297,6 +1297,65 @@ suite "stop and errors":
     else:
       skip()
 
+  test "a file read to its size is not read again for its end":
+    when defined(posix) and defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("lines.txt", "hit 1\nmiss\nhit 3\n")
+      # With reads of 8, the first read (8 + 3) takes all of `one.txt`, and
+      # the fourth read of `two.txt` ends at its size: the next read is
+      # asked for at the size and must not be made.
+      discard fixture.file("one.txt", "hit 1\nmiss\n")
+      discard fixture.file("two.txt", "hit 1\nmiss\nhit 3\nmiss\nh")
+      discard fixture.file("empty.txt", "")
+      testNonblockIgnored = 1
+      defer:
+        testNonblockIgnored = 0
+      for (rel, chunkSize, lines) in [
+        ("lines.txt", 0, @[1, 3]),
+        ("lines.txt", 4, @[1, 3]),
+        ("one.txt", 8, @[1]),
+        ("two.txt", 4, @[1, 3]),
+        ("empty.txt", 0, newSeq[int]()),
+      ]:
+        testFileReads = 0
+        testEmptyReads = 0
+        let outcome = searchFixture(fixture, rel, "hit", chunkSize = chunkSize)
+        check outcome.status == ssDone
+        check outcome.diagnostics.len == 0
+        check outcome.hits.mapIt(it.line) == lines
+        check testEmptyReads == 0
+        if rel == "empty.txt":
+          check testFileReads == 0
+    else:
+      skip()
+
+  test "a file is read to its end when its size is not trusted or is off":
+    when defined(posix) and defined(shirabeTestHooks):
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("lines.txt", "hit 1\nmiss\nhit 3\n")
+      defer:
+        testNonblockIgnored = 0
+        testSizeShift = 0
+      # Not trusted, as for a /proc file whose size is 0; grown after the
+      # open, past the size a read asks beyond; shrunk below it.
+      for (ignored, shift) in [(-1, 0), (1, -3), (1, -16), (1, 5)]:
+        testNonblockIgnored = ignored
+        testSizeShift = shift
+        for chunkSize in [0, 4]:
+          testEmptyReads = 0
+          let outcome =
+            searchFixture(fixture, "lines.txt", "hit", chunkSize = chunkSize)
+          check outcome.status == ssDone
+          check outcome.diagnostics.len == 0
+          check outcome.hits.mapIt(it.line) == @[1, 3]
+          check testEmptyReads == 1
+    else:
+      skip()
+
   test "O_NONBLOCK is cleared at open on a file system not known to ignore it":
     when defined(posix) and defined(shirabeTestHooks):
       let fixture = newFixture()
