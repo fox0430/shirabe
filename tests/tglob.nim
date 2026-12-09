@@ -634,6 +634,154 @@ suite "ignore pattern matching":
           break
       check compiledRuns > 10_000
 
+    test "a compiled pattern's automaton matches and costs as its stepped states":
+      # Each pattern is matched against a few paths, so later matches move
+      # along what earlier ones found. Some rounds lower what a thread
+      # keeps, so the automata are dropped mid-match and the match goes on
+      # stepping its states.
+      var rng = initRand(20261209)
+      const pieces = [
+        "a", "b", "c", "/", "*", "**", "**/", "/**/", "?", "[ab]", "[!a]", "[a-c]",
+        "\\a", "**/**/", "[[:alpha:]]", "[b/]", "[d-z]", "[\x80-\xff]",
+      ]
+      const pathBytes = ['a', 'b', 'c', '/', 'x', 'd', 'z', '\xff']
+      dfaRuns = 0
+      try:
+        block rounds:
+          for round in 0 ..< 20_000:
+            let width = [0, 0, 60, 100, 190][rng.rand(4)]
+            var line = repeat(['?', 'x', '*'][rng.rand(2)], width)
+            for _ in 0 .. rng.rand(12):
+              line.add pieces[rng.rand(pieces.high)]
+            if rng.rand(3) == 0:
+              line = "/" & line
+            let parsed = parseIgnoreLine(line)
+            if parsed.isNone:
+              continue
+            var pattern = parsed.get
+            pattern.compile
+            dfaByteLimit = [0, 0, 300, 600, 3000][rng.rand(4)]
+            for _ in 0 .. 3:
+              var path = repeat('x', rng.rand(width))
+              for _ in 0 .. rng.rand(30):
+                path.add pathBytes[rng.rand(pathBytes.high)]
+              let isDir = rng.rand(1) == 1
+              let budget =
+                if rng.rand(1) == 0:
+                  high(int)
+                else:
+                  1 + rng.rand(4 * (pattern.text.len + path.len))
+              var viaDfa = budget
+              var stepped = budget
+              dfaOff = false
+              let a = matchWithin(pattern, path, isDir, viaDfa)
+              dfaOff = true
+              let b = matchWithin(pattern, path, isDir, stepped)
+              dfaOff = false
+              if a != b or viaDfa != stepped:
+                checkpoint line & " against " & path & ": " & $a & " " & $viaDfa & " vs " &
+                  $b & " " & $stepped
+                check false
+                break rounds
+      finally:
+        dfaOff = false
+        dfaByteLimit = 0
+      check dfaRuns > 10_000
+
+    test "a pattern of many states gives up its automaton with the same verdicts":
+      # `*a` and then twelve `?` tell the last thirteen bytes apart, so random
+      # paths reach more states than one automaton keeps.
+      dropAutomata()
+      var rng = initRand(20261210)
+      var pattern = parseOk("/*a" & repeat('?', 12))
+      pattern.compile
+      for round in 0 ..< 20:
+        var path = ""
+        for _ in 0 ..< 2_000:
+          path.add ['a', 'b'][rng.rand(1)]
+        var viaDfa, stepped = high(int)
+        dfaOff = false
+        let a = matchWithin(pattern, path, false, viaDfa)
+        dfaOff = true
+        let b = matchWithin(pattern, path, false, stepped)
+        dfaOff = false
+        check a == b
+        check viaDfa == stepped
+      # The automaton was given up, so the pattern no longer runs on one.
+      dfaRuns = 0
+      var work = high(int)
+      discard matchWithin(pattern, "ab", false, work)
+      check dfaRuns == 0
+
+    test "two patterns in use that share a slot keep one automaton":
+      # Each compile takes the next id, so the 1024 compiles between them
+      # put the two patterns in the same slot.
+      var first = parseOk("/*a??")
+      first.compile
+      for _ in 0 ..< 1023:
+        var filler = parseOk("/*c??")
+        filler.compile
+      var second = parseOk("/*b??")
+      second.compile
+      proc run(pattern: IgnorePattern, path: string, want: bool) =
+        var viaDfa, stepped = high(int)
+        dfaOff = false
+        let a = matchWithin(pattern, path, false, viaDfa)
+        dfaOff = true
+        let b = matchWithin(pattern, path, false, stepped)
+        dfaOff = false
+        check a == b
+        check (a == mvYes) == want
+        check viaDfa == stepped
+
+      dropAutomata()
+      dfaStarts = 0
+      dfaRuns = 0
+      for _ in 0 ..< 100:
+        run(first, "xaby", true)
+        run(second, "xbcd", true)
+        run(first, "xxb", false)
+      # The first keeps its automaton; the second steps its states itself.
+      check dfaStarts == 1
+      check dfaRuns == 200
+      # Once the first goes unused, the second takes the slot.
+      for _ in 0 ..< 20:
+        run(second, "xbcd", true)
+      check dfaStarts == 2
+      # Matched in turn, however far apart, neither takes the slot back.
+      for _ in 0 ..< 1000:
+        run(first, "xaby", true)
+        run(second, "xbcd", true)
+      check dfaStarts == 2
+
+    test "a pattern with no room to start an automaton leaves the slot's":
+      var first = parseOk("/*a??")
+      first.compile
+      for _ in 0 ..< 1023:
+        var filler = parseOk("/*c??")
+        filler.compile
+      var second = parseOk("/*b??")
+      second.compile
+      dropAutomata()
+      dfaStarts = 0
+      var work = high(int)
+      discard matchWithin(first, "xaby", false, work)
+      check dfaStarts == 1
+      # The first's states pass the limit, and too little text has been
+      # matched to drop them, so the second has no room for an automaton.
+      dfaByteLimit = 100
+      try:
+        for _ in 0 ..< 20:
+          work = high(int)
+          check matchWithin(second, "xbcd", false, work) == mvYes
+        dfaRuns = 0
+        work = high(int)
+        check matchWithin(first, "xaby", false, work) == mvYes
+        check dfaRuns == 1
+        check dfaStarts == 1
+      finally:
+        dfaByteLimit = 0
+
     test "a pattern of more than 64 different bracket expressions is read per match":
       # Each expression is a union of seven ranges, so a few groups of bytes
       # tell them apart and only the count of expressions stops the compile.
