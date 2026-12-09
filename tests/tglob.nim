@@ -864,6 +864,79 @@ suite "ignore pattern matching":
       checkpoint "tightest " & $tight
       check tight > 0.2
 
+    test "a file's machines decide as its patterns do one by one":
+      # Files of anchored and unanchored patterns, some for directories only
+      # or negated, with names and `*.o` shapes among them, matched from
+      # the start of the path or of a component. Every so often the thread
+      # keeps few automaton states, so matches step the vectors themselves
+      # from the start or part way.
+      var rng = initRand(20261210)
+      const pieces = [
+        "a", "b", "c", "/", "*", "**", "***", "**/", "/**/", "?", "[ab]", "[!a]",
+        "[a-c]", "\\a", "[b/]", "[!/]", "x",
+      ]
+      const pathBytes = ['a', 'b', 'c', '/', 'x', 'd', '\xff']
+      machineRuns = 0
+      machineStepped = 0
+      var ok = true
+      for round in 0 ..< 20_000:
+        var text = ""
+        for _ in 0 .. rng.rand(14):
+          var line = ""
+          if rng.rand(5) == 0:
+            line.add "!"
+          if rng.rand(2) == 0:
+            line.add "/"
+          for _ in 0 .. rng.rand(6):
+            line.add pieces[rng.rand(pieces.high)]
+          if rng.rand(5) == 0:
+            line.add repeat('?', rng.rand(150))
+          if rng.rand(4) == 0:
+            line.add "/"
+          text.add line & "\n"
+        var rules = parseIgnoreRules(text)
+        rules.compile
+        var path = ""
+        for _ in 0 .. rng.rand(40):
+          path.add pathBytes[rng.rand(pathBytes.high)]
+        let slash = path.find('/')
+        let start =
+          if slash >= 0 and rng.rand(1) == 0:
+            slash + 1
+          else:
+            0
+        let isDir = rng.rand(1) == 1
+        machineByteLimit =
+          if rng.rand(9) == 0:
+            1 + rng.rand(4000)
+          else:
+            0
+        # A lower matcher limit turns some patterns down, so a machine that
+        # holds one is passed over and its patterns tried one by one.
+        matchWorkLimit =
+          if rng.rand(7) == 0:
+            50 + rng.rand(3000)
+          else:
+            0
+        if rng.rand(30) == 0:
+          dropMachines()
+        machinesOff = false
+        let fast = matchDecided(addr rules, path, isDir, start)
+        machinesOff = true
+        let slow = matchDecided(addr rules, path, isDir, start)
+        machinesOff = false
+        if fast != slow:
+          checkpoint text & "against " & path & " from " & $start & ": " & $fast & " vs " &
+            $slow
+          ok = false
+          break
+      machineByteLimit = 0
+      matchWorkLimit = 0
+      dropMachines()
+      check ok
+      check machineRuns > 10_000
+      check machineStepped > 0
+
     test "a compare's work bound does not grow with the path":
       # Names and `*.o` shapes are compared, so a file of many of them bounds
       # a long path by their text alone; a `?` is read by the matcher.
