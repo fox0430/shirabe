@@ -6,7 +6,7 @@
 
 import std/[algorithm, options, os, random, sets, strtabs, strutils, tables, unittest]
 import shirabe/walk
-import support/[fixture, gitignore, oracle]
+import support/[fixture, gitignore, oracle, diagtext]
 
 type Tree = object
   dirs: seq[string] ## Slash-separated, without the root
@@ -65,7 +65,7 @@ proc walkPaths(
   var opts = defaultWalkOptions()
   opts.ignoreFiles = ignoreFiles
   opts.sorted = true
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var paths: seq[string]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     paths.add path.replace(DirSep, '/')

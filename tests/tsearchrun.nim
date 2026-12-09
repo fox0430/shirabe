@@ -8,7 +8,7 @@ import
 when defined(posix):
   import std/posix
 import shirabe/[pool, searcher, walk]
-import support/[fixture, processenv, searchrun]
+import support/[fixture, processenv, searchrun, diagtext]
 
 type Row = tuple[path: string, line: int, column: int, text: string]
 
@@ -31,7 +31,7 @@ proc sortedOptions(): WalkOptions =
   result.sorted = true
 
 proc directWalk(root: string, opts = defaultWalkOptions()): seq[string] =
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var collected: seq[string]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     collected.add path
@@ -760,7 +760,7 @@ suite "search run":
         let diagnostics = run.diagnostics()
         check diagnostics.len == 1
         if diagnostics.len == 1:
-          refusal = diagnostics[0]
+          refusal = diagnostics[0].message
         break
       check run.state() == rsRunning
       held.add move(run)
@@ -935,6 +935,31 @@ suite "parallel search run":
     check res.state == rsDone
     check res.hits.len == 0
     check res.diagnostics.len == 3
+
+  when defined(posix):
+    test "links that lead nowhere do not push a failure past the message limit":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      for i in 0 ..< 4:
+        discard fixture.symlink("a" & $i, "missing")
+      discard fixture.file("z/fault.txt", "beta\n")
+
+      searchFault.store(true)
+      defer:
+        searchFault.store(false)
+      testMessageLimit.store(2)
+      defer:
+        testMessageLimit.store(0)
+      for (sorted, threads) in [(true, 1), (false, 2)]:
+        checkpoint "sorted " & $sorted & ", threads " & $threads
+        var walk = defaultWalkOptions()
+        walk.sorted = sorted
+        walk.followLinks = true
+        let res = searchTree(fixture.root, "beta", walk, threads = threads)
+        check res.state == rsDone
+        check res.diagnostics.countIt(it.kind == dkBrokenLink) == 2
+        check res.diagnostics.countIt(it.kind == dkFailure) == 1
 
   test "a file bigger than the result queue streams to the end":
     let fixture = newFixture()
@@ -1168,7 +1193,7 @@ suite "parallel search run":
       # first run's helper when it picks a worker before the second run
       # starts. The next run is refused.
       var runs: seq[SearchRun]
-      var refusal: seq[string]
+      var refusal: seq[Diagnostic]
       for i in 0 ..< 12:
         var run = startSearch(
           workers, busy.root, defaultWalkOptions(), defaultSearchOptions("beta")

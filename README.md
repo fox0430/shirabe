@@ -186,6 +186,12 @@ a default one, is `rsDone` too but not `refused`. `warnings` lists problems that
 leave the result complete, such as an unreadable ignore file, though files its
 rules would drop may then appear.
 
+A diagnostic is a message, which `$` gives as rg words it, and a `kind`. With
+`followLinks`, `dkLoop` is a link to a directory the walk is already inside and
+`dkBrokenLink` a link whose target does not exist, including a path through a
+file or a name too long, or whose chain of links never ends or is too long for
+the OS to resolve: neither leaves out anything that could be opened. Anything else is `dkFailure`.
+
 ### Options
 
 Start from `defaultWalkOptions()` or a `WalkOptions(...)` constructor; both
@@ -250,7 +256,8 @@ one included, is a warning.
   too.
 - A searched line over 16 MiB is a diagnostic, and the rest of that file is
   skipped.
-- A run keeps at most 1000 warnings and 1000 diagnostics.
+- A run keeps at most 1000 warnings and 1000 diagnostics of each kind, so
+  links that loop or lead nowhere never push out a path that could not be read.
 
 ## Command line
 

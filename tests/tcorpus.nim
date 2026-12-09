@@ -10,7 +10,7 @@
 
 import std/[algorithm, monotimes, options, os, sets, strtabs, strutils, times, unittest]
 import shirabe/[pool, walk]
-import support/[corpuspatterns, fixture, oracle, processenv, rgsearch]
+import support/[corpuspatterns, fixture, oracle, processenv, rgsearch, diagtext]
 
 const corpusTimeoutMs = 600_000
 
@@ -25,7 +25,7 @@ proc timedWalk(
     isolated: IsolatedEnv, root: string
 ): tuple[paths: seq[string], status: WalkStatus, ms: int64] =
   var opts = defaultWalkOptions()
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var paths: seq[string]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     paths.add path
@@ -71,7 +71,7 @@ proc changedSince(root: string, started: Time): proc(path: string): bool =
 
 proc drainListing(
     run: var FilesRun, timeoutMs = corpusTimeoutMs
-): tuple[paths: seq[string], state: RunState, diagnostics: seq[string]] =
+): tuple[paths: seq[string], state: RunState, diagnostics: seq[Diagnostic]] =
   ## Drains a file listing, failing the wait instead of hanging the suite.
   let timeout = initDuration(milliseconds = timeoutMs)
   var deadline = getMonoTime() + timeout
@@ -214,7 +214,7 @@ suite "real corpus":
           for i in 0 ..< min(diff.unexpected.len, 10):
             checkpoint "shirabe has, rg misses: " & $diff.unexpected[i]
           for i in 0 ..< min(ours.diagnostics.len, 10):
-            checkpoint "diagnostic: " & ours.diagnostics[i]
+            checkpoint "diagnostic: " & $ours.diagnostics[i]
         for item in diff.excluded:
           echo "  kept out: ", item.path, " (", item.reason, ")"
         check ours.state == rsDone
@@ -255,7 +255,7 @@ suite "real corpus":
       var internal: seq[string]
       for message in outcome.diagnostics:
         if "internal error" in message:
-          internal.add message
+          internal.add $message
       showDiffs("diagnostic", internal)
       check internal.len == 0
 

@@ -6,7 +6,7 @@ when defined(posix):
 elif defined(windows):
   import std/winlean
   import ./winfile
-import ./[pool, searcher]
+import ./[diagnostic, pool, searcher]
 import ./walk
 import ./ignore/override
 
@@ -541,13 +541,15 @@ const stopSettleMs = 2000
   ## How long a run stopped by a failed write waits for the jobs still at
   ## work, so a stuck file system cannot hang `| head`.
 
-proc finishRun(warnings, messages: seq[string], errFile: File, produced: int): int =
+proc finishRun(
+    warnings: seq[string], messages: seq[Diagnostic], errFile: File, produced: int
+): int =
   ## Reports what a run left in `warnings` and `diagnostics` and picks the
   ## exit code: an incomplete result outranks an empty one.
   for message in warnings:
     report(errFile, "sb: warning: " & message)
   for message in messages:
-    report(errFile, "sb: " & message)
+    report(errFile, "sb: " & $message)
   if messages.len > 0:
     exitError
   elif produced == 0:
@@ -608,7 +610,7 @@ proc searchOneFile(
     return exitError
   let format = hitFormat(opts, showPath = false, prefix = "")
   var hits: seq[LineHit]
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var hadDiagnostic = false
   var printed = false
   var noteOffset = -1
@@ -637,7 +639,9 @@ proc searchOneFile(
   template chunked(): bool =
     not mapped or searcher.bom
 
-  let flush: HitFlusher = proc(batch: var seq[LineHit], diags: var seq[string]): bool =
+  let flush: HitFlusher = proc(
+      batch: var seq[LineHit], diags: var seq[Diagnostic]
+  ): bool =
     if batch.len > 0:
       # As in rg, a file that is binary from the start prints only a note
       # about its matches. A mapped file is binary from the start when its
@@ -662,7 +666,7 @@ proc searchOneFile(
           printed = true
       batch.setLen(0)
     for message in diags:
-      report(errFile, "sb: " & message)
+      report(errFile, "sb: " & $message)
       hadDiagnostic = true
     diags.setLen(0)
     output.error == 0 and noteOffset < 0

@@ -46,7 +46,7 @@ when defined(shirabeTestHooks):
 import std/typedthreads
 when defined(posix):
   import std/posix
-import ./[matcher, searcher, walk]
+import ./[diagnostic, matcher, searcher, walk]
 import ./ignore/stack
 from ./ignore/override import Overrides, parseOverrides
 from ./ignore/gitconfig import systemEnv
@@ -109,9 +109,11 @@ const
     ## end its directory and leave the run instead of holding its worker.
 
   maxRetainedMessages = 1000
-    ## Most diagnostics, and separately most warnings, a run keeps. A tree
-    ## can report one problem per directory or file, so the lists are cut
-    ## here; the run and its result carry on.
+    ## Most diagnostics of each kind, and separately most warnings, a run
+    ## keeps. A tree can report one problem per directory or file, so the
+    ## lists are cut here; the run and its result carry on. Each kind counts
+    ## on its own, so followed links that loop or lead nowhere never push out
+    ## a path that could not be read.
 
 when defined(shirabeTestHooks):
   var searchFault*: Atomic[bool]
@@ -237,7 +239,8 @@ type
       ## for: one for each path, and for each line of a search's group, or
       ## one for a group without lines
     queuedBytes: int ## Text of the hits among them
-    diagnostics: seq[string]
+    diagnostics: seq[Diagnostic]
+    keptDiagnostics: array[DiagnosticKind, int] ## Of each kind in `diagnostics`
     warnings: seq[string]
 
   FilesRunShared = object
@@ -310,6 +313,7 @@ proc destroyCore[T](core: ptr RunCore[T]) =
   core.queued = 0
   core.queuedBytes = 0
   core.diagnostics = @[]
+  core.keptDiagnostics = default(array[DiagnosticKind, int])
   core.warnings = @[]
 
 when defined(posix) and not defined(macosx) and not defined(ios):
@@ -538,7 +542,7 @@ proc stateOf[T](core: ptr RunCore[T]): RunState =
       return rsDone
   rsRunning
 
-proc diagnosticsOf[T](core: ptr RunCore[T]): seq[string] =
+proc diagnosticsOf[T](core: ptr RunCore[T]): seq[Diagnostic] =
   if core == nil:
     return @[]
   withLock core.lock:
@@ -629,6 +633,12 @@ proc keepMessage(messages: var seq[string], message: string) =
   if messages.len < messageLimit():
     messages.add message
 
+proc keepDiagnostic[T](core: ptr RunCore[T], message: Diagnostic) =
+  ## Call with `core.lock` held.
+  if core.keptDiagnostics[message.kind] < messageLimit():
+    inc core.keptDiagnostics[message.kind]
+    core.diagnostics.add message
+
 proc addWarning[T](core: ptr RunCore[T], message: string) =
   withLock core.lock:
     keepMessage(core.warnings, message)
@@ -638,7 +648,7 @@ proc refuse[T](core: ptr RunCore[T], why: string) =
   withLock core.lock:
     core.finished = true
     core.refused = true
-    keepMessage(core.diagnostics, why)
+    keepDiagnostic(core, Diagnostic(message: why))
 
 proc loadGlobalRulesInto[T](
     core: ptr RunCore[T], ignoreFiles: set[IgnoreSource]
@@ -651,7 +661,7 @@ proc loadGlobalRulesInto[T](
   let loaded = loadGlobalRules(systemEnv())
   withLock core.lock:
     for message in loaded.diagnostics:
-      keepMessage(core.warnings, message)
+      keepMessage(core.warnings, $message)
   some(loaded)
 
 proc filesSetup(context: pointer): Option[GlobalRules] {.gcsafe.} =
@@ -713,7 +723,7 @@ proc pathRoom(s: ptr FilesRunShared): int =
 proc flushPaths(
     s: ptr FilesRunShared,
     batch: var seq[string],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     helper: bool,
     last = false,
 ): bool =
@@ -730,7 +740,7 @@ proc flushPaths(
   var halted = false
   withLock core.lock:
     for message in diagnostics:
-      keepMessage(core.diagnostics, message)
+      keepDiagnostic(core, message)
     diagnostics.setLen(0)
     if not last:
       while batch.len > 0 and not core.stopped and not core.cut and pathRoom(s) > 0 and
@@ -771,7 +781,7 @@ proc enqueueHelpers(s: ptr FilesRunShared, count: int) {.gcsafe.}
 proc finishFilesJob(
     s: ptr FilesRunShared,
     batch: var seq[string],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     helper, left: bool,
 ) =
   ## Records a job's last paths, up to the limit, and the end of its part. A
@@ -790,7 +800,7 @@ proc runFilesJob(s: ptr FilesRunShared, helper: bool) {.gcsafe.} =
   if not joinJob(addr s.core):
     return
   var left = false
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var batch: seq[string]
   try:
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
@@ -816,7 +826,7 @@ proc runFilesJob(s: ptr FilesRunShared, helper: bool) {.gcsafe.} =
       # for the batch. Unlike a flush, this never waits for queue space.
       withLock s.core.lock:
         for message in diagnostics:
-          keepMessage(s.core.diagnostics, message)
+          keepDiagnostic(addr s.core, message)
       diagnostics.setLen(0)
 
     let warn: IgnoreWarning = proc(message: string) {.closure, gcsafe.} =
@@ -899,7 +909,7 @@ proc pushHits(
     s: ptr SearchRunShared,
     id: int,
     group: var FileHits,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     partial = false,
     cut = false,
 ): bool {.gcsafe.} =
@@ -916,7 +926,7 @@ proc pushHits(
   var halted = false
   withLock core.lock:
     for message in diagnostics:
-      keepMessage(core.diagnostics, message)
+      keepDiagnostic(core, message)
     diagnostics.setLen(0)
     if not isEmpty(group):
       while not core.stopped and not core.cut and (
@@ -939,7 +949,7 @@ proc pushHits(
     wakeWalkTeam(addr s.team)
 
 proc pushDiagnostics(
-    s: ptr SearchRunShared, id: int, diagnostics: var seq[string], cut = false
+    s: ptr SearchRunShared, id: int, diagnostics: var seq[Diagnostic], cut = false
 ): bool {.gcsafe.} =
   ## `pushHits` without hits.
   var none: FileHits
@@ -953,7 +963,9 @@ proc linesGroup(path: string, hits: var seq[LineHit]): FileHits =
     let count = hits.len
     result = FileHits(path: path, lines: exactLines(hits), count: count)
 
-proc finishSearchJob(s: ptr SearchRunShared, id: int, diagnostics: var seq[string]) =
+proc finishSearchJob(
+    s: ptr SearchRunShared, id: int, diagnostics: var seq[Diagnostic]
+) =
   ## Records a job's last diagnostics and its end, and gives the queue back
   ## if the job held it. The run finishes when its last job ends. The job
   ## has handed every file over by then, or dropped the rest of one with a
@@ -962,7 +974,7 @@ proc finishSearchJob(s: ptr SearchRunShared, id: int, diagnostics: var seq[strin
   let core = addr s.core
   withLock core.lock:
     for message in diagnostics:
-      keepMessage(core.diagnostics, message)
+      keepDiagnostic(core, message)
     diagnostics.setLen(0)
     if s.owner == id:
       s.owner = 0
@@ -987,7 +999,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
   if not joinJob(addr s.core):
     return
   let id = s.nextId.fetchAdd(1) + 1
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var hits: seq[LineHit]
   var filePath: ptr string
     ## The path of the file being searched, for `flush` to name in the parts
@@ -1011,7 +1023,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
 
   try:
     let flush: HitFlusher = proc(
-        batch: var seq[LineHit], diags: var seq[string]
+        batch: var seq[LineHit], diags: var seq[Diagnostic]
     ): bool {.gcsafe.} =
       # A part of a long file goes out now, so the file is not held in
       # memory whole; the queue is this job's until the rest follows.
@@ -1042,7 +1054,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         if faulty:
           raise newException(ValueError, "injected")
     let stopAtFirst: HitFlusher = proc(
-        batch: var seq[LineHit], diags: var seq[string]
+        batch: var seq[LineHit], diags: var seq[Diagnostic]
     ): bool {.gcsafe.} =
       # Ends a look for a hit past the limit at its first hit. The hit is
       # dropped and the diagnostics stay for the run. The look passes its
@@ -1056,7 +1068,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
         rootDir, dir: RootDirHandle,
         name, path: string,
         found: var seq[LineHit],
-        problems: var seq[string],
+        problems: var seq[Diagnostic],
         maxHits = 0,
         stop: WalkSignal = nil,
         allowBinary = false,
@@ -1153,7 +1165,7 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
           # incomplete, so look for one without keeping it; a tree with
           # exactly `maxHits` hits ends as `rsDone`.
           var extra: seq[LineHit]
-          var probeDiags: seq[string]
+          var probeDiags: seq[Diagnostic]
           discard searchOneFile(
             rootDir,
             dir,
@@ -1659,7 +1671,7 @@ when defined(shirabeTestHooks):
     ## Reports the helpers that left until there is work and queue space.
     parkedJobs(run.shared.team)
 
-proc diagnostics*(run: FilesRun): seq[string] =
+proc diagnostics*(run: FilesRun): seq[Diagnostic] =
   ## Unreadable paths, a failed thread replacement, and similar messages;
   ## for a `refused` run, the first says why it did not start. A run
   ## reports `rsCut` or `rsStopped` without waiting for its other jobs, so
@@ -1798,7 +1810,7 @@ proc refused*(run: SearchRun): bool =
   ## `startSearch` did not return is not refused.
   run.shared != nil and run.shared.core.refused
 
-proc diagnostics*(run: SearchRun): seq[string] =
+proc diagnostics*(run: SearchRun): seq[Diagnostic] =
   ## Unreadable files, the matcher's step limit, a failed thread
   ## replacement, and similar messages; for a `refused` run, the first says
   ## why it did not start. A run reports `rsCut` or `rsStopped` without

@@ -4,7 +4,7 @@
 ## options they take and the results they hand over. The lower-level walk and
 ## searcher stay in their own modules.
 
-import shirabe/[matcher, pool, searcher, walk]
+import shirabe/[diagnostic, matcher, pool, searcher, walk]
 import shirabe/ignore/stack
 
 export
@@ -16,6 +16,9 @@ export
   pool.FilesRun,
   pool.SearchRun,
   pool.RunState,
+  diagnostic.Diagnostic,
+  diagnostic.DiagnosticKind,
+  diagnostic.`$`,
   pool.FileHits,
   searcher.LineHit,
   searcher.truncated,

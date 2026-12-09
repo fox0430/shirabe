@@ -3,12 +3,13 @@
 
 import std/[atomics, os, sequtils, strutils, unicode, unittest]
 import shirabe/[searcher, walk]
+import support/diagtext
 import support/fixture
 
 type SearchOutcome = object
   hits: seq[LineHit]
   status: SearchStatus
-  diagnostics: seq[string]
+  diagnostics: seq[Diagnostic]
   hitsProduced: int
 
 proc utf16(text: string, littleEndian: bool): string =
@@ -78,14 +79,14 @@ proc flushSizes(
   var sizes: seq[int]
   var total = 0
   let flush: HitFlusher = proc(
-      hits: var seq[LineHit], diagnostics: var seq[string]
+      hits: var seq[LineHit], diagnostics: var seq[Diagnostic]
   ): bool {.closure, gcsafe.} =
     sizes.add hits.len
     inc total, hits.len
     hits.setLen(0)
     true
   var hits: seq[LineHit]
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   discard searchFile(
     searcher,
     path,
@@ -107,21 +108,21 @@ type BelowRootOutcome = object
   controlHits: int
   escapeStatus: SearchStatus
   hits: int
-  diagnostics: seq[string]
+  diagnostics: seq[Diagnostic]
 
 proc searchBelowRoot(root, inside, escapeAbs, escapeRel: string): BelowRootOutcome =
   ## Opens `root` for a walk, then searches `inside` below it and `escapeRel`,
   ## a path that climbs out of the root.
   var searcher = newSearcher(defaultSearchOptions("hit"))
   var hits: seq[LineHit]
-  var diagnostics: seq[string]
-  var walkDiagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
+  var walkDiagnostics: seq[Diagnostic]
   var rootDir = noRootDirHandle
   var controlHits = -1
   var escapeStatus = ssStopped
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     if path == inside:
-      var controlDiagnostics: seq[string]
+      var controlDiagnostics: seq[Diagnostic]
       discard searchFileBelow(
         searcher, rootDir, root / inside, inside, hits, controlDiagnostics
       )
@@ -142,14 +143,14 @@ proc searchBelowRoot(root, inside, escapeAbs, escapeRel: string): BelowRootOutco
 proc searchNulBelow(
     root, inside, nulRel: string
 ): tuple[
-  walkStatus: WalkStatus, status: SearchStatus, hits: int, diagnostics: seq[string]
+  walkStatus: WalkStatus, status: SearchStatus, hits: int, diagnostics: seq[Diagnostic]
 ] =
   ## Walks `root` and searches `nulRel`, a path that holds a NUL byte, below
   ## it once `inside` is visited.
   var searcher = newSearcher(defaultSearchOptions("hit"))
   var hits: seq[LineHit]
-  var diagnostics: seq[string]
-  var walkDiagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
+  var walkDiagnostics: seq[Diagnostic]
   var rootDir = noRootDirHandle
   var status = ssStopped
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
@@ -218,13 +219,13 @@ suite "hits":
     var searcher = newSearcher(options)
     var calls = 0
     let flush: HitFlusher = proc(
-        hits: var seq[LineHit], diagnostics: var seq[string]
+        hits: var seq[LineHit], diagnostics: var seq[Diagnostic]
     ): bool {.closure, gcsafe.} =
       check hits.len == 0
       inc calls
       calls < 2
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let status = searchFile(
       searcher, path, "many.txt", hits, diagnostics, flush = flush, flushAt = 4
     )
@@ -340,7 +341,7 @@ suite "hits":
 
     var searcher = newSearcher(defaultSearchOptions("a"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(searcher, fixture.path("one.txt"), "one.txt", hits, diagnostics) ==
       ssDone
     check searchFile(searcher, fixture.path(rel), rel, hits, diagnostics) == ssDone
@@ -417,7 +418,7 @@ suite "chunks":
 
     var searcher = newSearcher(defaultSearchOptions("needle"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     proc searchNext(searcher: var Searcher) =
       check searchFile(
         searcher, fixture.path("next.txt"), "next.txt", hits, diagnostics
@@ -473,7 +474,7 @@ suite "chunks":
 
     var searcher = newSearcher(defaultSearchOptions("needle"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(searcher, fixture.path("cjk.txt"), "cjk.txt", hits, diagnostics) ==
       ssDone
     let room = searcher.keptBufferRoom
@@ -657,7 +658,7 @@ suite "binary":
         file.close()
       var searcher = newSearcher(defaultSearchOptions("hit"))
       var hits: seq[LineHit]
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check searchStream(
         searcher, file, "<stdin>", hits, diagnostics, bufferSize = bufferSize
       ) == ssDone
@@ -675,7 +676,7 @@ suite "binary":
 
     var searcher = newSearcher(defaultSearchOptions("ba"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let previousChunkSize = testChunkSize
     testChunkSize = 8
     defer:
@@ -701,7 +702,7 @@ suite "binary":
 
     var searcher = newSearcher(defaultSearchOptions("hit"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(
       searcher,
       fixture.path("bin3.txt"),
@@ -925,7 +926,7 @@ suite "limits":
     discard fixture.file("two.txt", "a\na\n")
     var searcher = newSearcher(defaultSearchOptions("a"))
     var hits = @[LineHit(line: 9, column: 0, text: "earlier")]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
 
     check searchFile(
       searcher, fixture.path("two.txt"), "two.txt", hits, diagnostics, maxHits = 1
@@ -969,7 +970,7 @@ suite "limits":
 
     var searcher = newSearcher(SearchOptions(pattern: "foo|(a+)+$"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(searcher, fixture.path("evil.txt"), "evil.txt", hits, diagnostics) ==
       ssDone
     check hits.len == 1
@@ -1097,7 +1098,7 @@ suite "stop and errors":
   test "an uninitialized searcher raises ValueError":
     var searcher: Searcher
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     expect ValueError:
       discard searchFile(searcher, "unused.txt", "unused.txt", hits, diagnostics)
     check hits.len == 0
@@ -1111,15 +1112,15 @@ suite "stop and errors":
     let path = fixture.file("three.txt", "hit\nhit\nhit\n")
     var searcher = newSearcher(defaultSearchOptions("hit"))
     let flush: HitFlusher = proc(
-        batch: var seq[LineHit], diagnostics: var seq[string]
+        batch: var seq[LineHit], diagnostics: var seq[Diagnostic]
     ): bool {.closure, gcsafe.} =
       var inner: seq[LineHit]
-      var innerDiagnostics: seq[string]
+      var innerDiagnostics: seq[Diagnostic]
       {.cast(gcsafe).}:
         discard searchFile(searcher, path, "three.txt", inner, innerDiagnostics)
       true
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     expect ValueError:
       discard searchFile(
         searcher, path, "three.txt", hits, diagnostics, flush = flush, flushAt = 1
@@ -1145,7 +1146,7 @@ suite "stop and errors":
     if created:
       var searcher = newSearcher(defaultSearchOptions("hit"))
       var hits: seq[LineHit]
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check searchFile(
         searcher,
         fixture.path("link.txt"),
@@ -1173,7 +1174,7 @@ suite "stop and errors":
 
     var searcher = newSearcher(defaultSearchOptions("hit"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(
       searcher, fixture.path("d"), "d", hits, diagnostics, followSymlinks = false
     ) == ssDone
@@ -1189,12 +1190,12 @@ suite "stop and errors":
 
     var searcher = newSearcher(defaultSearchOptions("hit"))
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check searchFile(searcher, fixture.path("d"), "d", hits, diagnostics) == ssDone
     check hits.len == 0
     check diagnostics.len == 1
     check diagnostics[0].startsWith("unable to read 'd': ")
-    check diagnostics[0].len > "unable to read 'd': ".len
+    check diagnostics[0].message.len > "unable to read 'd': ".len
 
   when defined(posix):
     test "a FIFO is refused instead of waited for when links are followed":
@@ -1205,7 +1206,7 @@ suite "stop and errors":
 
       var searcher = newSearcher(defaultSearchOptions("hit"))
       var hits: seq[LineHit]
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check searchFile(searcher, fixture.path("pipe"), "pipe", hits, diagnostics) ==
         ssDone
       check hits.len == 0
@@ -1219,7 +1220,7 @@ suite "stop and errors":
 
       var searcher = newSearcher(defaultSearchOptions("hit"))
       var hits: seq[LineHit]
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check searchFile(
         searcher,
         fixture.path("pipe"),
@@ -1334,7 +1335,7 @@ suite "stop and errors":
           searcher = newSearcher(defaultSearchOptions("hit"))
         testNonblockDev = dev
         var hits: seq[LineHit]
-        var diagnostics: seq[string]
+        var diagnostics: seq[Diagnostic]
         check searchFile(searcher, path, "lines.txt", hits, diagnostics) == ssDone
         check diagnostics.len == 0
         check hits.mapIt(it.line) == @[1, 3]
@@ -1411,13 +1412,13 @@ when defined(posix):
     var searcher = newSearcher(defaultSearchOptions("hit"))
     var found: seq[LineHit]
     let flush: HitFlusher = proc(
-        batch: var seq[LineHit], diagnostics: var seq[string]
+        batch: var seq[LineHit], diagnostics: var seq[Diagnostic]
     ): bool {.closure, gcsafe.} =
       found.add batch
       batch.setLen(0)
       not stopAtFirst
     var hits: seq[LineHit]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let start = getMonoTime()
     result.status = searchStream(
       searcher,

@@ -13,6 +13,7 @@
 ## every directory it has entered.
 
 import std/[algorithm, atomics, locks, options, os, pathnorm, strutils, syncio]
+import ../diagnostic
 import ./globset
 from ./glob import nameStart
 import ./readlimit
@@ -220,7 +221,7 @@ proc resolveRoot(path: string): string =
   when defined(windows):
     result = finalPathName(result)
 
-proc canonicalRoot(path: string, diagnostics: var seq[string]): Option[string] =
+proc canonicalRoot(path: string, diagnostics: var seq[Diagnostic]): Option[string] =
   ## Returns none when not even an absolute path can be formed, for example
   ## when a relative root meets a deleted current directory.
   var resolved: string
@@ -588,7 +589,7 @@ proc bytesText(bytes: int): string =
 
 proc readTextFile(
     path: string,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     what = "file",
     noFollow = false,
     named = false,
@@ -704,7 +705,7 @@ type LoadedRules = object
 proc loadRules(
     path: string,
     skipSymlink: bool,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     used: RuleCost,
     named = false,
 ): LoadedRules =
@@ -752,7 +753,7 @@ proc loadInto(
     nodeRules: var IgnoreRules,
     path: string,
     skipSymlink: bool,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     used: RuleCost,
 ): RuleCost =
   ## Fills a node's rules from an ignore file. An absent or unreadable file
@@ -769,7 +770,7 @@ type GlobalRules* = object
   ## the bytes read from a file never stand for rules that did not come
   ## from it.
   rules: Option[IgnoreRules] ## None when git names no file or it is absent
-  diagnostics*: seq[string]
+  diagnostics*: seq[Diagnostic]
     ## Problems with the git config or the ignore file it names. The walk
     ## goes on without the rules that could not be read.
   bytes: int ## The bytes of the rule lines `loadRules` charged for the file
@@ -794,7 +795,7 @@ proc cost(global: GlobalRules): RuleCost =
   )
 
 proc initGlobalRules*(
-    rules: Option[IgnoreRules], diagnostics: seq[string] = @[]
+    rules: Option[IgnoreRules], diagnostics: seq[Diagnostic] = @[]
 ): GlobalRules =
   ## Global rules with no file behind them. They count along a path as
   ## their patterns written one line each. Rules that fit no path are left
@@ -843,7 +844,7 @@ proc parseGitDirFile(content: string): Option[string] =
     return none(string)
   some(value)
 
-proc gitDirOf(worktree: string, diagnostics: var seq[string]): Option[string] =
+proc gitDirOf(worktree: string, diagnostics: var seq[Diagnostic]): Option[string] =
   ## Finds the git directory of `worktree`. A `.git` file is resolved
   ## relative to the directory containing it.
   let marker = worktree / ".git"
@@ -863,7 +864,7 @@ proc gitDirOf(worktree: string, diagnostics: var seq[string]): Option[string] =
     return none(string)
   some(path)
 
-proc commonGitDir(gitDir: string, diagnostics: var seq[string]): string =
+proc commonGitDir(gitDir: string, diagnostics: var seq[Diagnostic]): string =
   ## Follows `commondir` for worktrees and returns the directory whose
   ## `info/exclude` applies.
   result = gitDir
@@ -879,7 +880,7 @@ proc commonGitDir(gitDir: string, diagnostics: var seq[string]): string =
   result = pathnorm.normalizePath(value)
 
 proc readRepoExclude(
-    worktree: string, diagnostics: var seq[string], used: RuleCost
+    worktree: string, diagnostics: var seq[Diagnostic], used: RuleCost
 ): LoadedRules =
   let gitDir = gitDirOf(worktree, diagnostics)
   if gitDir.isNone:
@@ -891,7 +892,7 @@ proc enterRepoGlobal(
     cost: var PathCost,
     global: ptr RulesBox,
     arena: ptr IgnoreArena,
-    problems: var seq[string],
+    problems: var seq[Diagnostic],
 ): bool =
   ## Starts the git rules of a repository the path enters with the global
   ## file, the first of them to be charged. When the global file does not
@@ -920,13 +921,13 @@ type IgnoreWarning* = proc(message: string) {.closure, gcsafe.}
   ## directory or decides its entries.
 
 proc reportProblems(
-    problems: seq[string], diagnostics: var seq[string], warn: IgnoreWarning
+    problems: seq[Diagnostic], diagnostics: var seq[Diagnostic], warn: IgnoreWarning
 ) =
   for message in problems:
     if warn == nil:
       diagnostics.add message
     else:
-      warn(message)
+      warn($message)
 
 proc readsDirFiles*(stack: IgnoreStack): bool =
   ## Whether entering a directory may read files in it: an ignore file, or
@@ -936,7 +937,7 @@ proc readsDirFiles*(stack: IgnoreStack): bool =
 proc pushDir*(
     stack: var IgnoreStack,
     rel: string,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     skipEmpty = false,
     warn: IgnoreWarning = nil,
     present: set[DirMarker] = allDirMarkers,
@@ -973,7 +974,7 @@ proc pushDir*(
     else:
       PathBase(kind: bkUnder, rel: relSlash)
 
-  var problems: seq[string]
+  var problems: seq[Diagnostic]
   var cost = stack.cost
   # The repository is read into locals and allocated only once nothing more
   # can raise (`warn` may), so a raise leaves no node behind.
@@ -1061,7 +1062,7 @@ proc popDir*(stack: var IgnoreStack) =
 proc newIgnoreStack*(
     root: string,
     ignoreFiles: set[IgnoreSource],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     env: EnvLookup = systemEnv(),
     windows: bool = platformWindows,
     global: Option[GlobalRules] = none(GlobalRules),
@@ -1154,7 +1155,7 @@ proc newIgnoreStack*(
           repoAbs = ancestors[i]
           break
 
-  var problems: seq[string]
+  var problems: seq[Diagnostic]
   result.nextGeneration = 1
 
   # The named files apply to every path, so every path counts them first, in
