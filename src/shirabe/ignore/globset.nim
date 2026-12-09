@@ -80,6 +80,12 @@ proc matcherBytes*(rules: IgnoreRules): int =
   for pattern in rules.patterns:
     result += pattern.matcherBytes
 
+proc workBound*(rules: IgnoreRules): WorkBound =
+  ## The sum of `workBound` over the patterns, a bound on what `match`
+  ## charges. The stack does not use it yet.
+  for pattern in rules.patterns:
+    result += pattern.workBound
+
 proc match*(
     rules: ptr IgnoreRules,
     path: string,

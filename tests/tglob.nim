@@ -782,6 +782,95 @@ suite "ignore pattern matching":
       finally:
         dfaByteLimit = 0
 
+    test "a match charges no more than its pattern's work bound":
+      # Long runs of `?` keep many words of states live over the whole path,
+      # bracket expressions make each byte's mask ask them all, and the path
+      # reads many different bytes, so the masks of many bytes are built and
+      # moved. Compiled and read again, as a pattern, a file and from a
+      # `start`.
+      var rng = initRand(20261209)
+      const pieces = [
+        "a", "b", "/", "*", "**", "***", "**/", "/**/", "?", "[ab]", "[!a]", "[a-z]",
+        "\\a", "[[:alpha:]]", "[b/]", "[\x80-\xff]", "[!/]",
+      ]
+      var tight = 0.0
+      var ok = true
+      for round in 0 ..< 20_000:
+        let width = [0, 30, 64, 130, 300, 700][rng.rand(5)]
+        var line = ""
+        if rng.rand(1) == 0:
+          line.add "**/"
+        for _ in 0 ..< width:
+          line.add ["?", "[a-z]", "x", "*"][rng.rand(3)]
+        for _ in 0 .. rng.rand(12):
+          line.add pieces[rng.rand(pieces.high)]
+        if rng.rand(3) == 0:
+          line = "/" & line
+        let parsed =
+          if rng.rand(1) == 0:
+            parseIgnoreLine(line)
+          else:
+            parseGlobLine(line)
+        if parsed.isNone:
+          continue
+        var pattern = parsed.get
+        pattern.compile
+        var path = ""
+        for _ in 0 .. rng.rand(600):
+          path.add(
+            if rng.rand(7) == 0:
+              '/'
+            elif rng.rand(1) == 0:
+              char(ord('a') + rng.rand(25))
+            else:
+              char(rng.rand(255))
+          )
+        let isDir = rng.rand(1) == 1
+        let bound = pattern.workBound.charge(path.len)
+        for off in [false, true]:
+          compiledOff = off
+          var work = high(int)
+          discard matchWithin(pattern, path, isDir, work)
+          let cost = high(int) - work
+          tight = max(tight, cost / bound)
+          if cost > bound:
+            checkpoint line & " against " & path & ": " & $cost & " > " & $bound
+            ok = false
+
+        # A file of a few such patterns, from the start of a component.
+        var rules = IgnoreRules(patterns: @[pattern, pattern.withText("*" & line)])
+        rules.compile
+        let slash = path.find('/')
+        let start =
+          if slash >= 0:
+            slash + 1
+          else:
+            0
+        let rulesBound = rules.workBound.charge(path.len - start)
+        for off in [false, true]:
+          compiledOff = off
+          var work = high(int)
+          discard rules.match(path, isDir, work, start)
+          let cost = high(int) - work
+          if cost > rulesBound:
+            checkpoint line & " against " & path & " from " & $start & ": " & $cost &
+              " > " & $rulesBound
+            ok = false
+        compiledOff = false
+        if not ok:
+          check ok
+          break
+      # The bound is not so loose that every path fits it easily.
+      checkpoint "tightest " & $tight
+      check tight > 0.2
+
+    test "a compare's work bound does not grow with the path":
+      # Names and `*.o` shapes are compared, so a file of many of them bounds
+      # a long path by their text alone; a `?` is read by the matcher.
+      let rules = parseIgnoreRules("build\n*.o\nfoo*\n/a/b\n")
+      check rules.workBound.charge(4000) == rules.workBound.charge(0)
+      check parseOk("a?").workBound.charge(4000) > parseOk("a?").workBound.charge(0)
+
     test "a pattern of more than 64 different bracket expressions is read per match":
       # Each expression is a union of seven ranges, so a few groups of bytes
       # tell them apart and only the count of expressions stops the compile.

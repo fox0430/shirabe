@@ -1784,6 +1784,45 @@ proc matcherBytes*(pattern: IgnorePattern): int =
   else:
     pattern.text.len
 
+type WorkBound* = object
+  ## An upper bound on what `matchWithin` charges a pattern, or `match` the
+  ## patterns of a file, against `L` bytes from `start`: `fixed` +
+  ## `perByte` * `L` + `perSeen` * min(`L`, 256), the last for the masks
+  ## of the different bytes the match reads. A path whose bounds over all its
+  ## files stay below its work cannot run out of work, but nothing checks
+  ## that yet: the stack still limits a path's rules by their
+  ## `matcherBytes` alone.
+  fixed*: int
+  perByte*: int
+  perSeen*: int
+
+proc workBound*(pattern: IgnorePattern): WorkBound =
+  ## The bound of `pattern`. A compare, or a check that turns the pattern
+  ## down, reads no more than its `n` bytes of text. The matcher reads
+  ## `matcherBytes`, `m` of them: it charges the text once for the checks,
+  ## the `m` bytes once for its reads and once for the tokens the masks
+  ## mark; a byte steps at most the `m div 64 + 1` words of states, each two
+  ## vectors; and each different byte builds those words of its mask, asks
+  ## each bracket expression once and moves the mask to new room at most
+  ## twice its words in all.
+  let n = pattern.text.len
+  let m = pattern.matcherBytes
+  result.fixed = n + 2 * m + 1
+  if m > 0:
+    let words = m div 64 + 1
+    result.perByte = 2 * words
+    result.perSeen = 3 * words + pattern.text.count('[')
+
+proc `+=`*(a: var WorkBound, b: WorkBound) =
+  a.fixed += b.fixed
+  a.perByte += b.perByte
+  a.perSeen += b.perSeen
+
+proc charge*(bound: WorkBound, textLen: int): int =
+  ## The bound on `textLen` bytes; `textLen` is not negative.
+  assert textLen >= 0
+  bound.fixed + bound.perByte * textLen + bound.perSeen * min(textLen, 256)
+
 proc parseIgnoreLine*(line: string): Option[IgnorePattern] =
   ## Parses one ignore file line without its newline. Returns none for blank
   ## lines, comments, and lines that leave an empty pattern.
