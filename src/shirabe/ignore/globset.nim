@@ -12,6 +12,11 @@ type
 
   IgnoreRules* = object ## Parsed patterns of one file, in file order.
     patterns*: seq[IgnorePattern]
+    compiled: bool ## `compile` has filled in the fields below
+    bound: WorkBound ## `workBound` of the patterns
+    pathMachine: RuleMachine ## The anchored patterns, read from `start`
+    nameMachine: RuleMachine ## The others, read from the last component
+    inMachine: seq[bool] ## Which patterns a machine decides
 
 const maxPathWork = 64 * 1024 * 1024
   ## Most matcher steps one path may take over all the ignore files that
@@ -70,10 +75,22 @@ proc len*(rules: IgnoreRules): int =
   rules.patterns.len
 
 proc compile*(rules: var IgnoreRules) =
-  ## Compiles every pattern, as `compile` does one: done once the rules are
-  ## kept, so rules dropped over a limit cost no more than their parse.
+  ## Compiles every pattern, as `compile` does one, finds the rules'
+  ## `workBound` and builds their machines: done once the rules are kept,
+  ## so rules dropped over a limit cost no more than their parse.
   for pattern in rules.patterns.mitems:
     pattern.compile
+  rules.bound = WorkBound()
+  for pattern in rules.patterns:
+    rules.bound += pattern.workBound
+  rules.pathMachine = buildMachine(rules.patterns, anchored = true)
+  rules.nameMachine = buildMachine(rules.patterns, anchored = false)
+  rules.inMachine = newSeq[bool](rules.patterns.len)
+  for k in rules.pathMachine.patternIndices:
+    rules.inMachine[k] = true
+  for k in rules.nameMachine.patternIndices:
+    rules.inMachine[k] = true
+  rules.compiled = true
 
 proc matcherBytes*(rules: IgnoreRules): int =
   ## The sum of `matcherBytes` over the patterns.
@@ -82,9 +99,14 @@ proc matcherBytes*(rules: IgnoreRules): int =
 
 proc workBound*(rules: IgnoreRules): WorkBound =
   ## The sum of `workBound` over the patterns, a bound on what `match`
-  ## charges. The stack does not use it yet.
+  ## charges.
+  if rules.compiled:
+    return rules.bound
   for pattern in rules.patterns:
     result += pattern.workBound
+
+proc isCompiled*(rules: IgnoreRules): bool {.inline.} =
+  rules.compiled
 
 proc match*(
     rules: ptr IgnoreRules,
@@ -126,6 +148,53 @@ proc match*(
       return imUndecided
     of mvNo:
       discard
+  imNone
+
+when defined(shirabeTestHooks):
+  var machinesOff* {.threadvar.}: bool
+    ## Makes `matchDecided` try the patterns one by one, as `match` does,
+    ## so tests can compare.
+
+proc matchDecided*(
+    rules: ptr IgnoreRules, path: string, isDir: bool, start = 0, nameAt = -1
+): IgnoreMatch =
+  ## As `match` for a path whose work cannot run out over the files that
+  ## apply to it, as their `workBound` tells, so none is counted. The
+  ## machines decide the patterns in them, each in one pass over the path,
+  ## and the others are tried from the last as `match` tries them, down to
+  ## the last pattern a machine found.
+  if rules == nil or rules[].patterns.len == 0:
+    return imNone
+  let nameAt =
+    if nameAt < 0:
+      nameStart(path)
+    else:
+      nameAt
+  var work = high(int)
+  if not rules[].compiled:
+    return match(rules, path, isDir, work, start, nameAt)
+  # A machine runs only when none of its patterns would be turned down for
+  # passing the matcher's limit; otherwise they are tried one by one.
+  var usePath =
+    not rules[].pathMachine.isEmpty and rules[].pathMachine.fits(path.len - start)
+  var useName =
+    not rules[].nameMachine.isEmpty and rules[].nameMachine.fits(path.len - nameAt)
+  when defined(shirabeTestHooks):
+    if machinesOff:
+      usePath = false
+      useName = false
+  var best = -1
+  if usePath:
+    best = rules[].pathMachine.runMachine(path, start, isDir)
+  if useName:
+    best = max(best, rules[].nameMachine.runMachine(path, nameAt, isDir))
+  for k in countdown(rules[].patterns.high, best + 1):
+    let pattern = rules[].patterns[k].addr
+    let decided = rules[].inMachine[k] and (if pattern.anchored: usePath else: useName)
+    if not decided and pattern[].matchWithin(path, nameAt, isDir, work, start) == mvYes:
+      return if pattern.negated: imWhitelisted else: imIgnored
+  if best >= 0:
+    return if rules[].patterns[best].negated: imWhitelisted else: imIgnored
   imNone
 
 proc match*(rules: ptr IgnoreRules, path: string, isDir: bool): IgnoreMatch =

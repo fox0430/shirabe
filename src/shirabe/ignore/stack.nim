@@ -66,6 +66,17 @@ type
       ## repository the path is in. A nested repository replaces them, since
       ## the outer repository's rules stop applying there.
 
+  StackBound = object
+    ## A bound on what the files it covers charge a path of `L` bytes, as
+    ## `WorkBound` bounds a file: `fixed` + `perByte` * `L` + `perSeen` *
+    ## min(`L` + `extra`, 256). A file above the root reads the path after
+    ## a prefix of at most `extra` bytes.
+    fixed: int
+    perByte: int
+    perSeen: int
+    extra: int
+    unbounded: bool ## Some file is not compiled, so has no bound kept
+
   LevelNode = object ## One directory's ignore files. Immutable once filled.
     refs: Atomic[int] ## The stacks whose top it is and the levels whose parent it is
     parent: ptr LevelNode
@@ -76,6 +87,9 @@ type
     rgignore: IgnoreRules
     entered: PathCost ## What the path counted before this level
     startsRepo: bool
+    bound: StackBound
+      ## The bound of this level's files and its parents', `.gitignore` files
+      ## counted even where another repository's rules apply
 
   RepoNode = object
     refs: Atomic[int]
@@ -427,6 +441,38 @@ when defined(shirabeTestHooks):
     ## Reports how many rule boxes an arena holds.
     if arena == nil: 0 else: arena.boxes.len
 
+proc add(bound: var StackBound, rules: IgnoreRules, base: PathBase) =
+  ## Adds a file to `bound`, which then also bounds what `matchRules`
+  ## charges for its base.
+  if rules.patterns.len == 0:
+    return
+  if not rules.isCompiled:
+    bound.unbounded = true
+    return
+  let b = rules.workBound
+  bound.perByte += b.perByte
+  bound.perSeen += b.perSeen
+  bound.fixed += b.fixed
+  case base.kind
+  of bkRoot:
+    discard
+  of bkAbove:
+    bound.fixed += b.perByte * base.prefixLen
+    bound.extra = max(bound.extra, base.prefixLen)
+  of bkUnder:
+    bound.fixed += base.rel.len
+
+proc seal(level: ptr LevelNode) =
+  ## Finds the level's `bound` once its files are in place.
+  level.bound =
+    if level.parent != nil:
+      level.parent.bound
+    else:
+      StackBound()
+  level.bound.add(level.rgignore, level.base)
+  level.bound.add(level.ignore, level.base)
+  level.bound.add(level.gitignore, level.base)
+
 proc resetLevel(level: ptr LevelNode) =
   ## Empties a level a stack left, so it can be filled for another
   ## directory. Anything left behind would otherwise leak into the next
@@ -439,6 +485,7 @@ proc resetLevel(level: ptr LevelNode) =
   level.rgignore = IgnoreRules()
   level.entered = PathCost()
   level.startsRepo = false
+  level.bound = StackBound()
 
 proc resetRepo(repo: ptr RepoNode) =
   ## Empties a repository a stack left, as `resetLevel` does a level.
@@ -1031,6 +1078,7 @@ proc pushDir*(
   level.ignore = ignore
   level.rgignore = rgignore
   level.entered = stack.cost
+  level.seal
   stack.cost = cost
   if repo != nil:
     stack.repoTop = repo
@@ -1232,6 +1280,7 @@ proc newIgnoreStack*(
         loadInto(
           level.rgignore, ancestor / ".rgignore", false, problems, result.cost.total
         )
+    level.seal
     result.top = level
 
   reportProblems(problems, diagnostics, warn)
@@ -1248,31 +1297,36 @@ type PathView = object
 proc matchRules(
     stack: ptr IgnoreStack,
     rules: ptr IgnoreRules,
-    base: PathBase,
+    base: ptr PathBase,
     path: string,
     view: var PathView,
     isDir: bool,
     work: var int,
+    decided: bool,
 ): IgnoreMatch =
   ## Most directories have no ignore file, so an empty file is turned down
-  ## before the path is looked at for it.
+  ## before the path is looked at for it. When `decided`, the path's work
+  ## cannot run out (`fitsWork`), so none is counted.
   if rules == nil or rules[].patterns.len == 0:
     return imNone
   case base.kind
   of bkRoot:
-    result = rules.match(path, isDir, work, nameAt = view.nameAt)
+    result =
+      if decided:
+        rules.matchDecided(path, isDir, nameAt = view.nameAt)
+      else:
+        rules.match(path, isDir, work, nameAt = view.nameAt)
   of bkAbove:
     let full = stack.abovePrefix.len
     assert base.prefixLen in 1 .. full
     if view.above.len == 0:
       view.above = stack.abovePrefix & path
-    result = rules.match(
-      view.above,
-      isDir,
-      work,
-      start = full - base.prefixLen,
-      nameAt = full + view.nameAt,
-    )
+    let start = full - base.prefixLen
+    result =
+      if decided:
+        rules.matchDecided(view.above, isDir, start, full + view.nameAt)
+      else:
+        rules.match(view.above, isDir, work, start, full + view.nameAt)
   of bkUnder:
     # The comparison reads up to the base's depth for each file along the
     # path, so it is charged like matcher work. A base the length and the
@@ -1283,36 +1337,27 @@ proc matchRules(
       if path.startsWith(base.rel):
         if work <= 0:
           return imUndecided
-        result = rules.match(path, isDir, work, start = rel + 1, nameAt = view.nameAt)
+        result =
+          if decided:
+            rules.matchDecided(path, isDir, rel + 1, view.nameAt)
+          else:
+            rules.match(path, isDir, work, start = rel + 1, nameAt = view.nameAt)
 
-proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
-  ## Decides a path by source strength first and depth second: `.rgignore`,
-  ## `.ignore`, `.gitignore`, `info/exclude`, the global file, then the
-  ## files the caller named, the last one first. `path` is relative to the
-  ## root and may use native separators, like `pushDir`.
-  ## One work budget covers all the files; a path that runs out of it before
-  ## a file decides it is `imUndecided`.
-  if stack == nil or not stack.active:
-    return imNone
-  if needsSlashForm(path):
-    return matchPtr(stack, slashForm(path), isDir)
+var rootBase {.threadvar.}: PathBase
+  ## The base of the files the caller named, `bkRoot` as it starts
 
-  var work = pathWork()
-  var view = PathView(nameAt: nameStart(path))
+iterator ruleFiles(stack: ptr IgnoreStack): (ptr IgnoreRules, ptr PathBase) =
+  ## The ignore files that apply to a path, in the order that decides it:
+  ## `.rgignore`, `.ignore`, `.gitignore`, `info/exclude`, the global file,
+  ## then the files the caller named, the last one first.
   if isDotIgnore in stack.ignoreFiles:
     var level = stack.top
     while level != nil:
-      let verdict =
-        matchRules(stack, addr level.rgignore, level.base, path, view, isDir, work)
-      if verdict != imNone:
-        return verdict
+      yield (addr level.rgignore, addr level.base)
       level = level.parent
     level = stack.top
     while level != nil:
-      let verdict =
-        matchRules(stack, addr level.ignore, level.base, path, view, isDir, work)
-      if verdict != imNone:
-        return verdict
+      yield (addr level.ignore, addr level.base)
       level = level.parent
 
   if stack.repoTop != nil:
@@ -1321,32 +1366,76 @@ proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
       var level = stack.top
       while level != nil:
         if level.gitGeneration == repo.generation:
-          let verdict =
-            matchRules(stack, addr level.gitignore, level.base, path, view, isDir, work)
-          if verdict != imNone:
-            return verdict
+          yield (addr level.gitignore, addr level.base)
         level = level.parent
     if isGitExclude in stack.ignoreFiles:
-      let verdict =
-        matchRules(stack, addr repo.exclude, repo.base, path, view, isDir, work)
-      if verdict != imNone:
-        return verdict
+      yield (addr repo.exclude, addr repo.base)
     if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil and repo.usesGlobal:
-      let verdict = matchRules(
-        stack, addr stack.globalRules.rules, repo.base, path, view, isDir, work
-      )
-      if verdict != imNone:
-        return verdict
+      yield (addr stack.globalRules.rules, addr repo.base)
 
   var box = stack.namedRules
   while box != nil:
-    let verdict =
-      matchRules(stack, addr box.rules, PathBase(kind: bkRoot), path, view, isDir, work)
-    if verdict != imNone:
-      return verdict
+    yield (addr box.rules, addr rootBase)
     box = box.next
 
-  imNone
+proc fitsWork(stack: ptr IgnoreStack, path: string, work: int): bool =
+  ## Whether `work` is more than the files that apply to `path` could
+  ## charge it, by their `workBound` and what `matchRules` charges for a
+  ## base.
+  var bound =
+    if stack.top != nil:
+      stack.top.bound
+    else:
+      StackBound()
+  if stack.repoTop != nil:
+    let repo = stack.repoTop
+    if isGitExclude in stack.ignoreFiles:
+      bound.add(repo.exclude, repo.base)
+    if isGitGlobal in stack.ignoreFiles and stack.globalRules != nil and repo.usesGlobal:
+      bound.add(stack.globalRules.rules, repo.base)
+  var box = stack.namedRules
+  while box != nil:
+    bound.add(box.rules, rootBase)
+    box = box.next
+  if bound.unbounded:
+    return false
+  let total =
+    bound.fixed + bound.perByte * path.len +
+    bound.perSeen * min(path.len + bound.extra, 256)
+  total < work
+
+proc matchPtr(stack: ptr IgnoreStack, path: string, isDir: bool): IgnoreMatch =
+  ## Decides a path by source strength first and depth second, in the order
+  ## of `ruleFiles`. `path` is relative to the root and may use native
+  ## separators, like `pushDir`.
+  ## One work budget covers all the files; a path that runs out of it before
+  ## a file decides it is `imUndecided`. A path that cannot run out is
+  ## matched without counting it.
+  if stack == nil or not stack.active:
+    return imNone
+  if needsSlashForm(path):
+    return matchPtr(stack, slashForm(path), isDir)
+
+  var work = pathWork()
+  var view = PathView(nameAt: nameStart(path))
+  let decided = fitsWork(stack, path, work)
+  result = imNone
+  for (rules, base) in ruleFiles(stack):
+    result = matchRules(stack, rules, base, path, view, isDir, work, decided)
+    if result != imNone:
+      break
+  when defined(shirabeTestHooks):
+    if decided:
+      # The counted matching must decide the path the same, and its work
+      # must not run out.
+      var counted = imNone
+      var countedWork = pathWork()
+      for (rules, base) in ruleFiles(stack):
+        counted = matchRules(stack, rules, base, path, view, isDir, countedWork, false)
+        if counted != imNone:
+          break
+      doAssert counted == result,
+        path & ": " & $result & " without counting, " & $counted & " counted"
 
 proc hiddenName*(path: string): bool =
   ## True when the last component begins with a dot. Native separators and

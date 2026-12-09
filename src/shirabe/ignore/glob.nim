@@ -1789,9 +1789,8 @@ type WorkBound* = object
   ## patterns of a file, against `L` bytes from `start`: `fixed` +
   ## `perByte` * `L` + `perSeen` * min(`L`, 256), the last for the masks
   ## of the different bytes the match reads. A path whose bounds over all its
-  ## files stay below its work cannot run out of work, but nothing checks
-  ## that yet: the stack still limits a path's rules by their
-  ## `matcherBytes` alone.
+  ## files stay below its work cannot run out of work, so the stack matches
+  ## it without counting (`matchDecided`).
   fixed*: int
   perByte*: int
   perSeen*: int
@@ -2050,3 +2049,314 @@ proc matches*(pattern: IgnorePattern, path: string, isDir: bool): bool =
   ## applies.
   var work = high(int)
   matchWithin(pattern, path, isDir, work) == mvYes
+
+type
+  MachinePart = object ## A pattern in a `RuleMachine`.
+    index: int32 ## The pattern's place in its file
+    at: int32 ## Its first word in the machine's vectors
+    words: int32
+    accept: int32 ## The bit of its end state, counted from word `at`
+    dirOnly: bool
+
+  RuleMachine* = object
+    ## The compiled patterns of a file that read a path from one place, the
+    ## anchored ones from where the path starts for the file or the others
+    ## from its last component, run as one. Each pattern's states are in
+    ## words of their own in one pair of vectors, so a byte moves them all
+    ## in one step, and a thread moves the vectors through its automaton of
+    ## the machine (`MachineDfa`), one look-up a byte for the whole file.
+    ## Bytes every pattern reads alike share a class. Empty when the file
+    ## has fewer than two such patterns or they would take too much room.
+    id: int ## Tells this machine from every other built in the process
+    parts: seq[MachinePart] ## In file order
+    words: int
+    classes: int
+    slashClass: int
+    longest: int ## The longest text of its patterns
+    classOf: array[256, uint8]
+    masks: seq[uint64] ## The tokens other than stars that read each class
+    bits: seq[WordBits]
+    start: seq[uint64] ## The entries and then the stars where a match starts
+
+  MachineDfa = object
+    ## The states a machine's matches have reached on a thread and the moves
+    ## between them found so far. State 0 holds no state; state 1 is where a
+    ## match starts.
+    id: int ## The machine's id
+    stateBytes: int ## `stateBytes` of the machine
+    gaveUp: bool ## The machine reached more states than one automaton keeps
+    count: int
+    vecs: seq[uint64] ## `2 * words` to a state
+    moves: seq[int32] ## `classes` to a state: the next state, or -1
+    best: seq[int32]
+      ## Two to a state: the last pattern whose end it holds, and the last
+      ## one that is not for directories only, or -1
+    index: Table[seq[uint64], int32]
+
+const
+  machineMaxWords = 1024 ## The most words of states a machine holds
+  machineMaxMaskWords = 1 shl 15 ## The most words of masks a machine holds
+  machineMaxBytes = 8 * 1024 * 1024
+    ## About the most a thread keeps in its automata. A state past it is
+    ## not kept; the match that finds it steps the vectors itself to the
+    ## end. A machine that finds the thread full drops every automaton the
+    ## thread keeps, those of machines no longer in use among them.
+  machineMaxStates = 1 shl 12
+    ## The most states one automaton keeps. A machine past it steps its
+    ## vectors itself from then on.
+
+var machineIds: int ## The last `RuleMachine.id` given
+var machineDfas {.threadvar.}: seq[MachineDfa]
+var machineIndex {.threadvar.}: Table[int, int32] ## Where each machine's automaton is
+var machineBytes {.threadvar.}: int ## About what `machineDfas` holds
+var machineKey {.threadvar.}: seq[uint64] ## The vectors a move is found in
+
+when defined(shirabeTestHooks):
+  var machineByteLimit* {.threadvar.}: int
+    ## Lowers `machineMaxBytes`, so tests can fill a thread mid-match; zero
+    ## keeps the built-in limit.
+  var machineRuns* {.threadvar.}: int ## Matches that ran on a machine
+  var machineStepped* {.threadvar.}: int
+    ## Bytes a machine stepped its vectors over without its automaton
+
+  proc dropMachines*() =
+    ## Empties the thread's automata, so a test starts from none.
+    machineDfas = @[]
+    machineIndex.clear
+    machineBytes = 0
+
+proc machineLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if machineByteLimit > 0: machineByteLimit else: machineMaxBytes
+  else:
+    machineMaxBytes
+
+proc closeMachine(m: RuleMachine, vecs: var seq[uint64]) =
+  ## `closeRuns` of each pattern, the entries in the first `m.words` of
+  ## `vecs` and the stars after them.
+  let w = m.words
+  for part in m.parts:
+    var carry = 0'u64
+    var shifted = 0'u64
+    for j in int(part.at) ..< int(part.at + part.words):
+      closeWord(vecs[j], vecs[w + j], m.bits[j])
+
+proc stepMachine(m: RuleMachine, vecs: var seq[uint64], class: int) =
+  ## Moves each pattern's states over a byte of `class`, as `walkWords`
+  ## does, and closes them.
+  let w = m.words
+  let slash = class == m.slashClass
+  let mask = class * w
+  for part in m.parts:
+    var carry = 0'u64
+    for j in int(part.at) ..< int(part.at + part.words):
+      stepWord(
+        vecs[j],
+        vecs[w + j],
+        m.masks[mask + j],
+        if slash:
+          m.bits[j].crossing
+        else:
+          m.bits[j].stars,
+      )
+  closeMachine(m, vecs)
+
+proc bestOf(m: RuleMachine, vecs: openArray[uint64], isDir: bool): int32 =
+  ## The last pattern whose end state `vecs` holds, leaving out those for
+  ## directories only when `isDir` is false, or -1.
+  for k in countdown(m.parts.high, 0):
+    let part = m.parts[k]
+    let bit = int(part.accept)
+    if (not part.dirOnly or isDir) and
+        (vecs[int(part.at) + (bit shr 6)] and (1'u64 shl (bit and 63))) != 0:
+      return part.index
+  -1
+
+proc buildMachine*(patterns: openArray[IgnorePattern], anchored: bool): RuleMachine =
+  ## The machine of the compiled patterns of `patterns` whose states fit
+  ## registers and that are anchored or not, as `anchored` says.
+  var picks: seq[int]
+  var words = 0
+  for k, pattern in patterns:
+    let c = pattern.compiled.unsafeAddr
+    if pattern.anchored == anchored and c.data.len > 0 and c.eager:
+      picks.add k
+      words += int(c.words)
+  if picks.len < 2 or words > machineMaxWords:
+    return
+
+  # A byte's class is its group in each pattern, found by splitting the
+  # classes with one pattern at a time.
+  var classOf: array[256, int]
+  var classes = 1
+  var pairs = newSeq[int32]()
+  for k in picks:
+    let c = patterns[k].compiled.unsafeAddr
+    let groupOf = c[].part(uint8, c.groupAt)
+    var groups = 0
+    for b in 0 ..< 256:
+      groups = max(groups, int(groupOf[b]) + 1)
+    pairs.setLen(classes * groups)
+    for i in 0 ..< pairs.len:
+      pairs[i] = -1
+    var next = 0
+    for b in 0 ..< 256:
+      let key = classOf[b] * groups + int(groupOf[b])
+      if pairs[key] < 0:
+        pairs[key] = int32(next)
+        inc next
+      classOf[b] = int(pairs[key])
+    classes = next
+  if classes * words > machineMaxMaskWords:
+    return
+
+  result.words = words
+  result.classes = classes
+  result.slashClass = classOf[ord('/')]
+  for b in 0 ..< 256:
+    result.classOf[b] = uint8(classOf[b])
+  result.masks = newSeq[uint64](classes * words)
+  result.bits = newSeq[WordBits](words)
+  var at = 0
+  for k in picks:
+    let pattern = patterns[k].unsafeAddr
+    let c = pattern.compiled.unsafeAddr
+    let w = int(c.words)
+    let groupOf = c[].part(uint8, c.groupAt)
+    let masks = c[].part(uint64, 0)
+    let bits = c[].part(WordBits, c.bitsAt)
+    var done = newSeq[bool](classes)
+    for b in 0 ..< 256:
+      let class = classOf[b]
+      if not done[class]:
+        done[class] = true
+        let g = int(groupOf[b])
+        for j in 0 ..< w:
+          result.masks[class * words + at + j] = masks[g * w + j]
+    for j in 0 ..< w:
+      result.bits[at + j] = bits[j]
+    result.parts.add MachinePart(
+      index: int32(k),
+      at: int32(at),
+      words: int32(w),
+      accept: c.count,
+      dirOnly: pattern.dirOnly,
+    )
+    result.longest = max(result.longest, pattern.text.len)
+    at += w
+  result.start = newSeq[uint64](2 * words)
+  for part in result.parts:
+    result.start[part.at] = 1
+  closeMachine(result, result.start)
+  result.id = atomicInc(machineIds)
+
+proc fits*(m: RuleMachine, textLen: int): bool =
+  ## Whether each pattern of `m` is matched against `textLen` bytes, not
+  ## turned down for passing the matcher's limit.
+  not overMatchBudget(m.longest, textLen)
+
+proc isEmpty*(m: RuleMachine): bool {.inline.} =
+  m.parts.len == 0
+
+iterator patternIndices*(m: RuleMachine): int =
+  ## The places of the machine's patterns in their file.
+  for part in m.parts:
+    yield int(part.index)
+
+proc stateBytes(m: RuleMachine): int {.inline.} =
+  ## About what a state of the machine takes: its vectors, twice with the
+  ## index, its moves and its best.
+  32 * m.words + 4 * m.classes + 40
+
+proc forget(d: var MachineDfa) =
+  machineBytes -= d.count * d.stateBytes
+  d = MachineDfa()
+
+proc stateOf(d: var MachineDfa, m: RuleMachine, vecs: seq[uint64]): int32 =
+  ## The state of `vecs`, added if it is new, or -1 when it would pass the
+  ## thread's limit or the automaton's own, which gives it up for good.
+  result = d.index.getOrDefault(vecs, -1)
+  if result >= 0:
+    return
+  if machineBytes + d.stateBytes > machineLimit():
+    return -1
+  if d.count >= machineMaxStates:
+    let id = d.id
+    forget(d)
+    d.id = id
+    d.gaveUp = true
+    return -1
+  result = int32(d.count)
+  inc d.count
+  machineBytes += d.stateBytes
+  d.index[vecs] = result
+  d.vecs.add vecs
+  for _ in 0 ..< m.classes:
+    d.moves.add -1
+  d.best.add bestOf(m, vecs, true)
+  d.best.add bestOf(m, vecs, false)
+
+proc dfaOf(m: RuleMachine): ptr MachineDfa =
+  ## The thread's automaton of `m`, started if it has none, or nil when it
+  ## has given up or the thread has no room for it.
+  let at = machineIndex.getOrDefault(m.id, -1)
+  if at >= 0:
+    result = machineDfas[at].addr
+    return if result.gaveUp: nil else: result
+  if machineBytes + 2 * stateBytes(m) > machineLimit():
+    machineDfas.setLen(0)
+    machineIndex.clear
+    machineBytes = 0
+  machineIndex[m.id] = int32(machineDfas.len)
+  machineDfas.add MachineDfa(id: m.id, stateBytes: stateBytes(m))
+  result = machineDfas[^1].addr
+  discard stateOf(result[], m, newSeq[uint64](2 * m.words))
+  discard stateOf(result[], m, m.start)
+  if result.count < 2:
+    # The thread has too little room even for these.
+    forget(result[])
+    result.gaveUp = true
+    return nil
+
+proc runMachine*(m: RuleMachine, text: string, tstart: int, isDir: bool): int =
+  ## The last pattern of `m` that matches `text[tstart .. ^1]`, as
+  ## `matchWithin` decides it with work to spare, or -1. The patterns must
+  ## not pass the matcher's limit on the text (`fits`).
+  assert not m.isEmpty and m.fits(text.len - tstart)
+  when defined(shirabeTestHooks):
+    inc machineRuns
+  let d = dfaOf(m)
+  var i = tstart
+  if d == nil:
+    machineKey = m.start
+  else:
+    let classes = m.classes
+    let size = 2 * m.words
+    var st = 1
+    while true:
+      if st == 0:
+        # No state is left, so no later byte can bring a match back.
+        return -1
+      if i >= text.len:
+        return d.best[2 * st + ord(not isDir)]
+      let class = int(m.classOf[ord(text[i])])
+      var next = d.moves[st * classes + class]
+      if next < 0:
+        machineKey.setLen(size)
+        for j in 0 ..< size:
+          machineKey[j] = d.vecs[st * size + j]
+        stepMachine(m, machineKey, class)
+        next = stateOf(d[], m, machineKey)
+        if next < 0:
+          # The automaton takes no more states; the vectors go on alone.
+          inc i
+          break
+        d.moves[st * classes + class] = next
+      st = int(next)
+      inc i
+  while i < text.len:
+    when defined(shirabeTestHooks):
+      inc machineStepped
+    stepMachine(m, machineKey, int(m.classOf[ord(text[i])]))
+    inc i
+  bestOf(m, machineKey, isDir)
