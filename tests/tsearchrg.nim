@@ -698,7 +698,7 @@ suite "search agrees with rg":
               diff.unexpected.len > 0 or unplanned.len > 0:
             showDiff(c, diff)
             for message in ours.diagnostics:
-              checkpoint "diagnostic: " & message
+              checkpoint "diagnostic: " & $message
           check ours.state == rsDone
           check ours.diagnostics.len == 0
           check diff.missing.len == 0
@@ -770,7 +770,7 @@ suite "search agrees with rg":
           checkpoint "seed: " & $seed & ", case " & $tried
           showDiff(c, diff)
           for message in ours.diagnostics:
-            checkpoint "diagnostic: " & message
+            checkpoint "diagnostic: " & $message
           fail()
       check failed == 0
       check compared > 1000

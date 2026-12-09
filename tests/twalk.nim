@@ -8,7 +8,7 @@ import
 when defined(posix):
   import std/posix
 import shirabe/[walk, winfile]
-import support/[fixture, oracle, processenv]
+import support/[fixture, oracle, processenv, diagtext]
 when defined(shirabeTestHooks):
   from shirabe/ignore/globset import pathWorkLimit
   from shirabe/ignore/override import globWorkLimit
@@ -19,7 +19,7 @@ type
   WalkOutcome = object
     paths: seq[string]
     status: WalkStatus
-    diagnostics: seq[string]
+    diagnostics: seq[Diagnostic]
 
   TeamStopContext = object
     lock: Lock
@@ -80,7 +80,7 @@ proc blockingTeamSetup(context: pointer): Option[GlobalRules] {.gcsafe.} =
 
 proc teamStopWorker(arg: TeamStopArg) {.thread.} =
   let c = arg.context
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     true
   c.statuses[arg.slot].store(ord(runWalkJob(addr c.team, visit, diagnostics)))
@@ -88,7 +88,7 @@ proc teamStopWorker(arg: TeamStopArg) {.thread.} =
 
 proc teamVisitorWorker(arg: TeamVisitorArg) {.thread.} =
   let c = arg.context
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     if path.startsWith("cut"):
       return false
@@ -108,7 +108,7 @@ proc teamVisitorWorker(arg: TeamVisitorArg) {.thread.} =
 
 proc teamWorkStopWorker(arg: TeamWorkStopArg) {.thread.} =
   let c = arg.context
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     withLock c.lock:
       c.entered.store(true)
@@ -119,7 +119,7 @@ proc teamWorkStopWorker(arg: TeamWorkStopArg) {.thread.} =
   c.statuses[arg.slot].store(ord(runWalkJob(addr c.team, visit, diagnostics)))
 
 proc teamShareWorker(c: ptr TeamShareContext) {.thread.} =
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     if (c.blocker.len == 0 or path == c.blocker) and c.held.fetchAdd(1) == 0:
       while not c.release.load():
@@ -156,7 +156,7 @@ proc runHeldTeam(
 
 proc runTeamRaising(
     root: string, opts: WalkOptions
-): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+): tuple[status: WalkStatus, diagnostics: seq[Diagnostic], visited: seq[string]] =
   var team = newWalkTeam(root, opts, 1)
   defer:
     destroyWalkTeam(team)
@@ -180,7 +180,7 @@ proc runTeamHandingOver(
   )
   defer:
     destroyWalkTeam(team)
-  var local, handed: seq[string]
+  var local, handed: seq[Diagnostic]
   var visits, held = 0
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     inc visits
@@ -198,7 +198,7 @@ proc runTeamHandingOver(
 
 proc runTeamUpdatingIgnore(
     root, ignorePath: string
-): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+): tuple[status: WalkStatus, diagnostics: seq[Diagnostic], visited: seq[string]] =
   var team = newWalkTeam(root, WalkOptions(ignoreFiles: {isDotIgnore}), 1)
   defer:
     destroyWalkTeam(team)
@@ -216,7 +216,7 @@ proc failingSetup(context: pointer): Option[GlobalRules] {.nimcall, gcsafe.} =
 
 proc runTeamFailingSetup(
     root: string
-): tuple[status: WalkStatus, diagnostics: seq[string], visited: seq[string]] =
+): tuple[status: WalkStatus, diagnostics: seq[Diagnostic], visited: seq[string]] =
   var team = newWalkTeam(root, defaultWalkOptions(), 1, setup = failingSetup)
   defer:
     destroyWalkTeam(team)
@@ -237,7 +237,7 @@ proc runTeamLevels(root: string): tuple[status: WalkStatus, visited: int, levels
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     inc visited
     true
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   result.status = runWalkJob(addr team, visit, diagnostics)
   result.visited = visited
   result.levels = arenaLevels(team)
@@ -257,7 +257,7 @@ proc runWalk(
     maxPaths = -1,
 ): WalkOutcome =
   var paths: seq[string]
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     paths.add path
     maxPaths < 0 or paths.len < maxPaths
@@ -291,7 +291,7 @@ template checkPaths(actual, expected: untyped) =
 
 proc runSwappingWalk(
     root, trigger, leaf, parent, target: string, env: EnvLookup
-): tuple[status: WalkStatus, paths: seq[string], diagnostics: seq[string]] =
+): tuple[status: WalkStatus, paths: seq[string], diagnostics: seq[Diagnostic]] =
   ## Walks `root` sorted and, when `trigger` is visited, replaces `leaf` (or
   ## `parent`, when given) with a symlink to `target`.
   var opts = defaultWalkOptions()
@@ -319,7 +319,7 @@ proc runBatchedWalk(
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     visited.add path
     true
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var rootDir = noRootDirHandle
   let status = walkFilesWithRoot(
     root, opts, visit, diagnostics, env = tableLookup(isolated.env), rootDir = rootDir
@@ -334,7 +334,7 @@ proc runBatchedWalk(
   ): bool {.closure, gcsafe.} =
     batched.add paths
     true
-  var batchDiagnostics: seq[string]
+  var batchDiagnostics: seq[Diagnostic]
   var batchRootDir = noRootDirHandle
   discard walkFilesWithRoot(
     root,
@@ -362,7 +362,7 @@ proc runCutBatchedWalk(
     inc batches
     seen += paths.len
     false
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var rootDir = noRootDirHandle
   result.status = walkFilesWithRoot(
     root, opts, visit, diagnostics, rootDir = rootDir, visitBatch = visitBatch
@@ -395,7 +395,7 @@ proc runTeamBatchedWalk(
       return false
     batches.add (relDir, paths)
     true
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   result.status = runWalkJob(
     addr team, if nilVisit: nil else: visit, diagnostics, visitBatch = visitBatch
   )
@@ -787,7 +787,7 @@ suite "walk enumeration":
       checkPaths(sorted.paths, expected)
       check sorted.status == wsDone
       # Each copy of `realdir` holds a link up and one to itself.
-      let loops = sorted.diagnostics.filterIt(it.startsWith("File system loop found: "))
+      let loops = sorted.diagnostics.filterIt(it.kind == dkLoop).messages
       check loops.sorted ==
         @[
           "File system loop found: " & fixture.path("dir-link/inner") &
@@ -891,7 +891,7 @@ suite "walk enumeration":
             removeFile(link)
             createSymlink("..", link)
         true
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check walkFiles(
         fixture.root, opts, visit, diagnostics, env = tableLookup(isolated.env)
       ) == wsDone
@@ -901,6 +901,7 @@ suite "walk enumeration":
           "File system loop found: " & fixture.path("d/b") & " points to an ancestor " &
             fixture.root
         ]
+      check diagnostics.mapIt(it.kind) == @[dkLoop]
 
   test "a followed loop is reported even when left out, a broken link only when not":
     let fixture = newFixture()
@@ -941,6 +942,7 @@ suite "walk enumeration":
       check diagnostics[2].startsWith(
         "unable to read '" & fixture.path("d/shown-broken") & "': "
       )
+      check diagnostics.mapIt(it.kind) == @[dkLoop, dkLoop, dkBrokenLink]
       opts.sorted = false
       let team = runTeamWalk(fixture.root, opts)
       checkPaths(team.paths, [nativePath("d/keep.txt")])
@@ -996,6 +998,54 @@ suite "walk enumeration":
         # rg names the ancestor by its canonical path, which on Windows has a
         # `\\?\` prefix and long names where the temp path has 8.3 ones.
         check line.endsWith(DirSep & fixture.root.lastPathPart)
+
+  when defined(posix):
+    test "a followed link to a target that cannot be reached is a failure, not a broken link":
+      if geteuid() == 0:
+        skip()
+      else:
+        let fixture = newFixture()
+        defer:
+          fixture.remove()
+        let isolated = newIsolatedEnv()
+        defer:
+          isolated.remove()
+        discard fixture.file("locked/a.txt")
+        discard fixture.file("d/keep.txt")
+        discard fixture.symlink("d/link", fixture.path("locked/a.txt"))
+        discard chmod(fixture.path("locked").cstring, Mode(0))
+        defer:
+          discard chmod(fixture.path("locked").cstring, Mode(0o700))
+        var opts = defaultWalkOptions()
+        opts.followLinks = true
+        let res = runWalk(isolated, fixture.path("d"), opts)
+        checkPaths(res.paths, ["keep.txt"])
+        check res.diagnostics.len == 1
+        if res.diagnostics.len == 1:
+          check res.diagnostics[0].kind == dkFailure
+          check res.diagnostics[0].startsWith(
+            "unable to read '" & fixture.path("d/link") & "': "
+          )
+
+  when defined(posix):
+    test "a followed link through a file or to a name too long is a broken link":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      discard fixture.file("a.txt")
+      discard fixture.symlink("through", "a.txt/x")
+      discard fixture.symlink("long", 'x'.repeat(300))
+      var opts = defaultWalkOptions()
+      opts.followLinks = true
+      opts.sorted = true
+      let res = runWalk(isolated, fixture.root, opts)
+      checkPaths(res.paths, ["a.txt"])
+      check res.diagnostics.len == 2
+      check res.diagnostics.mapIt(it.kind) == @[dkBrokenLink, dkBrokenLink]
+      check res.diagnostics.allIt(it.startsWith("unable to read '"))
 
   when defined(posix):
     test "a directory replaced by a symlink after its parent is listed is refused":
@@ -1145,7 +1195,7 @@ suite "walk enumeration":
     defer:
       destroyWalkTeam(team)
     var visits: Atomic[int]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       discard visits.fetchAdd(1)
       true
@@ -1160,7 +1210,7 @@ suite "walk enumeration":
       fixture.remove()
     discard fixture.file("a.txt")
     var visits: Atomic[int]
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var rootDir = noRootDirHandle
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       discard visits.fetchAdd(1)
@@ -1814,7 +1864,7 @@ suite "walk enumeration":
         proc walkReporting(root: string, env: EnvLookup): (WalkStatus, int, int, int) =
           var opts = defaultWalkOptions()
           opts.sorted = true
-          var diagnostics: seq[string]
+          var diagnostics: seq[Diagnostic]
           var taken = 0
           var most = 0
           let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
@@ -1926,7 +1976,7 @@ proc walkRaisingStop(
   ## Stops the walk once `stopAfter` files have been seen, as a pool would
   ## when the result queue has enough.
   var paths: seq[string]
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var stop: Atomic[bool]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     paths.add path
@@ -2006,7 +2056,7 @@ suite "walk stop":
       none(string)
     var stop: Atomic[bool]
     stop.store(true)
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       true
     let status =
@@ -2047,7 +2097,7 @@ suite "walk team":
       destroyWalkTeam(team)
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       true
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     expect ValueError:
       discard runWalkJob(addr team, visit, diagnostics, optional = true)
     # The team failed instead of staying pending for the other jobs.
@@ -2244,7 +2294,7 @@ suite "walk team":
         if visited.len == 1:
           pause.store(true)
         true
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var resumed = 0
       let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
         resumed += count
@@ -2288,7 +2338,7 @@ suite "walk team":
         if visited.len == 1:
           pause.store(true)
         true
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
         discard
 
@@ -2330,7 +2380,7 @@ suite "walk team":
         destroyWalkTeam(team)
       let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
         true
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
         raise newException(IOError, "resume failed")
 
@@ -2369,7 +2419,7 @@ suite "walk team":
         raise newException(IOError, "idle failed")
       let quiet: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
         true
-      var other: seq[string]
+      var other: seq[Diagnostic]
       var otherStatus = wsDone
       var slotsDuring = -1
       var visits = 0
@@ -2380,7 +2430,7 @@ suite "walk team":
           otherStatus = runWalkJob(addr team, quiet, other, idle)
           slotsDuring = takenSlots(team)
         true
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       check runWalkJob(addr team, visit, diagnostics) == wsFailed
       check otherStatus == wsFailed
       check other.len == 1
@@ -2410,7 +2460,7 @@ suite "walk team":
     let report: WalkReport = proc() {.closure, gcsafe.} =
       discard reports.fetchAdd(1)
       raise newException(IOError, "report failed")
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     check runWalkJob(addr team, visit, diagnostics, report = report) == wsDone
     check reports.load() == 0
     check diagnostics.len == 1
@@ -2418,7 +2468,7 @@ suite "walk team":
       check "NUL byte" in diagnostics[0]
     # A job that comes later finds the team ended instead of waiting for it
     # to start.
-    var other: seq[string]
+    var other: seq[Diagnostic]
     check runWalkJob(addr team, visit, other, report = report) == wsDone
     check reports.load() == 0
     check other.len == 0

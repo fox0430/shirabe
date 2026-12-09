@@ -1,6 +1,7 @@
 ## Reading git's global configuration to locate the global ignore file.
 
 import std/[options, os, strutils]
+import ../diagnostic
 import std/syncio
 import ./readlimit
 when defined(posix):
@@ -16,7 +17,7 @@ type
 
   GlobalIgnore* = object
     path*: Option[string] ## Global ignore file to read; none when git has none
-    diagnostics*: seq[string]
+    diagnostics*: seq[Diagnostic]
 
 const platformWindows* = when defined(windows): true else: false
 
@@ -253,7 +254,7 @@ proc isAccessDenied(err: OSErrorCode): bool =
     err == OSErrorCode(5) # ERROR_ACCESS_DENIED
 
 proc readConfigFile(
-    path: string, diagnostics: var seq[string], reportDenied = false
+    path: string, diagnostics: var seq[Diagnostic], reportDenied = false
 ): Option[string] =
   ## Reads one config file. A missing file is skipped silently, like git, and
   ## so is a FIFO or another special file. So is one without read permission
@@ -295,7 +296,7 @@ proc readConfigFile(
     close(file)
 
 proc expandUserPath(
-    value: string, home: Option[string], diagnostics: var seq[string]
+    value: string, home: Option[string], diagnostics: var seq[Diagnostic]
 ): Option[string] =
   ## Expands a leading `~` or `~/` the way git does for
   ## `core.excludesFile`. A `~user` prefix or a `%(prefix)/` prefix is not
@@ -319,7 +320,7 @@ proc isMissing(path: string): bool =
   not (fileExists(path) or dirExists(path))
 
 proc resolveExcludesFile(
-    value: string, home: Option[string], diagnostics: var seq[string]
+    value: string, home: Option[string], diagnostics: var seq[Diagnostic]
 ): Option[Option[string]] =
   ## Turns the last `core.excludesFile` value into a path. The outer `none`
   ## means git treats the key as unset: the value was `:(optional)` and its
@@ -339,7 +340,7 @@ proc resolveExcludesFile(
 
 proc readExcludesFile(
     path: string,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     excludesFile: var Option[string],
     reportDenied = false,
 ) =
@@ -428,7 +429,7 @@ proc parseGitBool(text: string): Option[bool] =
     parseGitInt(text)
 
 proc systemConfigPath(
-    lookup: EnvLookup, windows: bool, diagnostics: var seq[string]
+    lookup: EnvLookup, windows: bool, diagnostics: var seq[Diagnostic]
 ): Option[string] =
   ## The system config git reads, or `none` when `$GIT_CONFIG_NOSYSTEM`
   ## turns it off. A value git cannot read as a boolean makes git stop; it is

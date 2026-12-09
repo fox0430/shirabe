@@ -24,7 +24,7 @@ type Measure = object
   samples: seq[int64] ## Microseconds of the timed runs
   count: int ## Paths, or matching lines, of the last run
   state: string ## Terminal state, or why the last run did not end
-  diagnostics: seq[string]
+  diagnostics: seq[Diagnostic]
 
 proc envInt(name: string, fallback: int): int =
   let text = getEnv(name)
@@ -113,7 +113,7 @@ proc measureWalk(root: string, reps: int): Measure =
   ## The single-threaded walk, as `tcorpus` times it.
   for rep in 0 ..< reps:
     var count = 0
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
       inc count
       true
@@ -194,7 +194,7 @@ proc noteProblems(
   if ours.count != theirs:
     notes.addNote label & ": shirabe " & $ours.count & ", rg " & $theirs
   for message in ours.diagnostics:
-    notes.addNote "diagnostic: " & message
+    notes.addNote "diagnostic: " & $message
 
 proc main() =
   let root = getEnv("SHIRABE_CORPUS")

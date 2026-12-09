@@ -2,6 +2,7 @@
 
 import std/[monotimes, times]
 import shirabe/[pool, searcher]
+import ./diagtext
 
 type
   PathHit* = object
@@ -19,7 +20,7 @@ type
     groups*: seq[FileHits] ## As `take` handed them out
     hits*: seq[PathHit] ## The lines of `groups`, in order
     state*: RunState
-    diagnostics*: seq[string]
+    diagnostics*: seq[Diagnostic]
     warnings*: seq[string]
 
 proc pathHits*(groups: openArray[FileHits]): seq[PathHit] =

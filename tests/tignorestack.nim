@@ -3,7 +3,7 @@
 import std/[algorithm, options, os, osproc, random, sets, strtabs, strutils, unittest]
 import shirabe/ignore/stack
 import shirabe/ignore/[glob, globset]
-import support/[fixture, gitignore, oracle]
+import support/[fixture, gitignore, oracle, diagtext]
 when not defined(windows):
   from std/posix import mkfifo
 
@@ -20,7 +20,7 @@ proc newTestStack(
     sources: set[IgnoreSource] = allIgnoreSources,
     named: seq[string] = @[],
 ): IgnoreStack =
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   newIgnoreStack(
     root,
     sources,
@@ -34,7 +34,7 @@ proc collectFiles(
     stack: var IgnoreStack,
     absDir, relDir: string,
     showHidden: bool,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     files: var seq[string],
 ) =
   ## Walks a tree with the same rules a real walk applies: an ignored
@@ -72,7 +72,7 @@ proc stackFiles(
     sources: set[IgnoreSource] = allIgnoreSources,
     named: seq[string] = @[],
 ): seq[string] =
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var stack = newTestStack(isolated, root, sources, named)
   collectFiles(stack, root, "", showHidden, diagnostics, result)
   result.sort()
@@ -319,7 +319,7 @@ suite "repository scope":
       discard fixture.gitDir(".git")
       for name in ["sub/.ignore", "sub/.gitignore", ".git/info/exclude"]:
         discard fixture.fifo(name)
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -451,7 +451,7 @@ suite "walker paths":
     discard fixture.file("a/b/.gitignore", "*.o\nc/\n")
     discard fixture.dir("a/b/c")
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newTestStack(isolated, fixture.root)
     stack.pushDir("a/", diagnostics)
     stack.pushDir("a/b/", diagnostics)
@@ -491,7 +491,7 @@ suite "walker paths":
     discard fixture.gitDir("b/.git")
     discard fixture.file("b/.gitignore", "z\n")
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newTestStack(isolated, fixture.root)
     stack.pushDir("a", diagnostics, present = {dmIgnore})
     check stack.match("a/x", false) == imNone
@@ -517,7 +517,7 @@ suite "arena lifetime":
     discard fixture.file(".ignore", "*.log\n")
     discard fixture.dir("sub")
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var original = newTestStack(isolated, fixture.root, {isDotIgnore})
     var copied = original
     closeIgnoreStack(original)
@@ -540,7 +540,7 @@ suite "arena lifetime":
     discard fixture.file(".ignore", "*.log\n")
 
     let arena = newIgnoreArena()
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var first = newIgnoreStack(
       fixture.root, {isDotIgnore}, diagnostics, tableLookup(isolated.env), arena = arena
     )
@@ -575,7 +575,7 @@ suite "arena lifetime":
       freeIgnoreArena(arena)
     let raising: IgnoreWarning = proc(message: string) {.closure, gcsafe.} =
       raise newException(ValueError, message)
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
 
     proc build(warn: IgnoreWarning): IgnoreStack =
       newIgnoreStack(
@@ -619,7 +619,7 @@ suite "repository reuse":
       let repo = "r" & $i
       discard fixture.gitDir(repo & "/.git")
       discard fixture.file(repo & "/.git/info/exclude", "only" & $i & "\n")
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newTestStack(isolated, fixture.root)
     let before = repoCount(stack)
     for i in 0 ..< 20:
@@ -655,7 +655,7 @@ suite "repository reuse":
     let arena = newIgnoreArena()
     defer:
       freeIgnoreArena(arena)
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var base = newIgnoreStack(
       fixture.root,
       allIgnoreSources,
@@ -717,7 +717,7 @@ suite "repository reuse":
     let arena = newIgnoreArena()
     defer:
       freeIgnoreArena(arena)
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var base = newIgnoreStack(
       fixture.root,
       allIgnoreSources,
@@ -1017,7 +1017,7 @@ suite "ignore files above the root":
         setCurrentDir(saved)
       removeDir(gone)
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         "sub", allIgnoreSources, diagnostics, tableLookup(isolated.env), windows = false
       )
@@ -1305,7 +1305,7 @@ suite "input limits":
     discard fixture.file("b.txt")
     writeFile(fixture.path(".gitignore"), "*.log\n" & "#".repeat(8 * 1024 * 1024))
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newIgnoreStack(
       fixture.root,
       allIgnoreSources,
@@ -1345,7 +1345,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1393,7 +1393,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1427,7 +1427,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1457,7 +1457,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1491,7 +1491,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1525,7 +1525,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1562,7 +1562,7 @@ suite "input limits":
       defer:
         pathIgnoreRulesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1605,7 +1605,7 @@ suite "input limits":
       defer:
         pathMatcherBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},
@@ -1647,7 +1647,7 @@ suite "input limits":
       defer:
         pathIgnoreRulesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.path("sub"),
         {isDotIgnore},
@@ -1688,7 +1688,7 @@ suite "input limits":
       defer:
         pathIgnoreRulesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1729,7 +1729,7 @@ suite "input limits":
       # take most of the path's rules.
       let global =
         initGlobalRules(some(parseIgnoreRules("*.glob\n" & "g\n".repeat(6_000))))
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1765,7 +1765,7 @@ suite "input limits":
 
       let global =
         initGlobalRules(some(parseIgnoreRules("*.glob\n" & "g\n".repeat(12_000))))
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1815,7 +1815,7 @@ suite "input limits":
       defer:
         pathIgnoreBytesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1855,7 +1855,7 @@ suite "input limits":
 
       for (root, sub) in [("repo", "sub/"), ("repo/sub", "")]:
         checkpoint "rooted at " & root
-        var diagnostics: seq[string]
+        var diagnostics: seq[Diagnostic]
         var stack = newIgnoreStack(
           fixture.path(root),
           allIgnoreSources,
@@ -1897,7 +1897,7 @@ suite "input limits":
 
       # The outer `.gitignore` does not apply inside `inner`, so the inner
       # one fits whether the walk starts above it or at it.
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var outer = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1951,7 +1951,7 @@ suite "input limits":
       defer:
         pathIgnoreRulesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -1996,7 +1996,7 @@ suite "input limits":
       defer:
         pathIgnoreRulesLimit = previous
 
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         allIgnoreSources,
@@ -2040,7 +2040,7 @@ suite "input limits":
     discard fixture.file("b.txt")
     discard fixture.file(".ignore", repeat('x', 4 * 1024 + 1) & "\n*.log\n")
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newIgnoreStack(
       fixture.root,
       {isDotIgnore},
@@ -2067,7 +2067,7 @@ suite "input limits":
       isolated.remove()
     discard fixture.file(".ignore", "x*\n" & "!x*y\n".repeat(100))
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newIgnoreStack(
       fixture.root,
       {isDotIgnore},
@@ -2125,7 +2125,7 @@ suite "matcher work per path":
         dir.add "d" & $i & "/"
       discard fixture.file(dir & ".ignore", "*.log\n")
       var stack = newTestStack(isolated, fixture.path("d0/d1"), {isDotIgnore})
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       stack.pushDir("d2", diagnostics)
       stack.pushDir("d2/d3", diagnostics)
       check diagnostics.len == 0
@@ -2177,7 +2177,7 @@ suite "matcher work per path":
       let deep = repeat('d', 100)
       discard fixture.file(deep & "/.ignore", "nomatch\n")
       var stack = newTestStack(isolated, fixture.root, {isDotIgnore})
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       stack.pushDir(deep, diagnostics)
       check diagnostics.len == 0
 
@@ -2205,7 +2205,7 @@ suite "matcher work per path":
       discard fixture.file(".ignore", "x\n")
       discard fixture.file(deep & "/.ignore", "nomatch\n")
       var stack = newTestStack(isolated, fixture.root, {isDotIgnore})
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       stack.pushDir(deep, diagnostics)
       check diagnostics.len == 0
 
@@ -2352,7 +2352,7 @@ suite "named ignore files":
     writeFile(comments, "# nothing\n")
     let named = @[missing, good, isolated.home, "bad\0path", comments]
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newIgnoreStack(
       fixture.root,
       allIgnoreSources,
@@ -2384,7 +2384,7 @@ suite "named ignore files":
         isolated.remove()
       let comments = isolated.root / "comment-ignore"
       writeFile(comments, "# nothing\n")
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {},
@@ -2415,7 +2415,7 @@ suite "named ignore files":
       let writer =
         startProcess("/bin/sh", args = ["-c", "printf '*.log\\n' > \"$1\"", "sh", fifo])
 
-    var diagnostics: seq[string]
+    var diagnostics: seq[Diagnostic]
     var stack = newIgnoreStack(
       fixture.root,
       allIgnoreSources,
@@ -2455,7 +2455,7 @@ suite "named ignore files":
 
       # The named file fits and is counted first, so the root's `.ignore`
       # is the one that takes the path past the limit.
-      var diagnostics: seq[string]
+      var diagnostics: seq[Diagnostic]
       var stack = newIgnoreStack(
         fixture.root,
         {isDotIgnore},

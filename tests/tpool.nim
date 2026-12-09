@@ -6,6 +6,7 @@ import
 when defined(posix):
   import std/posix
 import shirabe/ignore/stack
+import support/diagtext
 import shirabe/pool
 import shirabe/walk
 import support/fixture
@@ -14,7 +15,7 @@ import support/processenv
 type RunOutcome = object
   paths: seq[string]
   state: RunState
-  diagnostics: seq[string]
+  diagnostics: seq[Diagnostic]
   warnings: seq[string]
 
 const drainTimeoutMs = 30_000
@@ -76,7 +77,7 @@ proc sortedOptions(): WalkOptions =
   result.sorted = true
 
 proc directWalk(root: string, opts = defaultWalkOptions()): seq[string] =
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   var collected: seq[string]
   let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
     collected.add path

@@ -231,10 +231,12 @@ suite "facade":
     var files = startFiles(none, ".", defaultWalkOptions(), 0)
     check files.state() == rsDone
     check files.refused
-    check files.diagnostics() == @["the pool is not initialized"]
+    check files.diagnostics() ==
+      @[Diagnostic(kind: dkFailure, message: "the pool is not initialized")]
     var search =
       startSearch(none, ".", defaultWalkOptions(), SearchOptions(pattern: "x"))
     check search.state() == rsDone
     check search.refused
     check search.take(10).len == 0
-    check search.diagnostics() == @["the pool is not initialized"]
+    check search.diagnostics() ==
+      @[Diagnostic(kind: dkFailure, message: "the pool is not initialized")]

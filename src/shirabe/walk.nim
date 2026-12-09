@@ -24,13 +24,14 @@
 import std/[algorithm, atomics, deques, locks, options, os]
 when defined(linux):
   from std/strutils import endsWith
+import ./diagnostic
 import ./ignore/[override, stack]
 from ./ignore/gitconfig import systemEnv
 
 export
   stack.IgnoreSource, stack.allIgnoreSources, stack.EnvLookup, stack.GlobalRules,
   stack.loadGlobalRules, stack.initGlobalRules, stack.rules, stack.IgnoreWarning,
-  override.GlobError
+  override.GlobError, diagnostic.Diagnostic, diagnostic.DiagnosticKind, diagnostic.`$`
 
 when defined(windows):
   type RootDirHandle* = int
@@ -137,6 +138,9 @@ type
     link: bool ## A followed link; `kind` is its target's
     target: FileKey ## A followed link to a directory: the directory's key
     problem: string ## Why an `ekBroken` link could not be resolved
+    missing: bool
+      ## An `ekBroken` link whose target does not exist, as a path through a
+      ## file or a name too long, or whose chain of links never ends
 
   FollowTrail = object
     ## How a walk that follows links reached a directory. Empty when links
@@ -297,14 +301,14 @@ when defined(windows):
 
   const noRootDirHandle* = RootDirHandle(-1)
 
-  proc openRootDir(root: string, diagnostics: var seq[string]): RootDirHandle =
+  proc openRootDir(root: string, diagnostics: var seq[Diagnostic]): RootDirHandle =
     ## A missing root is reported when the first listing is read.
     RootDirHandle(0)
 
   proc closeRootDir(root: RootDirHandle) =
     discard
 
-  proc enterable(dir: string, diagnostics: var seq[string]): bool =
+  proc enterable(dir: string, diagnostics: var seq[Diagnostic]): bool =
     ## Opens `dir` again without following a reparse point. The parent
     ## listing typed the entry, so a symlink swapped in for it since then is
     ## refused here instead of being read. The check and the listing are
@@ -376,7 +380,7 @@ when defined(windows):
   proc openEntries(
       root: RootDirHandle,
       relDir, dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
   ): OpenedDir =
     ## Checks a directory below the root again, so a link swapped in for it
@@ -391,6 +395,19 @@ when defined(windows):
         result.key = handleKey(handle)
         discard closeHandle(handle)
 
+  proc isMissing(code: OSErrorCode): bool =
+    ## What a missing path has meant, as for ignore files, and a chain of
+    ## links that never ends.
+    const
+      ErrorPathNotFound = 3
+      ErrorInvalidName = 123
+      ErrorFilenameExcedRange = 206
+      ErrorCantResolveFilename = 1921
+    code.int32 in [
+      ERROR_FILE_NOT_FOUND, ErrorPathNotFound, ErrorInvalidName,
+      ErrorFilenameExcedRange, ErrorCantResolveFilename,
+    ]
+
   proc linkEntry(dir, name: string, hidden: bool, entry: var Entry): bool =
     ## Resolves a link the listing found by opening it without
     ## FILE_FLAG_OPEN_REPARSE_POINT, so its kind is the target's. Returns
@@ -401,6 +418,7 @@ when defined(windows):
     template broken(code: OSErrorCode) =
       entry.kind = ekBroken
       entry.problem = osErrorMsg(code).strip(leading = false)
+      entry.missing = isMissing(code)
       return true
 
     let handle = openFollowed(dir / name)
@@ -434,7 +452,7 @@ when defined(windows):
   proc readEntries(
       opened: OpenedDir,
       dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       found: var set[DirMarker],
   ): seq[Entry] =
     ## Reads one directory through FindFirstFileW so that the hidden
@@ -515,7 +533,7 @@ else:
   proc isInterrupted(error: OSErrorCode): bool =
     error == OSErrorCode(EINTR)
 
-  proc openRootDir(root: string, diagnostics: var seq[string]): RootDirHandle =
+  proc openRootDir(root: string, diagnostics: var seq[Diagnostic]): RootDirHandle =
     ## Opens the walk root, following links in it. Paths below the root are
     ## then resolved from this descriptor.
     while true:
@@ -534,7 +552,7 @@ else:
   proc openSubDir(
       root: RootDirHandle,
       relDir, dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
   ): cint =
     ## Opens `relDir` below `root` and returns the descriptor. A symlink
@@ -613,6 +631,8 @@ else:
         continue
       entry.kind = ekBroken
       entry.problem = osErrorMsg(error)
+      # What a missing file has meant, as for ignore files.
+      entry.missing = error.int32 in [ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG]
       return true
     if S_ISDIR(info.st_mode):
       entry.kind = ekDirectory
@@ -627,7 +647,7 @@ else:
   proc entryKind(
       dirFd: cint,
       dir, name: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
       entry: var Entry,
   ): bool =
@@ -662,7 +682,7 @@ else:
       dirFd: cint,
       dir, name: string,
       dType: int,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
       entry: var Entry,
   ): bool =
@@ -727,7 +747,7 @@ when defined(posix) and defined(linux):
   proc openEntries(
       root: RootDirHandle,
       relDir, dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
   ): OpenedDir =
     ## Opens the directory without following a link in its last component,
@@ -748,7 +768,7 @@ when defined(posix) and defined(linux):
   iterator readEntries(
       opened: var OpenedDir,
       dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       found: var set[DirMarker],
   ): Entry =
     ## Reads one opened directory. Only the entry type is inspected, and a stat
@@ -814,7 +834,7 @@ elif defined(posix):
   proc openEntries(
       root: RootDirHandle,
       relDir, dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       follow: bool,
   ): OpenedDir =
     ## Opens the directory without following a link in its last component,
@@ -843,7 +863,7 @@ elif defined(posix):
   iterator readEntries(
       opened: OpenedDir,
       dir: string,
-      diagnostics: var seq[string],
+      diagnostics: var seq[Diagnostic],
       found: var set[DirMarker],
   ): Entry =
     ## Reads one opened directory. Only the entry type is inspected, and a stat
@@ -889,7 +909,7 @@ proc compareEntries(a, b: Entry): int =
 proc readHead(
     opened: var OpenedDir,
     dir: string,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     found: var set[DirMarker],
     entries: var seq[Entry],
 ): bool =
@@ -932,7 +952,7 @@ proc reportUndecided(
     reported: ptr Atomic[bool],
     path: string,
     globs: bool,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     warn: IgnoreWarning,
 ) =
   ## Tells of the first path of a walk that its globs or ignore rules ran out
@@ -959,7 +979,7 @@ proc skipEntry(
     root, relPath: string,
     isDir, hidden: bool,
     reported: ptr Atomic[bool],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     warn: IgnoreWarning,
 ): bool =
   ## Applies the walk's globs first, then the ignore files and the hidden
@@ -1030,20 +1050,22 @@ proc reportLoop(
     keys: openArray[FileKey],
     ancestors: openArray[Ancestor],
     target: FileKey,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
 ): bool =
   ## Reports the directory at `relPath` as a loop when `target`, its key, is
   ## among `keys`, those of the directories on its way from the root down,
   ## or among the `ancestors` of the root, as rg reports one.
   for level in countdown(keys.high, 0):
     if keys[level] == target:
-      diagnostics.add "File system loop found: " & root / relPath &
-        " points to an ancestor " & rootPathOf(root, leadingPath(relPath, level))
+      diagnostics.add dkLoop,
+        "File system loop found: " & root / relPath & " points to an ancestor " &
+          rootPathOf(root, leadingPath(relPath, level))
       return true
   for ancestor in ancestors:
     if ancestor.key == target:
-      diagnostics.add "File system loop found: " & root / relPath &
-        " points to an ancestor " & ancestor.path
+      diagnostics.add dkLoop,
+        "File system loop found: " & root / relPath & " points to an ancestor " &
+          ancestor.path
       return true
   false
 
@@ -1052,7 +1074,7 @@ proc enclosesLink(
     entry: Entry,
     keys: openArray[FileKey],
     ancestors: openArray[Ancestor],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
 ): bool =
   ## Reports a followed link to a directory the walk is already inside, so it
   ## is not entered, with `keys` and `ancestors` as in `reportLoop`. Comes
@@ -1068,7 +1090,7 @@ proc followInto(
     unresolved: string,
     link: bool,
     resolve: bool,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     dir: var string,
 ): bool =
   ## For a walk that follows links, checks a directory just opened against
@@ -1092,8 +1114,11 @@ proc followInto(
     dir = if resolved.isSome: resolved.get else: absDir
   true
 
-proc reportBroken(root, relPath: string, entry: Entry, diagnostics: var seq[string]) =
-  diagnostics.add "unable to read '" & root / relPath & "': " & entry.problem
+proc reportBroken(
+    root, relPath: string, entry: Entry, diagnostics: var seq[Diagnostic]
+) =
+  let kind = if entry.missing: dkBrokenLink else: dkFailure
+  diagnostics.add kind, "unable to read '" & root / relPath & "': " & entry.problem
 
 proc visitFile(
     stack: var IgnoreStack,
@@ -1105,7 +1130,7 @@ proc visitFile(
     entry: Entry,
     batch: var seq[string],
     reported: ptr Atomic[bool],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     warn: IgnoreWarning,
 ): WalkStatus {.gcsafe.} =
   let relPath = entryPath(relDir, entry)
@@ -1149,7 +1174,7 @@ proc enterDirectory(
     visit: WalkVisitor,
     visitBatch: WalkBatchVisitor,
     stop: WalkSignal,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     warn: IgnoreWarning,
     reported: ptr Atomic[bool],
     root: RootDirHandle,
@@ -1245,7 +1270,7 @@ proc walkDirectory(
     visit: WalkVisitor,
     visitBatch: WalkBatchVisitor,
     stop: WalkSignal,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     warn: IgnoreWarning,
     report: WalkReport,
     root: RootDirHandle,
@@ -1377,7 +1402,7 @@ proc walkParsed*(
     opts: WalkOptions,
     overrides: Overrides,
     visit: WalkVisitor,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     stop: WalkSignal,
     env: EnvLookup,
     global: Option[GlobalRules],
@@ -1431,7 +1456,7 @@ proc walkFilesWithRoot*(
     root: string,
     opts: WalkOptions,
     visit: WalkVisitor,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     stop: WalkSignal = nil,
     env: EnvLookup = systemEnv(),
     global: Option[GlobalRules] = none(GlobalRules),
@@ -1469,7 +1494,7 @@ proc walkFiles*(
     root: string,
     opts: WalkOptions,
     visit: WalkVisitor,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     stop: WalkSignal = nil,
     env: EnvLookup = systemEnv(),
     global: Option[GlobalRules] = none(GlobalRules),
@@ -1946,7 +1971,7 @@ proc processWalkTask(
     task: WalkTask,
     visit: WalkVisitor,
     visitBatch: WalkBatchVisitor,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     children: var seq[WalkTask],
     files: var seq[string],
     report: WalkReport,
@@ -2091,7 +2116,7 @@ proc processWalkTask(
 proc startWalk(
     s: ptr WalkTeamShared,
     slot: int,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     report: WalkReport,
     warn: IgnoreWarning,
 ) =
@@ -2177,7 +2202,7 @@ proc startWalk(
 proc runWalkJob*(
     team: ptr WalkTeam,
     visit: WalkVisitor,
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     idle: WalkIdle = nil,
     optional = false,
     resume: WalkResume = nil,

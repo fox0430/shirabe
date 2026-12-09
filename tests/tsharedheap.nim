@@ -6,6 +6,7 @@
 import
   std/[algorithm, compilesettings, options, os, osproc, strutils, tempfiles, unittest]
 import shirabe/[walk, searcher]
+import support/diagtext
 
 const
   nimExe = getCurrentCompilerExe()
@@ -57,7 +58,7 @@ proc compileWith(
 
 const walkAndSearch = """
 import std/[options, os]
-import shirabe/[walk, searcher]
+import shirabe/[diagnostic, walk, searcher]
 
 var root {.threadvar.}: string
 var files {.threadvar.}: int
@@ -66,14 +67,14 @@ var finder {.threadvar.}: Searcher
 
 root = paramStr(1)
 finder = newSearcher(SearchOptions(pattern: "needle"))
-var diagnostics: seq[string]
+var diagnostics: seq[Diagnostic]
 discard walkFiles(
   root,
   WalkOptions(ignoreFiles: allIgnoreSources),
   proc(path: string): bool {.gcsafe.} =
     inc files
     var found: seq[LineHit]
-    var errors: seq[string]
+    var errors: seq[Diagnostic]
     discard finder.searchFile(root / path, path, found, errors)
     hits += found.len
     # A full collection with every file finds any rule the collector cannot
@@ -112,14 +113,14 @@ proc expected(root: string): string =
   ## The counts the default memory manager gives for the same tree.
   var files, hits: int
   var searcher = newSearcher(SearchOptions(pattern: "needle"))
-  var diagnostics: seq[string]
+  var diagnostics: seq[Diagnostic]
   discard walkFiles(
     root,
     WalkOptions(ignoreFiles: allIgnoreSources),
     proc(path: string): bool =
       inc files
       var found: seq[LineHit]
-      var errors: seq[string]
+      var errors: seq[Diagnostic]
       discard searcher.searchFile(root / path, path, found, errors)
       hits += found.len
       true,

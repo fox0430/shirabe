@@ -2,7 +2,7 @@
 
 import std/[options, os, random, strtabs, strutils, unittest]
 import shirabe/ignore/gitconfig
-import support/[fixture, oracle]
+import support/[fixture, oracle, diagtext]
 when defined(posix):
   import std/posix
 

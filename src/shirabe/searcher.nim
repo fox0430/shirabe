@@ -15,7 +15,7 @@
 ## reported as a diagnostic and the search moves on to the next file.
 
 import std/[atomics, options, os, strutils]
-import ./[matcher, utf16, walk]
+import ./[diagnostic, matcher, utf16, walk]
 
 when defined(windows):
   import std/winlean
@@ -26,7 +26,8 @@ else:
 
 export
   matcher.CaseMode, matcher.SearchOptions, matcher.PatternError,
-  matcher.defaultSearchOptions, matcher.defaultMaxLineBytes, WalkSignal
+  matcher.defaultSearchOptions, matcher.defaultMaxLineBytes, WalkSignal,
+  diagnostic.Diagnostic, diagnostic.DiagnosticKind, diagnostic.`$`
 
 const
   defaultChunkSize* = 64 * 1024 ## Bytes read at a time before a line is split.
@@ -125,8 +126,9 @@ type
     ssCut ## The file held a hit past the caller's limit
     ssStopped ## The stop flag was raised
 
-  HitFlusher* =
-    proc(hits: var seq[LineHit], diagnostics: var seq[string]): bool {.closure, gcsafe.}
+  HitFlusher* = proc(hits: var seq[LineHit], diagnostics: var seq[Diagnostic]): bool {.
+    closure, gcsafe
+  .}
     ## Takes the hits and diagnostics gathered so far and leaves both empty.
     ## A call for `flushBytes` may leave them as they are instead; the next
     ## one comes when as much text has gathered again. Returning false stops
@@ -722,7 +724,7 @@ proc searchBuffer(
     path: string,
     firstLine: int,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits: int,
     flush: HitFlusher,
     flushAt, flushBytes: int,
@@ -1099,7 +1101,7 @@ else:
       closeSearchDir(dir)
     cache.openSearchFileAt(dir, name, follow, fd, message)
 
-proc reportLongLine(path: string, diagnostics: var seq[string]) =
+proc reportLongLine(path: string, diagnostics: var seq[Diagnostic]) =
   diagnostics.add "line too long in '" & path &
     "' (over 16 MiB); the rest of the file is skipped"
 
@@ -1122,7 +1124,7 @@ proc searchOpened(
     fd: FileHandle,
     path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits: int,
     stop: WalkSignal,
     allowBinary: bool,
@@ -1284,7 +1286,7 @@ proc searchFileBody(
     dir: RootDirHandle,
     name, absPath, path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits: int,
     stop: WalkSignal,
     allowBinary: bool,
@@ -1348,7 +1350,7 @@ proc searchFile*(
     searcher: var Searcher,
     absPath, path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits = 0,
     stop: WalkSignal = nil,
     allowBinary = false,
@@ -1411,7 +1413,7 @@ proc searchFileBelow*(
     rootDir: RootDirHandle,
     absPath, path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits = 0,
     stop: WalkSignal = nil,
     allowBinary = false,
@@ -1442,7 +1444,7 @@ proc searchFileAt*(
     dir: RootDirHandle,
     name, absPath, path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits = 0,
     stop: WalkSignal = nil,
     allowBinary = false,
@@ -1469,7 +1471,7 @@ proc searchStream*(
     file: File,
     path: string,
     hits: var seq[LineHit],
-    diagnostics: var seq[string],
+    diagnostics: var seq[Diagnostic],
     maxHits = 0,
     stop: WalkSignal = nil,
     allowBinary = false,
