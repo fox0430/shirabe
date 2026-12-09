@@ -14,9 +14,11 @@ type
     patterns*: seq[IgnorePattern]
     compiled: bool ## `compile` has filled in the fields below
     bound: WorkBound ## `workBound` of the patterns
-    pathMachine: RuleMachine ## The anchored patterns, read from `start`
-    nameMachine: RuleMachine ## The others, read from the last component
-    inMachine: seq[bool] ## Which patterns a machine decides
+    pathMachines: seq[RuleMachine] ## The anchored patterns, read from `start`
+    nameMachines: seq[RuleMachine] ## The others, read from the last component
+    machineOf: seq[int32]
+      ## The machine in `pathMachines` or `nameMachines`, as the pattern is
+      ## anchored or not, that decides each pattern, or -1
 
 const maxPathWork = 64 * 1024 * 1024
   ## Most matcher steps one path may take over all the ignore files that
@@ -83,13 +85,17 @@ proc compile*(rules: var IgnoreRules) =
   rules.bound = WorkBound()
   for pattern in rules.patterns:
     rules.bound += pattern.workBound
-  rules.pathMachine = buildMachine(rules.patterns, anchored = true)
-  rules.nameMachine = buildMachine(rules.patterns, anchored = false)
-  rules.inMachine = newSeq[bool](rules.patterns.len)
-  for k in rules.pathMachine.patternIndices:
-    rules.inMachine[k] = true
-  for k in rules.nameMachine.patternIndices:
-    rules.inMachine[k] = true
+  rules.pathMachines = buildMachines(rules.patterns, anchored = true)
+  rules.nameMachines = buildMachines(rules.patterns, anchored = false)
+  rules.machineOf = newSeq[int32](rules.patterns.len)
+  for k in 0 ..< rules.machineOf.len:
+    rules.machineOf[k] = -1
+  for i, m in rules.pathMachines:
+    for k in m.patternIndices:
+      rules.machineOf[k] = int32(i)
+  for i, m in rules.nameMachines:
+    for k in m.patternIndices:
+      rules.machineOf[k] = int32(i)
   rules.compiled = true
 
 proc matcherBytes*(rules: IgnoreRules): int =
@@ -174,23 +180,62 @@ proc matchDecided*(
   if not rules[].compiled:
     return match(rules, path, isDir, work, start, nameAt)
   # A machine runs only when none of its patterns would be turned down for
-  # passing the matcher's limit; otherwise they are tried one by one.
-  var usePath =
-    not rules[].pathMachine.isEmpty and rules[].pathMachine.fits(path.len - start)
-  var useName =
-    not rules[].nameMachine.isEmpty and rules[].nameMachine.fits(path.len - nameAt)
+  # passing the matcher's limit; otherwise they are tried one by one. The
+  # machines are run from the one with the latest patterns, and one whose
+  # patterns all come before the last found is passed over.
+  var machines = true
   when defined(shirabeTestHooks):
     if machinesOff:
-      usePath = false
-      useName = false
+      machines = false
+  let pathLen = path.len - start
+  let nameLen = path.len - nameAt
   var best = -1
-  if usePath:
-    best = rules[].pathMachine.runMachine(path, start, isDir)
-  if useName:
-    best = max(best, rules[].nameMachine.runMachine(path, nameAt, isDir))
+  # Whether each machine that holds a pattern after `best` fits the path:
+  # those are the ones the loop below visits, and most paths fit them all,
+  # so a pattern's machine is looked at only when one does not.
+  var allFit = machines
+  if machines:
+    var p = rules[].pathMachines.high
+    var n = rules[].nameMachines.high
+    while true:
+      let pathLast =
+        if p >= 0:
+          rules[].pathMachines[p].last
+        else:
+          -1
+      let nameLast =
+        if n >= 0:
+          rules[].nameMachines[n].last
+        else:
+          -1
+      if max(pathLast, nameLast) <= best:
+        break
+      if pathLast > nameLast:
+        let m = rules[].pathMachines[p].addr
+        if m[].fits(pathLen):
+          best = max(best, m[].runMachine(path, start, isDir))
+        else:
+          allFit = false
+        dec p
+      else:
+        let m = rules[].nameMachines[n].addr
+        if m[].fits(nameLen):
+          best = max(best, m[].runMachine(path, nameAt, isDir))
+        else:
+          allFit = false
+        dec n
   for k in countdown(rules[].patterns.high, best + 1):
     let pattern = rules[].patterns[k].addr
-    let decided = rules[].inMachine[k] and (if pattern.anchored: usePath else: useName)
+    let at = rules[].machineOf[k]
+    let decided =
+      if allFit:
+        at >= 0
+      elif not machines or at < 0:
+        false
+      elif pattern.anchored:
+        rules[].pathMachines[at].fits(pathLen)
+      else:
+        rules[].nameMachines[at].fits(nameLen)
     if not decided and pattern[].matchWithin(path, nameAt, isDir, work, start) == mvYes:
       return if pattern.negated: imWhitelisted else: imIgnored
   if best >= 0:

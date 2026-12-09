@@ -2065,14 +2065,16 @@ type
     ## words of their own in one pair of vectors, so a byte moves them all
     ## in one step, and a thread moves the vectors through its automaton of
     ## the machine (`MachineDfa`), one look-up a byte for the whole file.
-    ## Bytes every pattern reads alike share a class. Empty when the file
-    ## has fewer than two such patterns or they would take too much room.
+    ## Bytes every pattern reads alike share a class. A file whose patterns
+    ## would take too much room in one machine has them split, in file
+    ## order, over several (`buildMachines`).
     id: int ## Tells this machine from every other built in the process
     parts: seq[MachinePart] ## In file order
     words: int
     classes: int
     slashClass: int
     longest: int ## The longest text of its patterns
+    last: int ## The place in its file of its last pattern
     classOf: array[256, uint8]
     masks: seq[uint64] ## The tokens other than stars that read each class
     bits: seq[WordBits]
@@ -2094,8 +2096,11 @@ type
     index: Table[seq[uint64], int32]
 
 const
-  machineMaxWords = 1024 ## The most words of states a machine holds
-  machineMaxMaskWords = 1 shl 15 ## The most words of masks a machine holds
+  machineMaxWords = 128
+    ## The most words of states a machine holds. A state of a wider one
+    ## takes so much room that a thread keeps few of them, and a file that
+    ## would fill one is split over several. Its masks then take at most
+    ## 256 classes of 128 words, 256 KiB.
   machineMaxBytes = 8 * 1024 * 1024
     ## About the most a thread keeps in its automata. A state past it is
     ## not kept; the match that finds it steps the vectors itself to the
@@ -2115,6 +2120,9 @@ when defined(shirabeTestHooks):
   var machineByteLimit* {.threadvar.}: int
     ## Lowers `machineMaxBytes`, so tests can fill a thread mid-match; zero
     ## keeps the built-in limit.
+  var machineWordLimit* {.threadvar.}: int
+    ## Lowers `machineMaxWords` while machines are built, so tests can split
+    ## small files over several; zero keeps the built-in limit.
   var machineRuns* {.threadvar.}: int ## Matches that ran on a machine
   var machineStepped* {.threadvar.}: int
     ## Bytes a machine stepped its vectors over without its automaton
@@ -2124,6 +2132,12 @@ when defined(shirabeTestHooks):
     machineDfas = @[]
     machineIndex.clear
     machineBytes = 0
+
+proc machineWords(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if machineWordLimit > 0: machineWordLimit else: machineMaxWords
+  else:
+    machineMaxWords
 
 proc machineLimit(): int {.inline.} =
   when defined(shirabeTestHooks):
@@ -2172,44 +2186,33 @@ proc bestOf(m: RuleMachine, vecs: openArray[uint64], isDir: bool): int32 =
       return part.index
   -1
 
-proc buildMachine*(patterns: openArray[IgnorePattern], anchored: bool): RuleMachine =
-  ## The machine of the compiled patterns of `patterns` whose states fit
-  ## registers and that are anchored or not, as `anchored` says.
-  var picks: seq[int]
-  var words = 0
-  for k, pattern in patterns:
-    let c = pattern.compiled.unsafeAddr
-    if pattern.anchored == anchored and c.data.len > 0 and c.eager:
-      picks.add k
-      words += int(c.words)
-  if picks.len < 2 or words > machineMaxWords:
-    return
+proc splitClasses(classOf: var array[256, int], classes: var int, c: ptr Compiled) =
+  ## Splits the byte classes `classOf` holds so that each is one group of
+  ## `c` too: a byte's class is then its group in each pattern added so far.
+  let groupOf = c[].part(uint8, c.groupAt)
+  var groups = 0
+  for b in 0 ..< 256:
+    groups = max(groups, int(groupOf[b]) + 1)
+  var pairs = newSeq[int32](classes * groups)
+  for i in 0 ..< pairs.len:
+    pairs[i] = -1
+  var next = 0
+  for b in 0 ..< 256:
+    let key = classOf[b] * groups + int(groupOf[b])
+    if pairs[key] < 0:
+      pairs[key] = int32(next)
+      inc next
+    classOf[b] = int(pairs[key])
+  classes = next
 
-  # A byte's class is its group in each pattern, found by splitting the
-  # classes with one pattern at a time.
-  var classOf: array[256, int]
-  var classes = 1
-  var pairs = newSeq[int32]()
-  for k in picks:
-    let c = patterns[k].compiled.unsafeAddr
-    let groupOf = c[].part(uint8, c.groupAt)
-    var groups = 0
-    for b in 0 ..< 256:
-      groups = max(groups, int(groupOf[b]) + 1)
-    pairs.setLen(classes * groups)
-    for i in 0 ..< pairs.len:
-      pairs[i] = -1
-    var next = 0
-    for b in 0 ..< 256:
-      let key = classOf[b] * groups + int(groupOf[b])
-      if pairs[key] < 0:
-        pairs[key] = int32(next)
-        inc next
-      classOf[b] = int(pairs[key])
-    classes = next
-  if classes * words > machineMaxMaskWords:
-    return
-
+proc buildMachine(
+    patterns: openArray[IgnorePattern],
+    picks: openArray[int],
+    classOf: array[256, int],
+    classes, words: int,
+): RuleMachine =
+  ## The machine of `patterns[k]` for each `k` of `picks`, in that order,
+  ## whose classes `classOf` holds and whose states take `words` words.
   result.words = words
   result.classes = classes
   result.slashClass = classOf[ord('/')]
@@ -2243,12 +2246,46 @@ proc buildMachine*(patterns: openArray[IgnorePattern], anchored: bool): RuleMach
       dirOnly: pattern.dirOnly,
     )
     result.longest = max(result.longest, pattern.text.len)
+    result.last = k
     at += w
   result.start = newSeq[uint64](2 * words)
   for part in result.parts:
     result.start[part.at] = 1
   closeMachine(result, result.start)
   result.id = atomicInc(machineIds)
+
+proc buildMachines*(
+    patterns: openArray[IgnorePattern], anchored: bool
+): seq[RuleMachine] =
+  ## The machines of the compiled patterns of `patterns` whose states fit
+  ## registers and that are anchored or not, as `anchored` says. Each takes
+  ## the patterns after those of the one before, in file order, as many as
+  ## its room holds; a pattern that would be alone in a machine is left out.
+  var picks: seq[int]
+  var classOf: array[256, int]
+  var classes = 1
+  var words = 0
+
+  template flush() =
+    if picks.len >= 2:
+      result.add buildMachine(patterns, picks, classOf, classes, words)
+    picks.setLen(0)
+    for b in 0 ..< 256:
+      classOf[b] = 0
+    classes = 1
+    words = 0
+
+  for k, pattern in patterns:
+    let c = pattern.compiled.unsafeAddr
+    if pattern.anchored != anchored or c.data.len == 0 or not c.eager:
+      continue
+    let w = int(c.words)
+    if picks.len > 0 and words + w > machineWords():
+      flush()
+    splitClasses(classOf, classes, c)
+    picks.add k
+    words += w
+  flush()
 
 proc fits*(m: RuleMachine, textLen: int): bool =
   ## Whether each pattern of `m` is matched against `textLen` bytes, not
@@ -2257,6 +2294,10 @@ proc fits*(m: RuleMachine, textLen: int): bool =
 
 proc isEmpty*(m: RuleMachine): bool {.inline.} =
   m.parts.len == 0
+
+proc last*(m: RuleMachine): int {.inline.} =
+  ## The place in its file of the machine's last pattern.
+  m.last
 
 iterator patternIndices*(m: RuleMachine): int =
   ## The places of the machine's patterns in their file.
