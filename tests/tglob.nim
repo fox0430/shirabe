@@ -878,6 +878,10 @@ suite "ignore pattern matching":
       const pathBytes = ['a', 'b', 'c', '/', 'x', 'd', '\xff']
       machineRuns = 0
       machineStepped = 0
+      # The word limits come from their own generator, so the files and
+      # paths are those the seed gave before machines were split.
+      var limits = initRand(20261211)
+      var split = 0
       var ok = true
       for round in 0 ..< 20_000:
         var text = ""
@@ -895,7 +899,17 @@ suite "ignore pattern matching":
             line.add "/"
           text.add line & "\n"
         var rules = parseIgnoreRules(text)
+        # A lower word limit splits the patterns over several machines.
+        machineWordLimit =
+          if limits.rand(2) == 0:
+            1 + limits.rand(8)
+          else:
+            0
         rules.compile
+        if buildMachines(rules.patterns, anchored = true).len > 1 or
+            buildMachines(rules.patterns, anchored = false).len > 1:
+          inc split
+        machineWordLimit = 0
         var path = ""
         for _ in 0 .. rng.rand(40):
           path.add pathBytes[rng.rand(pathBytes.high)]
@@ -936,6 +950,45 @@ suite "ignore pattern matching":
       check ok
       check machineRuns > 10_000
       check machineStepped > 0
+      check split > 1000
+
+    test "a file too wide for one machine is split over several in order":
+      # 300 patterns of one word each: past the most words a machine holds,
+      # so they are split, each machine taking the patterns after the last.
+      var text = ""
+      for k in 0 ..< 300:
+        text.add "**/??????" & char(ord('a') + k mod 26) & char(ord('a') + k div 26) &
+          "\n"
+      text.add "!**/????????\n"
+      var rules = parseIgnoreRules(text)
+      rules.compile
+      let machines = buildMachines(rules.patterns, anchored = true)
+      check machines.len >= 3
+      var next = 0
+      for m in machines:
+        var count = 0
+        for k in m.patternIndices:
+          check k == next
+          inc next
+          inc count
+        check count >= 2
+        check m.last == next - 1
+      check next == rules.patterns.len
+      machineRuns = 0
+      for path in [
+        "x/abcdefaa", "abcdefza", "abcdefzk", "q/r/abcdefbl", "abcdefgh", "abcdefg",
+        "abcdefaaa", "z/abcdefnl/s",
+      ]:
+        for isDir in [false, true]:
+          machinesOff = false
+          let fast = matchDecided(addr rules, path, isDir)
+          machinesOff = true
+          let slow = matchDecided(addr rules, path, isDir)
+          machinesOff = false
+          checkpoint path
+          check fast == slow
+      check machineRuns > 0
+      check matchDecided(addr rules, "x/abcdefaa", false) == imWhitelisted
 
     test "a compare's work bound does not grow with the path":
       # Names and `*.o` shapes are compared, so a file of many of them bounds
