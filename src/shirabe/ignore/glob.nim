@@ -1,6 +1,6 @@
 ## Parsing and matching of a single ignore pattern.
 
-import std/[bitops, options, strutils]
+import std/[bitops, hashes, options, strutils, tables]
 
 type
   TailCheck = object ## A literal tail of a pattern, which must end any text it matches.
@@ -41,6 +41,11 @@ type
     steps: int32 ## Reads of 64 tokens the pattern takes
     words: int32 ## Words of states, with the one for the end if it needs one
     bytes: int32 ## Pattern bytes the reads take in all
+    groups: int32 ## Groups of bytes the masks are kept for
+    id: int
+      ## Tells this pattern from every other one compiled in the process, so
+      ## a thread can keep its automaton (`DfaCache`). A copy reads the
+      ## same, so it shares the id.
     data: seq[uint64]
       ## The parts below one after another, so a pattern holds one buffer.
       ## Empty when the pattern is not compiled.
@@ -235,6 +240,18 @@ when defined(shirabeTestHooks):
     ## Makes the matcher read each pattern again, so tests can compare.
 
   var compiledRuns* {.threadvar.}: int ## Matches that read a compiled pattern.
+
+  var dfaOff* {.threadvar.}: bool
+    ## Makes the matcher step a compiled pattern's states itself instead of
+    ## through its automaton, so tests can compare.
+
+  var dfaRuns* {.threadvar.}: int ## Matches that ran on an automaton.
+
+  var dfaStarts* {.threadvar.}: int ## Automata started.
+
+  var dfaByteLimit* {.threadvar.}: int
+    ## Lowers the bytes a thread keeps in its automata, so tests can fill
+    ## them mid-match; zero keeps the built-in limit.
 
 const StarRunLimit = 2
   ## A run of stars this long is the widest the matcher distinguishes; longer
@@ -917,6 +934,284 @@ proc runBits(
         walkLazy(r, text, tstart, work)
   letGo(s)
 
+type
+  DfaKey = array[2 * eagerWords, uint64]
+    ## The vectors of a state after `closeRuns`, the entries and then the
+    ## stars, with the words past them zero
+
+  Dfa = object
+    ## The states a compiled pattern's matches have reached on a thread, as
+    ## `walkWords` steps them, and the moves between them found so far. A
+    ## byte then moves a match with one look-up instead of stepping its
+    ## words. State 0 holds no state of the pattern; state 1 is where a match
+    ## starts.
+    id: int ## The pattern's `Compiled.id`, or 0 for an empty slot
+    gaveUp: bool ## The pattern reached more states than one automaton keeps
+    score: int
+      ## Raised when the pattern's match asks for the slot and lowered when
+      ## another's does; at 0 the other takes it
+    groups: int
+    count: int ## States
+    vecs: seq[uint64] ## `2 * W` words to a state, as in `DfaKey`
+    moves: seq[int32] ## `groups` to a state: the next state for each group, or -1
+    index: Table[DfaKey, int32]
+
+  DfaCache = object
+    ## A thread's automata, a slot for each pattern by the low bits of its
+    ## id. A pattern takes the slot of another, dropping its automaton, only
+    ## once its matches have brought the other's `score` down to 0; till
+    ## then it steps its states itself. Two patterns of a slot matched about
+    ## as often so do not drop each other's automaton on each match, however
+    ## many matches come between theirs, and more of them change hands about
+    ## once in `dfaMaxScore` of their matches.
+    slots: seq[Dfa]
+    bytes: int ## About what the slots hold, as `stateBytes` counts it
+    walked: int
+      ## Text bytes compiled patterns have been matched against since the
+      ## automata were last dropped
+
+const
+  dfaSlots = 1024
+  dfaMaxBytes = 2 * 1024 * 1024
+    ## About the most a thread keeps in its automata. A state past it is
+    ## not kept: the match that finds it steps its states itself to the end.
+    ## Once the thread has matched as many text bytes as this since its
+    ## automata were last dropped, they are dropped to make room. A state
+    ## takes some hundred bytes, so a thread that keeps finding new states
+    ## builds about one for each hundred bytes of text it matches, not one
+    ## for each byte.
+  dfaMaxOwnStates = 1 shl 10
+    ## The most states one pattern's automaton keeps. A pattern past it
+    ## steps its states itself from then on.
+  dfaMaxScore = 16 ## The highest `Dfa.score`
+  dfaStartScore = 4 ## The `Dfa.score` of a pattern that takes a slot
+
+var dfaCache {.threadvar.}: DfaCache
+var compiledIds: int ## The last `Compiled.id` given
+
+when defined(shirabeTestHooks):
+  proc dropAutomata*() =
+    ## Empties the thread's automata, so a test starts from none.
+    dfaCache = DfaCache()
+
+proc byteLimit(): int {.inline.} =
+  when defined(shirabeTestHooks):
+    if dfaByteLimit > 0: dfaByteLimit else: dfaMaxBytes
+  else:
+    dfaMaxBytes
+
+proc stateBytes(d: Dfa): int {.inline.} =
+  ## About what a state of `d` takes: its vectors, its moves and its entry
+  ## in the index.
+  sizeof(DfaKey) + 4 * d.groups + 16
+
+proc forget(d: var Dfa) =
+  dfaCache.bytes -= d.count * stateBytes(d)
+  d = Dfa()
+
+proc makeRoom(need: int): bool =
+  ## Whether the thread may keep `need` more bytes, dropping its automata
+  ## when they are full and it has matched enough text since they were
+  ## last dropped.
+  if dfaCache.bytes + need <= byteLimit():
+    return true
+  if dfaCache.walked < byteLimit():
+    return false
+  for d in dfaCache.slots.mitems:
+    if d.id != 0:
+      forget(d)
+  dfaCache.walked = 0
+  false
+
+proc closeVec[W: static int](
+    entry, star: var array[W, uint64], bits: array[W, WordBits]
+) {.inline.} =
+  ## `closeRuns` of `walkWords`.
+  var carry = 0'u64
+  var shifted = 0'u64
+  for j in 0 ..< W:
+    closeWord(entry[j], star[j], bits[j])
+
+proc stepVec[W: static int](
+    entry, star: var array[W, uint64],
+    bits: array[W, WordBits],
+    mask: ptr UncheckedArray[uint64],
+    slash: bool,
+): bool {.inline.} =
+  ## Moves the states over a byte of `mask`, as `walkWords` does, and tells
+  ## whether any is left.
+  var carry = 0'u64
+  var any = 0'u64
+  for j in 0 ..< W:
+    stepWord(
+      entry[j],
+      star[j],
+      mask[j],
+      if slash:
+        bits[j].crossing
+      else:
+        bits[j].stars,
+    )
+    any = any or star[j] or entry[j]
+  any != 0
+
+proc stateOf[W: static int](d: var Dfa, entry, star: array[W, uint64]): int32 =
+  ## The state of the vectors, added if it is new, or -1 when it would pass
+  ## a limit: the thread's, as `makeRoom` tells, or the pattern's own, which
+  ## drops the pattern's automaton for good.
+  var key: DfaKey
+  for j in 0 ..< W:
+    key[j] = entry[j]
+    key[W + j] = star[j]
+  result = d.index.getOrDefault(key, -1)
+  if result >= 0:
+    return
+  if not makeRoom(stateBytes(d)):
+    return -1
+  if d.count >= dfaMaxOwnStates:
+    let id = d.id
+    let score = d.score
+    forget(d)
+    d.id = id
+    d.score = score
+    d.gaveUp = true
+    return -1
+  result = int32(d.count)
+  inc d.count
+  dfaCache.bytes += stateBytes(d)
+  d.index[key] = result
+  for j in 0 ..< 2 * W:
+    d.vecs.add key[j]
+  for _ in 0 ..< d.groups:
+    d.moves.add -1
+
+proc dfaOf[W: static int](c: ptr Compiled, bits: array[W, WordBits]): ptr Dfa =
+  ## The thread's automaton of `c`, started if it has none, or nil when the
+  ## pattern has gone past its own limit, another pattern in use holds its
+  ## slot or the thread has no room for a new one.
+  if dfaCache.slots.len == 0:
+    dfaCache.slots.setLen(dfaSlots)
+  result = dfaCache.slots[c.id and (dfaSlots - 1)].addr
+  if result.id == c.id:
+    result.score = min(result.score + 1, dfaMaxScore)
+    return if result.gaveUp: nil else: result
+  let need = 2 * (sizeof(DfaKey) + 4 * int(c.groups) + 16)
+  if result.id != 0:
+    dec result.score
+    if result.score > 0:
+      return nil
+    # The other keeps the slot when even its bytes leave no room for `c`.
+    if dfaCache.bytes - result.count * stateBytes(result[]) + need > byteLimit():
+      discard makeRoom(need)
+      return nil
+    forget(result[])
+  elif not makeRoom(need):
+    return nil
+  when defined(shirabeTestHooks):
+    inc dfaStarts
+  result.id = c.id
+  result.score = dfaStartScore
+  result.groups = int(c.groups)
+  var entry, star: array[W, uint64]
+  discard stateOf[W](result[], entry, star)
+  entry[0] = 1
+  closeVec(entry, star, bits)
+  discard stateOf[W](result[], entry, star)
+
+proc walkDfa[W: static int](
+    r: var CompiledRun,
+    d: ptr Dfa,
+    bits: array[W, WordBits],
+    text: string,
+    tstart: int,
+    work: var int,
+): MatchVerdict =
+  ## `walkWords` of a pattern read whole into `W` words, with its states
+  ## moved through the thread's automaton. A byte is charged as there, and a
+  ## mask the first time its byte is read. Once the automaton passes a limit
+  ## the match steps its states itself to the end.
+  when defined(shirabeTestHooks):
+    inc dfaRuns
+  let groups = d.groups
+  let slashGroup = int(r.groupOf[ord('/')])
+  let t = tokenCount(r)
+  let stamp = r.s.stamp
+  var entry, star: array[W, uint64]
+  var st = 1
+  var i = tstart
+  while i < text.len:
+    when defined(shirabeTestHooks):
+      inc bytesWalked
+    if work <= 0:
+      return mvOutOfWork
+    work -= 2 * W
+    if st == 0:
+      # No state is left, so no later byte can bring a match back.
+      break
+    let c = text[i]
+    let g = int(r.groupOf[ord(c)])
+    let slot = r.s.slots[c].addr
+    if slot.maskStamp != stamp:
+      # What `maskOf` charges the first time the match reads the byte, with
+      # the entry left as it leaves it.
+      slot.maskStamp = stamp
+      slot.maskBuilt = W
+      slot.maskRoom = W
+      work -= int(r.costs[g * (W + 1) + W])
+    var next = int(d.moves[st * groups + g])
+    if next < 0:
+      let mask = cast[ptr UncheckedArray[uint64]](r.masks[g * W].addr)
+      for j in 0 ..< W:
+        entry[j] = d.vecs[st * 2 * W + j]
+        star[j] = d.vecs[st * 2 * W + W + j]
+      discard stepVec(entry, star, bits, mask, g == slashGroup)
+      closeVec(entry, star, bits)
+      next = int(stateOf[W](d[], entry, star))
+      if next < 0:
+        # `d` is dropped; the states go on in registers.
+        inc i
+        var live = false
+        for j in 0 ..< W:
+          live = live or (entry[j] or star[j]) != 0
+        while i < text.len:
+          when defined(shirabeTestHooks):
+            inc bytesWalked
+          if work <= 0:
+            return mvOutOfWork
+          work -= 2 * W
+          if not live:
+            break
+          let c = text[i]
+          let mask = maskOf(r, c, W - 1, work)
+          live = stepVec(entry, star, bits, mask, c == '/')
+          closeVec(entry, star, bits)
+          inc i
+        return if (entry[t shr 6] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
+      d.moves[st * groups + g] = int32(next)
+    st = next
+    inc i
+  if (d.vecs[st * 2 * W + (t shr 6)] and (1'u64 shl (t and 63))) != 0: mvYes else: mvNo
+
+proc walkEager[W: static int](
+    r: var CompiledRun, text: string, tstart: int, work: var int
+): MatchVerdict =
+  ## A compiled pattern read whole into `W` words, through the thread's
+  ## automaton of it when it has one.
+  var bits: array[W, WordBits]
+  for j in 0 ..< W:
+    bits[j] = wordBits(r, j)
+  dfaCache.walked += text.len - tstart
+  var d: ptr Dfa = nil
+  when defined(shirabeTestHooks):
+    if not dfaOff:
+      d = dfaOf[W](r.c, bits)
+  else:
+    d = dfaOf[W](r.c, bits)
+  if d == nil:
+    walkWords[W, CompiledRun](r, text, tstart, work)
+  else:
+    walkDfa[W](r, d, bits, text, tstart, work)
+
 proc runCompiled(
     c: ptr Compiled, text: string, tstart: int, work: var int
 ): MatchVerdict =
@@ -945,13 +1240,13 @@ proc runCompiled(
     result =
       case c.words
       of 1:
-        walkWords[1, CompiledRun](r, text, tstart, work)
+        walkEager[1](r, text, tstart, work)
       of 2:
-        walkWords[2, CompiledRun](r, text, tstart, work)
+        walkEager[2](r, text, tstart, work)
       of 3:
-        walkWords[3, CompiledRun](r, text, tstart, work)
+        walkEager[3](r, text, tstart, work)
       else:
-        walkWords[4, CompiledRun](r, text, tstart, work)
+        walkEager[4](r, text, tstart, work)
   else:
     discard readMore(r, work)
     result = walkLazy(r, text, tstart, work)
@@ -1147,6 +1442,8 @@ proc compileMatcher(pattern: string, pstart: int, filter: Prefilter): Compiled =
     swap(parts[0], parts[largest])
 
   let groupCount = partCount + ownCount
+  built.groups = int32(groupCount)
+  built.id = atomicInc(compiledIds)
   built.bitsAt = int32(groupCount * words)
   built.groupAt = built.bitsAt + int32(words * (sizeof(WordBits) div 8))
   built.costsAt = built.groupAt + 256 div 8
