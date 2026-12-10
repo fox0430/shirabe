@@ -6,9 +6,11 @@ when defined(posix):
 elif defined(windows):
   import std/winlean
   import ./winfile
-import ./[diagnostic, pool, searcher]
+import ./[diagnostic, hitprint, pool, searcher]
 import ./walk
 import ./ignore/override
+
+export hitprint.HitFormat
 
 proc nimbleVersion(): string {.compileTime.} =
   ## The `version = "..."` value of shirabe.nimble, so the version lives in one
@@ -123,14 +125,6 @@ type
     cmNone
     cmFiles
     cmSearch
-
-  HitFormat* = object ## What goes before a hit's line, in rg's `--no-heading` shape.
-    showPath*: bool ## A directory root prints the file of each hit
-    prefix*: string ## The root as typed, when one was given
-    lineNumber*: bool
-    column*: bool ## Follows the line number when there is one
-    nullTerminated*: bool
-    crlf*: bool ## A line the file ended takes `\r\n` instead of `\n`
 
   CliOptions* = object
     mode*: CliMode
@@ -352,54 +346,6 @@ proc writeFiles*(
     addFile(buf, path, nullTerminated, prefix)
   outFile.write buf
 
-proc addPath(buf: var string, format: HitFormat, path: string) =
-  if format.showPath:
-    buf.add format.prefix
-    buf.add path
-    buf.add(if format.nullTerminated: '\0' else: ':')
-
-proc addBinaryStop(buf: var string, format: HitFormat, path: string, nulOffset: int) =
-  ## rg's note on a file it stopped searching at a NUL after a match. The
-  ## path ends with a colon even under `--null`.
-  if format.showPath:
-    buf.add format.prefix
-    buf.add path
-    buf.add ": "
-  buf.add "WARNING: stopped searching binary file after match " &
-    "(found \"\\0\" byte around offset "
-  buf.addInt nulOffset
-  buf.add ")\n"
-
-proc addHitStart(buf: var string, format: HitFormat, path: string, hit: LineHit) =
-  ## Appends what comes before the text of a matched line.
-  addPath(buf, format, path)
-  if format.lineNumber:
-    buf.addInt hit.line
-    buf.add ':'
-  if format.column:
-    buf.addInt hit.column + 1
-    buf.add ':'
-
-proc addHitEnd(buf: var string, format: HitFormat, hit: LineHit) =
-  ## Appends the terminator of a matched line. rg prints the line with its
-  ## own terminator, and ends one at the end of the file with the terminator
-  ## it searches for.
-  case hit.ending
-  of leLf:
-    buf.add '\n'
-  of leCrLf:
-    buf.add "\r\n"
-  of leCr:
-    buf.add "\r\r\n"
-  of leNone:
-    buf.add(if format.crlf: "\r\n" else: "\n")
-
-proc addHit(buf: var string, format: HitFormat, path: string, hit: LineHit) =
-  ## Appends the line `writeHits` prints for `hit`, a line of `path`.
-  addHitStart(buf, format, path, hit)
-  buf.add hit.text
-  addHitEnd(buf, format, hit)
-
 proc writeHits*(outFile: File, groups: openArray[FileHits], format: HitFormat) =
   ## Prints the lines of `groups`, and rg's note after a file's last group
   ## when it stopped at a NUL. A count prints nothing here; `writeCounts`
@@ -472,11 +418,6 @@ template writing(output: Output, body: untyped) =
         else:
           cint(-1)
 
-const sendSize = 64 * 1024
-  ## Pending output that `sendIfFull` writes without waiting for the end of a
-  ## batch. A matched line this long skips `output.buf`, so it is not held
-  ## twice.
-
 proc send(output: Output) =
   ## Writes and empties `output.buf`.
   if output.buf.len > 0:
@@ -507,6 +448,18 @@ proc put(output: Output, path: string, hit: LineHit, format: HitFormat) =
 
 proc put(output: Output, group: FileHits, format: HitFormat) =
   ## Appends what `writeHits` prints for `group` as `put` does for a line.
+  ## A group a job already printed goes out as it is.
+  if group.printed.len > 0:
+    if output.error != 0:
+      return
+    if group.printed.len >= sendSize:
+      output.send()
+      writing(output):
+        output.file.write group.printed
+    else:
+      output.buf.add group.printed
+      output.sendIfFull()
+    return
   for hit in group.lines:
     output.put(group.path, hit, format)
   if group.binaryStop and output.error == 0:
@@ -825,13 +778,6 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
     report(errFile, "sb: " & root & ": " & rootError(root))
     return exitError
 
-  let workers = newPool(threadCount(opts))
-  var run: SearchRun
-  try:
-    run = startSearch(workers, root, opts.walk, opts.search)
-  except PatternError as error:
-    report(errFile, "sb: " & error.msg)
-    return exitError
   # Like rg: paths are relative to the root only when no PATH was given.
   let prefix =
     if opts.rootGiven:
@@ -839,6 +785,13 @@ proc runSearch(opts: CliOptions, output: Output, errFile: File, input: File): in
     else:
       ""
   let format = hitFormat(opts, showPath = true, prefix = prefix)
+  let workers = newPool(threadCount(opts))
+  var run: SearchRun
+  try:
+    run = startPrintedSearch(workers, root, opts.walk, opts.search, format)
+  except PatternError as error:
+    report(errFile, "sb: " & error.msg)
+    return exitError
   var found = 0
   while true:
     let groups = run.take(4096)

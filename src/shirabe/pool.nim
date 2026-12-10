@@ -46,7 +46,7 @@ when defined(shirabeTestHooks):
 import std/typedthreads
 when defined(posix):
   import std/posix
-import ./[diagnostic, matcher, searcher, walk]
+import ./[diagnostic, hitprint, matcher, searcher, walk]
 import ./ignore/stack
 from ./ignore/override import Overrides, parseOverrides
 from ./ignore/gitconfig import systemEnv
@@ -95,8 +95,9 @@ const
     ## batch holds up to `streamHits` of them.
 
   queueTextBytes = queueHits * defaultMaxLineBytes
-    ## Text of the hits kept in a run, for lines past the default length. The
-    ## push that reaches it goes in whole here too.
+    ## Text of the hits kept in a run, for lines past the default length; a
+    ## printed group counts its printed bytes, path and prefixes included.
+    ## The push that reaches it goes in whole here too.
 
   takerWaitMs = 1
     ## Longest a caller waits in `wait` before it looks at the queue again.
@@ -190,6 +191,10 @@ type
       ## binary file after a match. Only a file's last group sets it, and
       ## that group may hold no lines.
     nulOffset*: int ## When `binaryStop` is set, the offset of the NUL in the read stream
+    printed: string
+      ## A run from `startPrintedSearch` puts the group's lines here as the
+      ## CLI prints them, with the note on a binary stop, and leaves `lines`
+      ## empty. See `printed`.
 
   JobKind = enum
     jkFiles ## A file listing; its run cannot progress without it
@@ -257,7 +262,8 @@ type
       ## What the results in the queue that are not handed out yet count
       ## for: one for each path, and for each line of a search's group, or
       ## one for a group without lines
-    queuedBytes: int ## Text of the hits among them
+    queuedBytes: int
+      ## Text of the hits among them, or the printed bytes of a printed group
     diagnostics: seq[Diagnostic]
     keptDiagnostics: array[DiagnosticKind, int] ## Of each kind in `diagnostics`
     warnings: seq[string]
@@ -307,6 +313,8 @@ type
     walkOpts: WalkOptions
     overrides: Overrides ## `walkOpts.globs`, parsed once when the run starts
     searchOpts: SearchOptions
+    printing: bool ## Jobs print the lines of each group in `format`
+    format: HitFormat
 
   SearchRun* = object
     shared: ptr SearchRunShared
@@ -447,14 +455,28 @@ proc textBytes(lines: openArray[LineHit]): int =
   for hit in lines:
     result += hit.text.len
 
+proc textBytes(group: FileHits): int =
+  textBytes(group.lines) + group.printed.len
+
 proc textBytes(groups: openArray[FileHits]): int =
   for group in groups:
-    result += textBytes(group.lines)
+    result += textBytes(group)
 
 proc weight(group: FileHits): int =
   ## What a group counts for in `take` and in the queue's bounds: its lines,
-  ## or one when it holds none, as a count or a binary stop alone does.
-  max(1, group.lines.len)
+  ## printed or not, or one when it holds none, as a count or a binary stop
+  ## alone does.
+  if group.printed.len > 0:
+    max(1, group.count)
+  else:
+    max(1, group.lines.len)
+
+proc printed*(group: FileHits): lent string =
+  ## The lines of `group` as the CLI prints them, when the run came from
+  ## `startPrintedSearch`; empty otherwise, and for a group the job left to
+  ## print to the caller: one under `countLines` or `maxHits`, or of a run on
+  ## one job (sorted, or on a pool of one thread).
+  group.printed
 
 proc batchWeight(batch: seq[string]): int =
   batch.len
@@ -481,6 +503,12 @@ proc takePart(core: ptr RunCore[FileHits], taken: var seq[FileHits], room: int):
   template group(): untyped =
     core.queue[0][core.queueHead]
 
+  if group.printed.len > 0:
+    # Printed lines are not split: the group goes whole, past `room` too.
+    result = weight(group)
+    taken.add move(group)
+    inc core.queueHead
+    return
   let left = group.lines.len - core.lineHead
   if left > room:
     var part = FileHits(path: group.path, count: room)
@@ -590,6 +618,7 @@ proc releaseSearchRun(s: ptr SearchRunShared) =
     s.walkOpts = default(WalkOptions)
     s.overrides = default(Overrides)
     s.searchOpts = default(SearchOptions)
+    s.format = default(HitFormat)
     deallocShared(s)
 
 proc stopFilesRun(s: ptr FilesRunShared) =
@@ -719,7 +748,7 @@ proc appendGroup(core: ptr RunCore[FileHits], group: var FileHits) =
   ## lock.
   let counted = weight(group)
   core.queued += counted
-  core.queuedBytes += textBytes(group.lines)
+  core.queuedBytes += textBytes(group)
   if core.queue.len > 0 and core.lastWeight + counted <= hitBatchSize:
     core.queue[^1].add move(group)
     core.lastWeight += counted
@@ -924,6 +953,37 @@ proc putHits(s: ptr SearchRunShared, group: var FileHits, cut: bool): bool =
     broadcast core.cond
     wakeTaker(core)
 
+proc printLines(s: ptr SearchRunShared, group: var FileHits) =
+  ## Prints the lines of `group` and its binary stop into `printed`, outside
+  ## the core lock, so the jobs share the work the caller's thread would do.
+  ## A group under `maxHits` stays as it is: `putHits` may cut its lines. So
+  ## does one of an `inline` run, whose only job is the slower side: the
+  ## caller's thread prints it while the job searches on. So does a group
+  ## holding a line of `sendSize` or more, which the caller's thread writes
+  ## as it is: printed here, it would be held twice.
+  if not s.printing or s.inline or s.maxHits > 0 or s.searchOpts.countLines:
+    return
+  if group.lines.len == 0 and not group.binaryStop:
+    return
+  for hit in group.lines:
+    if hit.text.len >= sendSize:
+      return
+  # A stopped run drops the group, so its print would be thrown away.
+  if s.core.stopFlag.load():
+    return
+  var buf =
+    newStringOfCap(printedSize(s.format, group.path, group.lines, group.binaryStop))
+  for hit in group.lines.mitems:
+    addHit(buf, s.format, group.path, hit)
+    # Frees each line once printed. `buf` already has room for all of them,
+    # so the group's text is still held twice until the last is printed;
+    # its lines are all short.
+    hit.text = ""
+  if group.binaryStop:
+    addBinaryStop(buf, s.format, group.path, group.nulOffset)
+  group.lines = @[]
+  group.printed = move buf
+
 proc pushHits(
     s: ptr SearchRunShared,
     id: int,
@@ -943,6 +1003,7 @@ proc pushHits(
   ## `state` reports it; another job's may still follow.
   let core = addr s.core
   var halted = false
+  printLines(s, group)
   withLock core.lock:
     for message in diagnostics:
       keepDiagnostic(core, message)
@@ -1752,32 +1813,20 @@ proc newSearchRun(
   result.searchOpts = opts
   result.maxHits = opts.maxHits
 
-proc startSearch*(
-    pool: Pool, root: string, walk: WalkOptions, opts: SearchOptions
+proc startSearchRun(
+    pool: Pool,
+    root: string,
+    walk: WalkOptions,
+    opts: SearchOptions,
+    format: HitFormat,
+    printing: bool,
 ): SearchRun {.raises: [PatternError, ValueError].} =
-  ## Starts searching the files below `root`. Every thread of the pool walks
-  ## part of the tree, stealing directories from the others, and the files
-  ## found are shared out between them to search. Compiling the pattern here
-  ## makes a bad one raise `PatternError` before any work starts; each job
-  ## then compiles its own, as a matcher belongs to its thread. A glob in
-  ## `walk.globs` that rg would refuse raises `GlobError` the same way.
-  ## Nothing touches the file system here: the root, the ignore files above
-  ## it and the global git config are read on the first job to start.
-  ##
-  ## `walk.sorted` makes the walk order, and with it the order of hits,
-  ## deterministic: the run then walks and searches on one job. Without it,
-  ## the order between files is unspecified; the hits of one file still
-  ## come together and in line order. `opts.maxHits` caps the number of
-  ## hits; a hit past it stops the run and reports `rsCut`, while exactly
-  ## `maxHits` hits end as `rsDone`.
-  ##
-  ## A file that had hits before a chunk holding a NUL keeps them, and its
-  ## last group sets `binaryStop`. The stop does not count against
-  ## `maxHits`.
   discard newMatcher(opts)
   let overrides = parseOverrides(walk.globs)
   let s = newSearchRun(root, walk, opts)
   s.overrides = overrides
+  s.printing = printing
+  s.format = format
   if pool.shared == nil:
     refuse(addr s.core, "the pool is not initialized")
     return SearchRun(shared: s)
@@ -1818,11 +1867,50 @@ proc startSearch*(
     refuse(addr s.core, refusal)
   SearchRun(shared: s)
 
+proc startSearch*(
+    pool: Pool, root: string, walk: WalkOptions, opts: SearchOptions
+): SearchRun {.raises: [PatternError, ValueError].} =
+  ## Starts searching the files below `root`. Every thread of the pool walks
+  ## part of the tree, stealing directories from the others, and the files
+  ## found are shared out between them to search. Compiling the pattern here
+  ## makes a bad one raise `PatternError` before any work starts; each job
+  ## then compiles its own, as a matcher belongs to its thread. A glob in
+  ## `walk.globs` that rg would refuse raises `GlobError` the same way.
+  ## Nothing touches the file system here: the root, the ignore files above
+  ## it and the global git config are read on the first job to start.
+  ##
+  ## `walk.sorted` makes the walk order, and with it the order of hits,
+  ## deterministic: the run then walks and searches on one job. Without it,
+  ## the order between files is unspecified; the hits of one file still
+  ## come together and in line order. `opts.maxHits` caps the number of
+  ## hits; a hit past it stops the run and reports `rsCut`, while exactly
+  ## `maxHits` hits end as `rsDone`.
+  ##
+  ## A file that had hits before a chunk holding a NUL keeps them, and its
+  ## last group sets `binaryStop`. The stop does not count against
+  ## `maxHits`.
+  startSearchRun(pool, root, walk, opts, HitFormat(), printing = false)
+
+proc startPrintedSearch*(
+    pool: Pool, root: string, walk: WalkOptions, opts: SearchOptions, format: HitFormat
+): SearchRun {.raises: [PatternError, ValueError].} =
+  ## `startSearch` for the CLI: the job that found a group of lines prints
+  ## them in `format` into the group's `printed`, as `addHit` and
+  ## `addBinaryStop` do, and leaves its `lines` empty. The thread that takes
+  ## the groups then only writes bytes, where printing every line kept it
+  ## behind the jobs on searches with many hits. A printed group counts for
+  ## its lines in `take`, which hands it out whole even past `max`. Groups
+  ## under `countLines` or `maxHits`, those of a run on one job (sorted, or
+  ## on a pool of one thread), and those holding a line of `sendSize` bytes
+  ## or more are not printed.
+  startSearchRun(pool, root, walk, opts, format, printing = true)
+
 proc take*(run: SearchRun, max: int): seq[FileHits] =
   ## Hands out up to `max` queued hits in groups and never blocks; a group
   ## without lines counts as one. A non-positive `max` returns nothing. The
   ## groups of one file come together and in line order, but the batches
-  ## split them where `max` does, and a group too.
+  ## split them where `max` does, and a group too. A group a job printed
+  ## (see `startPrintedSearch`) is not split: it goes whole, past `max` too.
   if run.shared == nil:
     return @[]
   takeCore(addr run.shared.core, max)

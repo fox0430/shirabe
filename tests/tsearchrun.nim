@@ -3,11 +3,12 @@
 
 import
   std/[
-    algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, times, unittest
+    algorithm, atomics, monotimes, os, random, sequtils, sets, strutils, tables, times,
+    unittest,
   ]
 when defined(posix):
   import std/posix
-import shirabe/[pool, searcher, walk]
+import shirabe/[hitprint, pool, searcher, walk]
 import support/[fixture, processenv, searchrun, diagtext]
 
 type Row = tuple[path: string, line: int, column: int, text: string]
@@ -796,6 +797,110 @@ suite "parallel search run":
         check grouped(res.groups)
         check sortedRows(res.hits) == expected
         check res.diagnostics.len == 0
+
+  test "a printed run prints each group on its job as the caller would":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let total = mixedTree(fixture)
+    # A file that streams in parts before it stops at a NUL, past the first
+    # read so its hits stay.
+    discard
+      fixture.file("bin.txt", denseLines(3000) & "a".repeat(70_000) & "\n\0beta\n")
+    let format = HitFormat(
+      showPath: true, prefix: "r" & DirSep, lineNumber: true, column: true, crlf: true
+    )
+
+    proc printedByFile(
+        groups: openArray[FileHits], jobPrinted: bool
+    ): Table[string, string] =
+      ## What each file prints, from the jobs' `printed` or from its lines.
+      for group in groups:
+        var text = ""
+        if jobPrinted:
+          check group.lines.len == 0
+          check group.printed.len > 0
+          text = group.printed
+        else:
+          check group.printed.len == 0
+          for hit in group.lines:
+            addHit(text, format, group.path, hit)
+          if group.binaryStop:
+            addBinaryStop(text, format, group.path, group.nulOffset)
+        result.mgetOrPut(group.path, "").add text
+
+    let single = searchTree(fixture.root, "beta", sortedOptions())
+    check single.state == rsDone
+    check single.hits.len == total + 3000
+    let expected = printedByFile(single.groups, jobPrinted = false)
+    check "binary file after match" in expected["bin.txt"]
+
+    let workers = newPool(4)
+    for maxPerTake in [1000, 7, 1]:
+      var run = startPrintedSearch(
+        workers,
+        fixture.root,
+        defaultWalkOptions(),
+        defaultSearchOptions("beta"),
+        format,
+      )
+      let res = drain(run, maxPerTake)
+      check res.state == rsDone
+      check grouped(res.groups)
+      check res.groups.mapIt(it.count).foldl(a + b) == total + 3000
+      check printedByFile(res.groups, jobPrinted = true) == expected
+
+    # A sorted run searches on one job, which leaves the printing to the
+    # caller's thread; so do `countLines` and `maxHits`, whose groups are
+    # counted or cut under the lock.
+    var sorted = startPrintedSearch(
+      workers, fixture.root, sortedOptions(), defaultSearchOptions("beta"), format
+    )
+    let sortedRes = drain(sorted)
+    check sortedRes.groups.allIt(it.printed.len == 0)
+    check printedByFile(sortedRes.groups, jobPrinted = false) == expected
+    var counting = defaultSearchOptions("beta")
+    counting.countLines = true
+    var counted =
+      startPrintedSearch(workers, fixture.root, defaultWalkOptions(), counting, format)
+    check drain(counted).groups.allIt(it.printed.len == 0)
+    var limited = defaultSearchOptions("beta")
+    limited.maxHits = 50
+    var cut =
+      startPrintedSearch(workers, fixture.root, defaultWalkOptions(), limited, format)
+    let cutRes = drain(cut)
+    check cutRes.state == rsCut
+    check cutRes.hits.len == 50
+    check cutRes.groups.allIt(it.printed.len == 0)
+
+  test "a printed run leaves a group with a long line to the caller":
+    # The caller's thread writes such a line as it is; printed on the job,
+    # the group's text would be held twice.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let long = "beta" & "x".repeat(sendSize)
+    discard fixture.file("long.txt", "beta 1\n" & long & "\nbeta 3\n")
+    discard fixture.file("short.txt", "beta\n")
+    var opts = defaultSearchOptions("beta")
+    opts.maxLineBytes = high(int)
+    let workers = newPool(4)
+    var run = startPrintedSearch(
+      workers, fixture.root, defaultWalkOptions(), opts, HitFormat(lineNumber: true)
+    )
+    let res = drain(run)
+    check res.state == rsDone
+    var longLines: seq[string]
+    for group in res.groups:
+      if group.path == "long.txt":
+        check group.printed.len == 0
+        for hit in group.lines:
+          longLines.add hit.text
+      else:
+        check group.path == "short.txt"
+        check group.lines.len == 0
+        check group.printed == "1:beta\n"
+    check longLines == @["beta 1", long, "beta 3"]
 
   test "an unsorted run on a pool of one thread walks and searches inline":
     let fixture = newFixture()
