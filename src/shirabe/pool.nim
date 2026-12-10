@@ -148,6 +148,25 @@ when defined(shirabeTestHooks):
         sleep(1)
       openHeld.store(false)
 
+  var liveSearchJobs*: Atomic[int]
+    ## Test hook: search jobs whose state, the searcher among it, is not
+    ## freed yet.
+
+  type JobProbe = object
+    ## Counts in `liveSearchJobs` while it lives. A search job keeps one
+    ## where it keeps its searcher.
+    counted: bool
+
+  proc `=destroy`(probe: JobProbe) =
+    if probe.counted:
+      discard liveSearchJobs.fetchSub(1)
+
+  proc `=copy`(dest: var JobProbe, source: JobProbe) {.error.}
+
+  proc newJobProbe(): JobProbe =
+    discard liveSearchJobs.fetchAdd(1)
+    JobProbe(counted: true)
+
 type
   RunState* = enum
     rsRunning
@@ -1015,6 +1034,11 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
   var inlineRootDir = noRootDirHandle
     ## The walk root of an inline run, set by `walkFilesWithRoot` before any
     ## file is visited and used to open the files below it.
+  when defined(shirabeTestHooks):
+    # The read in `searchWith` puts the probe in the job's closure
+    # environment. Without it the probe stays on the stack and goes at
+    # return, so the test of a job's freed state passes whatever leaks.
+    let probe = newJobProbe()
   proc releaseHeld() =
     if held == 0:
       return # Most files hold nothing; leave the shared line alone.
@@ -1022,9 +1046,12 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
     held = 0
 
   try:
-    let flush: HitFlusher = proc(
-        batch: var seq[LineHit], diags: var seq[Diagnostic]
-    ): bool {.gcsafe.} =
+    # `flush` and `stopAtFirst` are procs, made into closures where they are
+    # passed. Kept in a `let` that the procs below read, a closure would sit
+    # in the job's closure environment and point back at it, so the
+    # environment, the searcher in it among the rest, would outlive the job:
+    # for good under ARC, and until a cycle collection under ORC.
+    proc flush(batch: var seq[LineHit], diags: var seq[Diagnostic]): bool {.gcsafe.} =
       # A part of a long file goes out now, so the file is not held in
       # memory whole; the queue is this job's until the rest follows.
       if batch.len == 0 and diags.len == 0:
@@ -1053,7 +1080,8 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       when defined(shirabeTestHooks):
         if faulty:
           raise newException(ValueError, "injected")
-    let stopAtFirst: HitFlusher = proc(
+
+    proc stopAtFirst(
         batch: var seq[LineHit], diags: var seq[Diagnostic]
     ): bool {.gcsafe.} =
       # Ends a look for a hit past the limit at its first hit. The hit is
@@ -1228,6 +1256,10 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
       if s.core.stopFlag.load():
         return false
       started = false
+      when defined(shirabeTestHooks):
+        # Read here, so the probe lives with the job's state as the searcher
+        # does, and not on the stack.
+        discard probe.counted
       try:
         if not compiled:
           searcher = newSearcher(s.searchOpts)
