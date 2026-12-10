@@ -9,3 +9,6 @@ htmldocs/
 # Built by nimble cli
 /sb
 /sb.exe
+nimble.develop
+nimble.paths
+nimbledeps
