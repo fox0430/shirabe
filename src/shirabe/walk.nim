@@ -27,6 +27,9 @@ when defined(linux):
 import ./diagnostic
 import ./ignore/[override, stack]
 from ./ignore/gitconfig import systemEnv
+from ./ignore/glob import GlobAutomata, useAutomata
+when defined(shirabeTestHooks):
+  from ./ignore/glob import automataBytes
 
 export
   stack.IgnoreSource, stack.allIgnoreSources, stack.EnvLookup, stack.GlobalRules,
@@ -177,6 +180,11 @@ type
     queuedHere: Atomic[int]
       ## The tasks in `files` and `dirs`, kept with them under `lock`, for a
       ## job that looks for one to steal without taking every lock
+    automata: GlobAutomata
+      ## What the matches of the job that owns the slot build of the team's
+      ## rules, without the lock. Every job matches the same rules, so the
+      ## job that takes the slot next goes on with them. They go when the
+      ## walk is over.
     pad: array[64, byte] ## Keeps the next slot's lock off this cache line
 
   WalkTeamShared = object
@@ -1422,6 +1430,11 @@ proc walkParsed*(
     # resolve and open paths, which can block.
     rootDir = noRootDirHandle
     return wsStopped
+  # The walk's rules get new ids, so their automata are of no use after it.
+  var automata: GlobAutomata
+  let previous = useAutomata(addr automata)
+  defer:
+    discard useAutomata(previous)
   var stack = newIgnoreStack(
     root,
     opts.ignoreFiles,
@@ -1631,6 +1644,7 @@ proc destroyWalkTeam*(team: var WalkTeam) {.raises: [].} =
   for i in 0 ..< s.workers:
     s.slots[i].files = default(Deque[WalkTask])
     s.slots[i].dirs = default(Deque[WalkTask])
+    s.slots[i].automata = default(GlobAutomata)
     deinitLock(s.slots[i].lock)
   closeRootDir(s.rootDir)
   deallocShared(s.slots)
@@ -2267,6 +2281,18 @@ proc runWalkJob*(
         initiator = true
         break
     (slot, ownsSlot) = takeSlot(s)
+  # The team's rules get new ids, so their automata are of no use after the
+  # walk and are kept apart from the thread's own. A job that shares the
+  # last slot keeps its own while it runs.
+  var jobAutomata: GlobAutomata
+  let automata =
+    if ownsSlot:
+      addr s.slots[slot].automata
+    else:
+      addr jobAutomata
+  let previous = useAutomata(automata)
+  defer:
+    discard useAutomata(previous)
   if initiator:
     startWalk(s, slot, diagnostics, report, warn)
 
@@ -2476,9 +2502,19 @@ proc runWalkJob*(
           break
     if not completed:
       break
-  if ownsSlot:
-    withLock s.lock:
+  # Once the walk is over no job reads a directory again, so a job that
+  # leaves then takes the automata of every slot no job holds, its own and
+  # those that jobs which left before kept, and frees them without the lock.
+  # The walk may end after a job saw it go on and before it gives its slot
+  # back, so this looks at the team, not at `status`.
+  var over: seq[GlobAutomata]
+  withLock s.lock:
+    if ownsSlot:
       s.slotTaken[slot] = false
+    if s.done or s.state in {wtsCut, wtsStopped, wtsFailed}:
+      for i in 0 ..< s.workers:
+        if not s.slotTaken[i]:
+          over.add move(s.slots[i].automata)
   status
 
 when defined(shirabeTestHooks):
@@ -2487,6 +2523,13 @@ when defined(shirabeTestHooks):
     if team.shared != nil:
       withLock team.shared.lock:
         result = readingDirs(team.shared)
+
+  proc keptAutomataBytes*(team: WalkTeam): int =
+    ## Reports what the team's slots keep in their glob automata. Only the
+    ## thread of a job that owns a slot may call it while jobs run.
+    if team.shared != nil:
+      for i in 0 ..< team.shared.workers:
+        result += automataBytes(team.shared.slots[i].automata)
 
   proc takenSlots*(team: WalkTeam): int =
     ## Reports the slots that running jobs own.
