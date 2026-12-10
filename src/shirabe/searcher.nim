@@ -48,7 +48,10 @@ const
 
   keptBufferBytes = 5 * defaultChunkSize
     ## Most room a `Searcher` keeps in each of its buffers for the next file.
-    ## A buffer grown past it by a long line is freed when the search ends.
+    ## A buffer grown past it by a long line goes to the buffers the
+    ## searchers share when the search ends, where it waits for the next long
+    ## line on any thread; there are at most four, and they are kept until
+    ## the process exits. Where they are not shared, it is freed.
     ## Without one a raw file's read buffer holds a chunk and three bytes. A
     ## UTF-16 file's chunk decodes to at most one and a half chunks and a few
     ## bytes, which is also the most its carried tail holds, so its read
@@ -291,6 +294,102 @@ proc growUninit(s: var string, newLen: int) {.inline.} =
     s.setLenUninit(newLen)
   else:
     s.setLen(newLen)
+
+# Under `-d:useMalloc` a freed buffer goes back to malloc, which any thread
+# can use again and which returns a large one to the system, so the buffers
+# are not shared there. Nor are they where each thread has its own heap
+# (refc, markAndSweep), nor before Nim 2.2.12, whose allocator frees a chunk
+# into the region of the thread that allocated it even after that thread has
+# exited; 2.2.12 keeps a handle for that region that outlives the thread.
+const sharesBuffers =
+  not defined(useMalloc) and defined(gcDestructors) and
+  (NimMajor, NimMinor, NimPatch) >= (2, 2, 12)
+
+when defined(shirabeTestHooks):
+  const sharesLongLineBuffers* = sharesBuffers
+    ## Test hook: whether the buffers long lines grew are shared.
+
+when sharesBuffers:
+  import std/locks
+
+  const sharedBufferCount = 4
+    ## Most buffers past `keptBufferBytes` that the searchers keep between them.
+
+  var
+    sharedBuffersLock: Lock
+    sharedBuffers: array[sharedBufferCount, string]
+      ## Buffers a long line grew, kept for the next long line on any thread.
+      ## Nim's allocator does not give back to the system what a thread frees
+      ## below a gigabyte, and only that thread can use it again; without them
+      ## each thread that read a long line would hold its own buffer.
+
+  initLock(sharedBuffersLock)
+
+  proc giveSharedBuffer(buffer: sink string) =
+    ## Keeps `buffer`, grown past `keptBufferBytes`, for a later long line in
+    ## place of an empty slot or of the smallest buffer kept when that one is
+    ## smaller. The buffer left out is freed.
+    var dropped = move buffer
+    dropped.setLen(0)
+    {.cast(gcsafe).}:
+      withLock sharedBuffersLock:
+        var slot = 0
+        for i in 1 ..< sharedBufferCount:
+          if sharedBuffers[i].capacity < sharedBuffers[slot].capacity:
+            slot = i
+        if sharedBuffers[slot].capacity < dropped.capacity:
+          swap(sharedBuffers[slot], dropped)
+      # `dropped` is freed here, outside the lock.
+
+  proc takeSharedBuffer(buffer: var string, need: int) =
+    ## Swaps `buffer`, which holds what is read so far and has less room than
+    ## `need`, for the smallest shared buffer with room for `need`, with those
+    ## bytes copied into it. A buffer with less room is left: growing it
+    ## would copy the bytes again and free it. A replaced buffer grown past
+    ## `keptBufferBytes` is shared in turn; one within it is dropped, since
+    ## the searcher keeps its room only while that is at most
+    ## `keptBufferBytes`.
+    if need <= keptBufferBytes or buffer.capacity >= need:
+      return
+    var taken: string
+    {.cast(gcsafe).}:
+      withLock sharedBuffersLock:
+        var fits = -1
+        for i in 0 ..< sharedBufferCount:
+          let room = sharedBuffers[i].capacity
+          if room >= need and (fits < 0 or room < sharedBuffers[fits].capacity):
+            fits = i
+        if fits >= 0:
+          taken = move sharedBuffers[fits]
+    if taken.capacity == 0:
+      return
+    let held = buffer.len
+    taken.growUninit(held)
+    if held > 0:
+      copyMem(addr taken[0], addr buffer[0], held)
+    swap(buffer, taken)
+    if taken.capacity > keptBufferBytes:
+      giveSharedBuffer(move taken)
+
+  when defined(shirabeTestHooks):
+    proc sharedBufferRooms*(): seq[int] =
+      ## Test hook: the room of each shared buffer, empty slots included.
+      {.cast(gcsafe).}:
+        withLock sharedBuffersLock:
+          for buffer in sharedBuffers:
+            result.add buffer.capacity
+
+else:
+  proc takeSharedBuffer(buffer: var string, need: int) {.inline.} =
+    discard
+
+  proc giveSharedBuffer(buffer: sink string) {.inline.} =
+    discard
+
+  when defined(shirabeTestHooks):
+    proc sharedBufferRooms*(): seq[int] =
+      ## Test hook: no buffers are shared here.
+      @[]
 
 proc countNewlines(bytes: string, first, last: int): int =
   ## Counts the newlines in `bytes[first ..< last]`. A plain loop, which the
@@ -1217,8 +1316,12 @@ proc searchOpened(
   defer:
     if bytes.capacity <= keptBufferBytes:
       searcher.lineBuffer = move bytes
+    else:
+      giveSharedBuffer(move bytes)
     if carry.capacity <= keptBufferBytes:
       searcher.carryBuffer = move carry
+    else:
+      giveSharedBuffer(move carry)
   var lineBase = 1
   var atEof = false
   var streamPos = 0
@@ -1259,6 +1362,19 @@ proc searchOpened(
           testReadSizes[testReadCount] = request
           inc testReadCount
       let readFrom = bytes.len
+      # A read past the kept room takes a buffer a long line grew before,
+      # if one is kept, and so does not grow its own.
+      # Only a file's first raw read asks for three bytes more. A UTF-16
+      # file decodes each two bytes it reads to at most three, and what the
+      # decoder held from the last read or cuts at the end to a few more.
+      let extra =
+        if source.stream:
+          0
+        elif source.encoding == encRaw:
+          (if source.first: 3 else: 0)
+        else:
+          request div 2 + 16
+      takeSharedBuffer(bytes, bytes.len + request + extra)
       try:
         readInto(source, bytes, request, atEof, nulFound)
         searcher.bom = source.bom
@@ -1308,6 +1424,9 @@ proc searchOpened(
         0
       else:
         bytes.len - searchLen
+    # The carried bytes before are in `bytes` already.
+    carry.setLen(0)
+    takeSharedBuffer(carry, tail)
     carry.setLen(tail)
     if tail > 0:
       copyMem(addr carry[0], addr bytes[searchLen], tail)
