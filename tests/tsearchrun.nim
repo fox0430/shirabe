@@ -821,6 +821,33 @@ suite "parallel search run":
     check res.state == rsDone
     check rows(res.hits) == rows(single.hits)
 
+  test "a search job frees its state when it ends":
+    # The closures of a job must not keep its searcher, with its buffers and
+    # matcher, once the job is over: a pool that searches again and again
+    # would hold more after each run. The state goes when the job returns,
+    # which may be just after the run ends, so the count is waited for. Jobs
+    # of earlier tests may still be counted, so it is read against the start.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    let total = mixedTree(fixture)
+    let before = liveSearchJobs.load()
+    # A limit makes the jobs look for a hit past it with `stopAtFirst`; the
+    # tree streams parts of its files through `flush`.
+    for threads in [1, 4]:
+      for maxHits in [0, 5]:
+        let res = searchTree(fixture.root, "beta", threads = threads, maxHits = maxHits)
+        if maxHits == 0:
+          check res.state == rsDone
+          check res.hits.len == total
+        else:
+          check res.state == rsCut
+          check res.hits.len == maxHits
+    let deadline = getMonoTime() + initDuration(milliseconds = drainTimeoutMs)
+    while liveSearchJobs.load() > before and getMonoTime() < deadline:
+      sleep(1)
+    check liveSearchJobs.load() <= before
+
   test "a parallel run honors the ignore files of each directory":
     let fixture = newFixture()
     defer:
