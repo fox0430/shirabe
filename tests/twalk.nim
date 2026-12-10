@@ -12,6 +12,8 @@ import support/[fixture, oracle, processenv, diagtext]
 when defined(shirabeTestHooks):
   from shirabe/ignore/globset import pathWorkLimit
   from shirabe/ignore/override import globWorkLimit
+  from shirabe/ignore/glob import
+    dfaStarts, dropAutomata, dropMachines, machineRuns, threadAutomataBytes
 
 const drainTimeoutMs = 30_000
 
@@ -278,6 +280,44 @@ proc runTeamWalk(root: string, opts: WalkOptions): WalkOutcome =
   result.status = runWalkJob(addr team, visit, result.diagnostics)
   result.paths = paths
 
+when defined(shirabeTestHooks):
+  proc automataFixture(): Fixture =
+    ## A tree whose ignore patterns need automata to match. `x*y*z` drops the
+    ## `.z` files; the 20 others stay.
+    result = newFixture()
+    discard result.file(".ignore", "/*a??\n*b*c?d\nx*y*z\n")
+    for i in 0 ..< 20:
+      discard result.file("d" & $(i mod 3) & "/f" & $i & "abcd.txt")
+      discard result.file("d" & $(i mod 3) & "/x" & $i & "y.z")
+
+  proc startCountingAutomata() =
+    ## Empties the thread's own automata and the counts of matches on them.
+    dropAutomata()
+    dropMachines()
+    dfaStarts = 0
+    machineRuns = 0
+
+  proc runTeamKeepingAutomata(
+      root: string
+  ): tuple[status: WalkStatus, paths: seq[string], kept, keptAfter: int] =
+    ## Walks `root` with a team of one job on this thread and tells the most
+    ## its slot kept in glob automata while the job visited files, and what
+    ## it keeps once the job is over.
+    var team = newWalkTeam(root, WalkOptions(ignoreFiles: {isDotIgnore}), 1)
+    defer:
+      destroyWalkTeam(team)
+    var paths: seq[string]
+    var kept = 0
+    let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+      paths.add path
+      kept = max(kept, keptAutomataBytes(team))
+      true
+    var diagnostics: seq[Diagnostic]
+    result.status = runWalkJob(addr team, visit, diagnostics)
+    result.paths = paths
+    result.kept = kept
+    result.keptAfter = keptAutomataBytes(team)
+
 template checkPaths(actual, expected: untyped) =
   ## A template, not a proc: `check` only marks the test failed where the
   ## test's status variable is in scope.
@@ -434,6 +474,24 @@ template checkAgainstRg(isolated, root: untyped, opts = defaultWalkOptions()) =
       checkPaths(a, e)
 
 suite "walk enumeration":
+  when defined(shirabeTestHooks):
+    test "a walk keeps its glob automata apart from the thread's own":
+      # The walk's rules get new ids, so automata kept in the thread's own
+      # would never be found again.
+      let fixture = automataFixture()
+      defer:
+        fixture.remove()
+      let isolated = newIsolatedEnv()
+      defer:
+        isolated.remove()
+      startCountingAutomata()
+      let outcome =
+        runWalk(isolated, fixture.root, WalkOptions(ignoreFiles: {isDotIgnore}))
+      check outcome.status == wsDone
+      check outcome.paths.len == 20
+      check dfaStarts + machineRuns > 0
+      check threadAutomataBytes() == 0
+
   test "returns paths relative to the root with OS separators":
     let fixture = newFixture()
     defer:
@@ -2085,6 +2143,72 @@ suite "walk stop":
     checkPaths(res.paths, [nativePath("a/x")])
 
 suite "walk team":
+  when defined(shirabeTestHooks):
+    test "a team's glob automata go when its walk is over":
+      # Its rules get new ids, so automata kept past the walk would never be
+      # found again. They are kept in the slot of the job, not in the thread's
+      # own.
+      let fixture = automataFixture()
+      defer:
+        fixture.remove()
+      startCountingAutomata()
+      let outcome = runTeamKeepingAutomata(fixture.root)
+      check outcome.status == wsDone
+      check outcome.paths.len == 20
+      check outcome.paths.allIt(it.endsWith("abcd.txt"))
+      check dfaStarts + machineRuns > 0
+      check outcome.kept > 0
+      check outcome.keptAfter == 0
+      check threadAutomataBytes() == 0
+
+    test "the glob automata of a job that left go when the walk is over":
+      # A proc, so the closures capture locals rather than globals.
+      proc run() =
+        let fixture = automataFixture()
+        defer:
+          fixture.remove()
+        startCountingAutomata()
+        var pause: Atomic[bool]
+        var team = newWalkTeam(
+          fixture.root, WalkOptions(ignoreFiles: {isDotIgnore}), 2, pause = addr pause
+        )
+        defer:
+          destroyWalkTeam(team)
+        var paths: seq[string]
+        let visit: WalkVisitor = proc(path: string): bool {.closure, gcsafe.} =
+          paths.add path
+          true
+        var diagnostics: seq[Diagnostic]
+        let stay: WalkResume = proc(count: int) {.closure, gcsafe.} =
+          discard
+        var helped = wsFailed
+        var keptBefore, keptAfter = 0
+        let resume: WalkResume = proc(count: int) {.closure, gcsafe.} =
+          # The first job holds the first slot and one of the directories it
+          # queued, so the helper takes the second slot, reads the other
+          # directories and leaves.
+          keptBefore = keptAutomataBytes(team)
+          helped =
+            runWalkJob(addr team, visit, diagnostics, optional = true, resume = stay)
+          keptAfter = keptAutomataBytes(team)
+
+        # An optional job leaves before the root is read, so the next job
+        # resumes one for the directories it queues.
+        pause.store(true)
+        check runWalkJob(addr team, visit, diagnostics, optional = true, resume = stay) ==
+          wsLeft
+        pause.store(false)
+        check runWalkJob(addr team, visit, diagnostics, resume = resume) == wsDone
+        check helped == wsLeft
+        check keptAfter > keptBefore
+        check paths.len == 20
+        check diagnostics.len == 0
+        # The slot the helper left is not taken again, and the walk is over.
+        check keptAutomataBytes(team) == 0
+        check threadAutomataBytes() == 0
+
+      run()
+
   test "sorted options are refused with ValueError":
     var opts = defaultWalkOptions()
     opts.sorted = true

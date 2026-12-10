@@ -940,11 +940,11 @@ type
     ## stars, with the words past them zero
 
   Dfa = object
-    ## The states a compiled pattern's matches have reached on a thread, as
-    ## `walkWords` steps them, and the moves between them found so far. A
-    ## byte then moves a match with one look-up instead of stepping its
-    ## words. State 0 holds no state of the pattern; state 1 is where a match
-    ## starts.
+    ## The states a compiled pattern's matches have reached in a
+    ## `GlobAutomata`, as `walkWords` steps them, and the moves between them
+    ## found so far. A byte then moves a match with one look-up instead of
+    ## stepping its words. State 0 holds no state of the pattern; state 1 is
+    ## where a match starts.
     id: int ## The pattern's `Compiled.id`, or 0 for an empty slot
     gaveUp: bool ## The pattern reached more states than one automaton keeps
     score: int
@@ -957,42 +957,88 @@ type
     index: Table[DfaKey, int32]
 
   DfaCache = object
-    ## A thread's automata, a slot for each pattern by the low bits of its
-    ## id. A pattern takes the slot of another, dropping its automaton, only
-    ## once its matches have brought the other's `score` down to 0; till
-    ## then it steps its states itself. Two patterns of a slot matched about
-    ## as often so do not drop each other's automaton on each match, however
-    ## many matches come between theirs, and more of them change hands about
-    ## once in `dfaMaxScore` of their matches.
+    ## The automata of compiled patterns, a slot for each pattern by the
+    ## low bits of its id. A pattern takes the slot of another, dropping its
+    ## automaton, only once its matches have brought the other's `score`
+    ## down to 0; till then it steps its states itself. Two patterns of a
+    ## slot matched about as often so do not drop each other's automaton on
+    ## each match, however many matches come between theirs, and more of
+    ## them change hands about once in `dfaMaxScore` of their matches.
     slots: seq[Dfa]
     bytes: int ## About what the slots hold, as `stateBytes` counts it
     walked: int
       ## Text bytes compiled patterns have been matched against since the
       ## automata were last dropped
 
+  MachineDfa = object
+    ## The states a machine's matches have reached in a `GlobAutomata` and
+    ## the moves between them found so far. State 0 holds no state; state 1 is where a
+    ## match starts.
+    id: int ## The machine's id
+    stateBytes: int ## `stateBytes` of the machine
+    gaveUp: bool ## The machine reached more states than one automaton keeps
+    count: int
+    vecs: seq[uint64] ## `2 * words` to a state
+    moves: seq[int32] ## `classes` to a state: the next state, or -1
+    best: seq[int32]
+      ## Two to a state: the last pattern whose end it holds, and the last
+      ## one that is not for directories only, or -1
+    index: Table[seq[uint64], int32]
+
+  GlobAutomata* = object
+    ## The automata matches build of compiled patterns and of machines. Each
+    ## compile gives its patterns and machines new ids, so automata are of
+    ## use only while the rules they were built for are: a walk keeps them
+    ## for its own rules (`useAutomata`) and frees them with the walk.
+    ## Matches outside any walk keep them in the thread's own. Each keeps to
+    ## `dfaMaxBytes` and `machineMaxBytes`, so a walk team keeps up to that
+    ## for each of its slots until the walk ends, a slot whose job has left
+    ## too, and each job that shares the last slot keeps its own on top.
+    dfa: DfaCache
+    machines: seq[MachineDfa]
+    machineIndex: Table[int, int32] ## Where each machine's automaton is
+    machineBytes: int ## About what `machines` holds
+
 const
   dfaSlots = 1024
   dfaMaxBytes = 2 * 1024 * 1024
-    ## About the most a thread keeps in its automata. A state past it is
-    ## not kept: the match that finds it steps its states itself to the end.
-    ## Once the thread has matched as many text bytes as this since its
-    ## automata were last dropped, they are dropped to make room. A state
-    ## takes some hundred bytes, so a thread that keeps finding new states
-    ## builds about one for each hundred bytes of text it matches, not one
-    ## for each byte.
+    ## About the most a `GlobAutomata` keeps in the automata of patterns. A
+    ## state past it is not kept: the match that finds it steps its states
+    ## itself to the end. Once its patterns have matched as many text bytes
+    ## as this since the automata were last dropped, they are dropped to
+    ## make room. A state takes some hundred bytes, so matches that keep
+    ## finding new states build about one for each hundred bytes of text
+    ## they match, not one for each byte.
   dfaMaxOwnStates = 1 shl 10
     ## The most states one pattern's automaton keeps. A pattern past it
     ## steps its states itself from then on.
   dfaMaxScore = 16 ## The highest `Dfa.score`
   dfaStartScore = 4 ## The `Dfa.score` of a pattern that takes a slot
 
-var dfaCache {.threadvar.}: DfaCache
+var ownAutomata {.threadvar.}: GlobAutomata
+  ## Where the matches of a thread keep their automata outside a walk
+var activeAutomata {.threadvar.}: ptr GlobAutomata
+  ## Where they keep them now; nil for `ownAutomata`
+
+proc automata(): ptr GlobAutomata {.inline.} =
+  result = activeAutomata
+  if result == nil:
+    result = addr ownAutomata
+
+proc useAutomata*(target: ptr GlobAutomata): ptr GlobAutomata =
+  ## Makes the thread's matches keep their automata in `target`, or in the
+  ## thread's own when nil, and returns where they kept them before, for
+  ## the caller to give back. `target` must stay until then, and no other
+  ## thread may use it meanwhile.
+  result = activeAutomata
+  activeAutomata = target
+
 var compiledIds: int ## The last `Compiled.id` given
 
 when defined(shirabeTestHooks):
   proc dropAutomata*() =
-    ## Empties the thread's automata, so a test starts from none.
-    dfaCache = DfaCache()
+    ## Empties the automata in use, so a test starts from none.
+    automata().dfa = DfaCache()
 
 proc byteLimit(): int {.inline.} =
   when defined(shirabeTestHooks):
@@ -1006,21 +1052,22 @@ proc stateBytes(d: Dfa): int {.inline.} =
   sizeof(DfaKey) + 4 * d.groups + 16
 
 proc forget(d: var Dfa) =
-  dfaCache.bytes -= d.count * stateBytes(d)
+  automata().dfa.bytes -= d.count * stateBytes(d)
   d = Dfa()
 
 proc makeRoom(need: int): bool =
-  ## Whether the thread may keep `need` more bytes, dropping its automata
-  ## when they are full and it has matched enough text since they were
-  ## last dropped.
-  if dfaCache.bytes + need <= byteLimit():
+  ## Whether the automata in use may keep `need` more bytes, dropping them
+  ## when they are full and their patterns have matched enough text since
+  ## they were last dropped.
+  let cache = addr automata().dfa
+  if cache.bytes + need <= byteLimit():
     return true
-  if dfaCache.walked < byteLimit():
+  if cache.walked < byteLimit():
     return false
-  for d in dfaCache.slots.mitems:
+  for d in cache.slots.mitems:
     if d.id != 0:
       forget(d)
-  dfaCache.walked = 0
+  cache.walked = 0
   false
 
 proc closeVec[W: static int](
@@ -1057,8 +1104,8 @@ proc stepVec[W: static int](
 
 proc stateOf[W: static int](d: var Dfa, entry, star: array[W, uint64]): int32 =
   ## The state of the vectors, added if it is new, or -1 when it would pass
-  ## a limit: the thread's, as `makeRoom` tells, or the pattern's own, which
-  ## drops the pattern's automaton for good.
+  ## a limit: that of the automata in use, as `makeRoom` tells, or the
+  ## pattern's own, which drops the pattern's automaton for good.
   var key: DfaKey
   for j in 0 ..< W:
     key[j] = entry[j]
@@ -1078,7 +1125,7 @@ proc stateOf[W: static int](d: var Dfa, entry, star: array[W, uint64]): int32 =
     return -1
   result = int32(d.count)
   inc d.count
-  dfaCache.bytes += stateBytes(d)
+  automata().dfa.bytes += stateBytes(d)
   d.index[key] = result
   for j in 0 ..< 2 * W:
     d.vecs.add key[j]
@@ -1086,12 +1133,13 @@ proc stateOf[W: static int](d: var Dfa, entry, star: array[W, uint64]): int32 =
     d.moves.add -1
 
 proc dfaOf[W: static int](c: ptr Compiled, bits: array[W, WordBits]): ptr Dfa =
-  ## The thread's automaton of `c`, started if it has none, or nil when the
-  ## pattern has gone past its own limit, another pattern in use holds its
-  ## slot or the thread has no room for a new one.
-  if dfaCache.slots.len == 0:
-    dfaCache.slots.setLen(dfaSlots)
-  result = dfaCache.slots[c.id and (dfaSlots - 1)].addr
+  ## The automaton of `c` in the automata in use, started if they have
+  ## none, or nil when the pattern has gone past its own limit, another
+  ## pattern in use holds its slot or they have no room for a new one.
+  let cache = addr automata().dfa
+  if cache.slots.len == 0:
+    cache.slots.setLen(dfaSlots)
+  result = cache.slots[c.id and (dfaSlots - 1)].addr
   if result.id == c.id:
     result.score = min(result.score + 1, dfaMaxScore)
     return if result.gaveUp: nil else: result
@@ -1101,7 +1149,7 @@ proc dfaOf[W: static int](c: ptr Compiled, bits: array[W, WordBits]): ptr Dfa =
     if result.score > 0:
       return nil
     # The other keeps the slot when even its bytes leave no room for `c`.
-    if dfaCache.bytes - result.count * stateBytes(result[]) + need > byteLimit():
+    if cache.bytes - result.count * stateBytes(result[]) + need > byteLimit():
       discard makeRoom(need)
       return nil
     forget(result[])
@@ -1127,7 +1175,7 @@ proc walkDfa[W: static int](
     work: var int,
 ): MatchVerdict =
   ## `walkWords` of a pattern read whole into `W` words, with its states
-  ## moved through the thread's automaton. A byte is charged as there, and a
+  ## moved through its automaton in use. A byte is charged as there, and a
   ## mask the first time its byte is read. Once the automaton passes a limit
   ## the match steps its states itself to the end.
   when defined(shirabeTestHooks):
@@ -1195,12 +1243,12 @@ proc walkDfa[W: static int](
 proc walkEager[W: static int](
     r: var CompiledRun, text: string, tstart: int, work: var int
 ): MatchVerdict =
-  ## A compiled pattern read whole into `W` words, through the thread's
-  ## automaton of it when it has one.
+  ## A compiled pattern read whole into `W` words, through its automaton in
+  ## use when it has one.
   var bits: array[W, WordBits]
   for j in 0 ..< W:
     bits[j] = wordBits(r, j)
-  dfaCache.walked += text.len - tstart
+  automata().dfa.walked += text.len - tstart
   var d: ptr Dfa = nil
   when defined(shirabeTestHooks):
     if not dfaOff:
@@ -2080,21 +2128,6 @@ type
     bits: seq[WordBits]
     start: seq[uint64] ## The entries and then the stars where a match starts
 
-  MachineDfa = object
-    ## The states a machine's matches have reached on a thread and the moves
-    ## between them found so far. State 0 holds no state; state 1 is where a
-    ## match starts.
-    id: int ## The machine's id
-    stateBytes: int ## `stateBytes` of the machine
-    gaveUp: bool ## The machine reached more states than one automaton keeps
-    count: int
-    vecs: seq[uint64] ## `2 * words` to a state
-    moves: seq[int32] ## `classes` to a state: the next state, or -1
-    best: seq[int32]
-      ## Two to a state: the last pattern whose end it holds, and the last
-      ## one that is not for directories only, or -1
-    index: Table[seq[uint64], int32]
-
 const
   machineMaxWords = 128
     ## The most words of states a machine holds. A state of a wider one
@@ -2102,18 +2135,15 @@ const
     ## would fill one is split over several. Its masks then take at most
     ## 256 classes of 128 words, 256 KiB.
   machineMaxBytes = 8 * 1024 * 1024
-    ## About the most a thread keeps in its automata. A state past it is
-    ## not kept; the match that finds it steps the vectors itself to the
-    ## end. A machine that finds the thread full drops every automaton the
-    ## thread keeps, those of machines no longer in use among them.
+    ## About the most a `GlobAutomata` keeps in the automata of machines. A
+    ## state past it is not kept; the match that finds it steps the vectors
+    ## itself to the end. A machine that finds them full drops every one,
+    ## those of machines no longer in use among them.
   machineMaxStates = 1 shl 12
     ## The most states one automaton keeps. A machine past it steps its
     ## vectors itself from then on.
 
 var machineIds: int ## The last `RuleMachine.id` given
-var machineDfas {.threadvar.}: seq[MachineDfa]
-var machineIndex {.threadvar.}: Table[int, int32] ## Where each machine's automaton is
-var machineBytes {.threadvar.}: int ## About what `machineDfas` holds
 var machineKey {.threadvar.}: seq[uint64] ## The vectors a move is found in
 
 when defined(shirabeTestHooks):
@@ -2128,10 +2158,20 @@ when defined(shirabeTestHooks):
     ## Bytes a machine stepped its vectors over without its automaton
 
   proc dropMachines*() =
-    ## Empties the thread's automata, so a test starts from none.
-    machineDfas = @[]
-    machineIndex.clear
-    machineBytes = 0
+    ## Empties the automata in use, so a test starts from none.
+    let a = automata()
+    a.machines = @[]
+    a.machineIndex.clear
+    a.machineBytes = 0
+
+  proc automataBytes*(automata: GlobAutomata): int =
+    ## Test hook: about what `automata` keeps.
+    automata.dfa.bytes + automata.machineBytes
+
+  proc threadAutomataBytes*(): int =
+    ## Test hook: about what the thread keeps in its own automata, those of
+    ## matches outside any walk.
+    automataBytes(ownAutomata)
 
 proc machineWords(): int {.inline.} =
   when defined(shirabeTestHooks):
@@ -2310,16 +2350,17 @@ proc stateBytes(m: RuleMachine): int {.inline.} =
   32 * m.words + 4 * m.classes + 40
 
 proc forget(d: var MachineDfa) =
-  machineBytes -= d.count * d.stateBytes
+  automata().machineBytes -= d.count * d.stateBytes
   d = MachineDfa()
 
 proc stateOf(d: var MachineDfa, m: RuleMachine, vecs: seq[uint64]): int32 =
   ## The state of `vecs`, added if it is new, or -1 when it would pass the
-  ## thread's limit or the automaton's own, which gives it up for good.
+  ## limit of the automata in use or the automaton's own, which gives it up
+  ## for good.
   result = d.index.getOrDefault(vecs, -1)
   if result >= 0:
     return
-  if machineBytes + d.stateBytes > machineLimit():
+  if automata().machineBytes + d.stateBytes > machineLimit():
     return -1
   if d.count >= machineMaxStates:
     let id = d.id
@@ -2329,7 +2370,7 @@ proc stateOf(d: var MachineDfa, m: RuleMachine, vecs: seq[uint64]): int32 =
     return -1
   result = int32(d.count)
   inc d.count
-  machineBytes += d.stateBytes
+  automata().machineBytes += d.stateBytes
   d.index[vecs] = result
   d.vecs.add vecs
   for _ in 0 ..< m.classes:
@@ -2338,19 +2379,20 @@ proc stateOf(d: var MachineDfa, m: RuleMachine, vecs: seq[uint64]): int32 =
   d.best.add bestOf(m, vecs, false)
 
 proc dfaOf(m: RuleMachine): ptr MachineDfa =
-  ## The thread's automaton of `m`, started if it has none, or nil when it
-  ## has given up or the thread has no room for it.
-  let at = machineIndex.getOrDefault(m.id, -1)
+  ## The automaton of `m` in the automata in use, started if they have
+  ## none, or nil when it has given up or they have no room for it.
+  let a = automata()
+  let at = a.machineIndex.getOrDefault(m.id, -1)
   if at >= 0:
-    result = machineDfas[at].addr
+    result = a.machines[at].addr
     return if result.gaveUp: nil else: result
-  if machineBytes + 2 * stateBytes(m) > machineLimit():
-    machineDfas.setLen(0)
-    machineIndex.clear
-    machineBytes = 0
-  machineIndex[m.id] = int32(machineDfas.len)
-  machineDfas.add MachineDfa(id: m.id, stateBytes: stateBytes(m))
-  result = machineDfas[^1].addr
+  if a.machineBytes + 2 * stateBytes(m) > machineLimit():
+    a.machines.setLen(0)
+    a.machineIndex.clear
+    a.machineBytes = 0
+  a.machineIndex[m.id] = int32(a.machines.len)
+  a.machines.add MachineDfa(id: m.id, stateBytes: stateBytes(m))
+  result = a.machines[^1].addr
   discard stateOf(result[], m, newSeq[uint64](2 * m.words))
   discard stateOf(result[], m, m.start)
   if result.count < 2:
