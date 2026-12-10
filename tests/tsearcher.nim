@@ -6,6 +6,9 @@ import shirabe/[searcher, walk]
 import support/diagtext
 import support/fixture
 
+when sharesLongLineBuffers:
+  import std/algorithm
+
 type SearchOutcome = object
   hits: seq[LineHit]
   status: SearchStatus
@@ -437,7 +440,8 @@ suite "chunks":
       searcher.searchNext()
     check searchFile(searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics) ==
       ssDone
-    # The long line grew the read buffer past what is kept, so it was freed.
+    # The long line grew the read buffer past what is kept, so it went to the
+    # shared buffers, or was freed where they are not shared.
     check searcher.keptBufferRoom.line == 0
     searcher.searchNext()
     check searchFile(searcher, fixture.path("le.txt"), "le.txt", hits, diagnostics) ==
@@ -461,6 +465,36 @@ suite "chunks":
         (2, 0, "needle s"),
         (1, 2, "a needle"),
       ]
+
+  # Buffers are not shared under `-d:useMalloc`, refc or Nim before 2.2.12.
+  when sharesLongLineBuffers:
+    test "a long line on another searcher takes the buffer without its bytes":
+      # A buffer a long line grew is shared, not kept by its searcher. The
+      # next long line takes it with the first file's bytes past its own end,
+      # which must not be searched.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("first.txt", "x".repeat(2 * 1024 * 1024) & "needle\n")
+      discard fixture.file("second.txt", "y".repeat(1024 * 1024) & "\n")
+
+      var hits: seq[LineHit]
+      var diagnostics: seq[Diagnostic]
+      var first = newSearcher(defaultSearchOptions("needle"))
+      check searchFile(first, fixture.path("first.txt"), "first.txt", hits, diagnostics) ==
+        ssDone
+      check first.keptBufferRoom.line == 0
+      let before = sorted(sharedBufferRooms())
+      check max(before) > 2 * 1024 * 1024
+      var second = newSearcher(defaultSearchOptions("needle"))
+      check searchFile(
+        second, fixture.path("second.txt"), "second.txt", hits, diagnostics
+      ) == ssDone
+      # The second search took a shared buffer and gave it back.
+      check sorted(sharedBufferRooms()) == before
+      check hits.len == 1
+      check hits[0].line == 1
+      check diagnostics.len == 0
 
   test "a UTF-16 file of CJK text leaves its buffers for the next file":
     # A raw chunk of UTF-16 CJK text decodes to half as many bytes again,
