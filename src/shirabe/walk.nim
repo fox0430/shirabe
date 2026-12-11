@@ -88,8 +88,8 @@ type
   WalkBatchVisitor* = proc(relDir: string, paths: seq[string]): bool {.closure, gcsafe.}
     ## Receives a batch of the files below one directory, in walk order, so a
     ## visitor that opens each file below the directory does it once. The
-    ## paths are relative to the root and all below `relDir`. Returning false
-    ## stops the walk.
+    ## paths are relative to the root and all below `relDir`, which is "" for
+    ## the root's own files. Returning false stops the walk.
 
   WalkIdle* = proc() {.closure, gcsafe.}
     ## Called without the team lock before a job waits for work, so it can
@@ -1797,22 +1797,25 @@ proc pushTasks(
   files.setLen(0)
 
 proc fileTasks(
-    s: ptr WalkTeamShared, files: var seq[string], tasks: var seq[WalkTask]
+    s: ptr WalkTeamShared,
+    relDir: string,
+    files: var seq[string],
+    tasks: var seq[WalkTask],
 ) =
-  ## Turns `files`, all of one directory, into tasks: batches with
-  ## `batchFiles`, otherwise one per file. Leaves the seq empty.
+  ## Turns `files`, all of `relDir`, into tasks: batches with `batchFiles`,
+  ## otherwise one per file. Leaves the seq empty. The root's `relDir` is
+  ## "", as the other ways a batch is visited give it.
   if files.len == 0:
     return
-  let dir = parentDir(files[0])
   if s.batchFiles:
     var at = 0
     while at < files.len:
       let stop = min(at + maxBatchFiles, files.len)
-      tasks.add WalkTask(relDir: dir, files: files[at ..< stop])
+      tasks.add WalkTask(relDir: relDir, files: files[at ..< stop])
       at = stop
   else:
     for file in files.mitems:
-      tasks.add WalkTask(relDir: dir, files: @[move(file)])
+      tasks.add WalkTask(relDir: relDir, files: @[move(file)])
   files.setLen(0)
 
 proc raised(signal: WalkSignal): bool =
@@ -1965,7 +1968,7 @@ proc offerFiles(
   var unused: WalkTask
   var added = 0
   if queued:
-    fileTasks(s, files, tasks)
+    fileTasks(s, relDir, files, tasks)
     added = tasks.len
     if pushTasks(s, slot, none, tasks, 0, false, unused).halted:
       return false
@@ -2436,7 +2439,7 @@ proc runWalkJob*(
     let takeNext = not (optional and raised(s.pause))
     if completed and not halting(s):
       var tasks: seq[WalkTask]
-      fileTasks(s, files, tasks)
+      fileTasks(s, task.relDir, files, tasks)
       added = children.len + tasks.len
       pushed = pushTasks(s, slot, children, tasks, finished, takeNext, next)
       queued = not pushed.halted

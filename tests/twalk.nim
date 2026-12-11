@@ -413,6 +413,11 @@ proc runCutBatchedWalk(
 type Batch = tuple[relDir: string, paths: seq[string]]
   ## One batch a team's batch visitor received.
 
+proc batchDir(path: string): string =
+  ## The `relDir` a batch holding `path` comes with: "" for the root.
+  let dir = parentDir(path)
+  if dir == ".": "" else: dir
+
 proc runTeamBatchedWalk(
     root: string, opts: WalkOptions, cut = false, queueFiles = true, nilVisit = false
 ): tuple[status: WalkStatus, visited, calls: int, batches: seq[Batch]] =
@@ -2862,10 +2867,12 @@ suite "walk batch":
     check outcome.status == wsDone
     check outcome.visited == 0
     check outcome.batches.len == 3
+    # The root's files come with an empty `relDir`, as in a lone walk.
+    check outcome.batches.anyIt(it.relDir == "" and it.paths == @["top.txt"])
     for batch in outcome.batches:
       check batch.paths.len > 0
       for path in batch.paths:
-        check parentDir(path) == batch.relDir
+        check batchDir(path) == batch.relDir
 
     let isolated = newIsolatedEnv()
     defer:
@@ -2876,7 +2883,7 @@ suite "walk batch":
       batched.add batch.paths
       var wanted: seq[string]
       for path in expected:
-        if parentDir(path) == batch.relDir:
+        if batchDir(path) == batch.relDir:
           wanted.add path
       var at = 0
       for path in batch.paths:
@@ -2889,6 +2896,32 @@ suite "walk batch":
     got.sort()
     want.sort()
     check got == want
+
+  test "a team hands over the root's files with an empty relDir past one batch":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    # More files than a job lists before offering them, so the root's files
+    # are offered as the job reads the root, not only as it ends.
+    for i in 0 ..< 40:
+      discard fixture.file("f" & $i & ".txt")
+
+    var opts = defaultWalkOptions()
+    opts.ignoreFiles = {}
+
+    let outcome = runTeamBatchedWalk(fixture.root, opts, nilVisit = true)
+    check outcome.status == wsDone
+    var all: seq[string]
+    for batch in outcome.batches:
+      check batch.paths.len in 1 .. 16
+      check batch.relDir == ""
+      all.add batch.paths
+    all.sort()
+    var want: seq[string]
+    for i in 0 ..< 40:
+      want.add "f" & $i & ".txt"
+    want.sort()
+    check all == want
 
   test "a team stops when its batch visitor returns false":
     let fixture = newFixture()
@@ -2924,7 +2957,7 @@ suite "walk batch":
       check batch.paths.len in 1 .. 16
       for path in batch.paths:
         # The root's files come with an empty `relDir`, as in a lone walk.
-        check (if batch.relDir.len == 0: "." else: batch.relDir) == parentDir(path)
+        check batchDir(path) == batch.relDir
       all.add batch.paths
     all.sort()
     var want = @["top.txt"]
@@ -2978,7 +3011,7 @@ suite "walk batch":
     for batch in outcome.batches:
       check batch.paths.len in 1 .. 16
       for path in batch.paths:
-        check parentDir(path) == batch.relDir
+        check batchDir(path) == batch.relDir
       all.add batch.paths
       var known = false
       for item in perDir.mitems:
@@ -3004,7 +3037,7 @@ suite "walk batch":
         check item.batches == 3 # 40 files, at most 16 in a batch
       of "b":
         check item.batches == 2 # 17 files
-      of ".":
+      of "":
         check item.batches == 1 # the file at the root
       else:
         check false
