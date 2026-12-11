@@ -37,17 +37,51 @@ when hasOpenat2:
     resolveNoSymlinks = 0x04'u64
     resolveBeneath = 0x08'u64
 
+  var AT_FDCWD {.importc, header: "<fcntl.h>".}: cint
+
   proc syscall(
     number: clong, dir: cint, path: cstring, how: ptr OpenHow, size: csize_t
   ): clong {.importc: "syscall", header: "<unistd.h>", varargs, sideEffect.}
 
-  var openat2Refused: Atomic[bool]
-    ## Set once openat2 fails in a way that says it is not available here,
-    ## so later opens go straight to the loop.
+  const
+    openat2Unknown = 0'u8 ## Not yet checked.
+    openat2Works = 1'u8 ## There and allowed: a refused path is that path's.
+    openat2Refused = 2'u8 ## Missing or filtered: opens go straight to the loop.
+
+  var openat2State: Atomic[uint8] ## What the check of openat2 found, once it has run.
 
 when defined(shirabeTestHooks):
   var forceComponentOpen*: Atomic[bool]
     ## Test hook: opens component by component even where openat2 works.
+
+when defined(shirabeTestHooks) and hasOpenat2:
+  var testOpenat2Error*: Atomic[int32]
+    ## Test hook: an errno openat2 fails with, other than in the check, while
+    ## it is not 0.
+  var testOpenat2ProbeError*: Atomic[int32]
+    ## Test hook: while it is not 0, the check makes no call and takes this
+    ## errno as the answer.
+  var openat2Probes*: Atomic[int] ## Test hook: how many times the check has run.
+
+  proc openat2IsRefused*(): bool =
+    ## Test hook: whether opens go straight to the loop.
+    openat2State.load() == openat2Refused
+
+  proc resetOpenat2State*() =
+    ## Test hook: forgets what the check found, so that it runs again.
+    openat2State.store(openat2Unknown)
+
+  proc openat2Opens*(root: cint): bool =
+    ## Test hook: whether a plain openat2 of `root` itself succeeds, asked
+    ## without the check or any injected errno.
+    var how = OpenHow(flags: uint64(O_RDONLY or O_CLOEXEC), resolve: resolveBeneath)
+    while true:
+      let n = syscall(sysOpenat2, root, cstring".", addr how, csize_t(sizeof(how)))
+      if n >= 0:
+        discard close(cint(n))
+        return true
+      if osLastError().int32 != EINTR:
+        return false
 
 proc isInterrupted(error: OSErrorCode): bool =
   error == OSErrorCode(EINTR)
@@ -97,12 +131,47 @@ proc openByComponent(
     owned = true
     at = stop + 1
 
+when hasOpenat2:
+  proc callOpenat2(root: cint, path: string, how: var OpenHow): clong =
+    when defined(shirabeTestHooks):
+      let injected = testOpenat2Error.load()
+      if injected != 0:
+        errno = injected
+        return -1
+    syscall(sysOpenat2, root, path.cstring, addr how, csize_t(sizeof(how)))
+
+  proc checkOpenat2(): uint8 =
+    ## Whether openat2 is there and allowed, asked without touching a file:
+    ## a size below the first version of `open_how` makes the kernel fail
+    ## it with EINVAL before it reads anything, while a missing openat2
+    ## fails with ENOSYS and a seccomp filter with its own errno. The
+    ## answer is the same for every root, so it is asked about once:
+    ## threads that meet a refused path together may each ask, and get the
+    ## same answer.
+    when defined(shirabeTestHooks):
+      openat2Probes.atomicInc()
+    var how = OpenHow()
+    var error: int32
+    when defined(shirabeTestHooks):
+      error = testOpenat2ProbeError.load()
+    while error == 0:
+      let n = syscall(sysOpenat2, AT_FDCWD, cstring".", addr how, csize_t(0))
+      if n >= 0:
+        # Something between us and the kernel took the call and opened
+        # the path: openat2 is there to use.
+        discard close(cint(n))
+        return openat2Works
+      error = osLastError().int32
+      if error == EINTR:
+        error = 0
+    if error == EINVAL: openat2Works else: openat2Refused
+
 proc openBeneath*(root: cint, relPath: string, flags: cint, fd: var cint): OSErrorCode =
   ## Opens `relPath`, relative and without `..` components, below `root`
   ## with `flags`, refusing a symlink in any component. An empty `relPath`
   ## opens `root` itself. Returns 0 and sets `fd`, or returns the error.
   when hasOpenat2:
-    var tryOpenat2 = not openat2Refused.load(moRelaxed)
+    var tryOpenat2 = openat2State.load(moRelaxed) != openat2Refused
     when defined(shirabeTestHooks):
       if forceComponentOpen.load():
         tryOpenat2 = false
@@ -113,18 +182,35 @@ proc openBeneath*(root: cint, relPath: string, flags: cint, fd: var cint): OSErr
       )
       let path = if relPath.len == 0: "." else: relPath
       while true:
-        let n = syscall(sysOpenat2, root, path.cstring, addr how, csize_t(sizeof(how)))
+        let n = callOpenat2(root, path, how)
         if n >= 0:
           fd = cint(n)
           return OSErrorCode(0)
         let error = osLastError()
         if isInterrupted(error):
           continue
-        if error.int32 in [ENOSYS, EPERM, E2BIG, EINVAL]:
-          # Not available, or filtered: a seccomp policy that does not know
-          # openat2 answers EPERM or ENOSYS.
-          openat2Refused.store(true, moRelaxed)
+        if error.int32 in [ENOSYS, E2BIG, EPERM, EINVAL]:
+          # A kernel without openat2 answers ENOSYS, and a seccomp filter
+          # that does not know it EPERM, but a FUSE filesystem may give
+          # ENOSYS for one lookup and a fanotify listener EPERM for one
+          # path. EINVAL is as ambiguous: a filter may answer it for every
+          # call, a filesystem for this one open. The check tells them
+          # apart once, so that one refused path does not send every later
+          # open to the loop; a filter that answers EINVAL looks like a
+          # working openat2, and costs one failed call per open. Either way
+          # the loop opens this path, and gives its error.
+          if openat2State.load(moRelaxed) == openat2Unknown:
+            openat2State.store(checkOpenat2(), moRelaxed)
           break
+        if error.int32 == EACCES:
+          # A seccomp filter may answer EACCES for every call too. Unlike
+          # EINVAL, the check tells it apart from a path the caller may not
+          # open: with openat2 there and allowed, the error is this path's
+          # own, and the loop would only find it again.
+          if openat2State.load(moRelaxed) == openat2Unknown:
+            openat2State.store(checkOpenat2(), moRelaxed)
+          if openat2State.load(moRelaxed) == openat2Refused:
+            break
         return error
   openByComponent(root, relPath, flags, fd)
 
