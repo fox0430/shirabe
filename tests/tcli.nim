@@ -151,6 +151,64 @@ suite "cli parsing":
     expect CliError:
       discard parseArgs(["--files", "--bogus"])
 
+  test "short options in one cluster":
+    # Checked with rg 16.0.0.
+    let opts = parseArgs(["-inc", "todo", "src"])
+    check opts.search.caseMode == cmInsensitive
+    check opts.lineNumber
+    check opts.count
+    check opts.search.pattern == "todo"
+    check opts.root == "src"
+    let walk = parseArgs(["--files", "-.L0"])
+    check walk.walk.hidden
+    check walk.walk.followLinks
+    check walk.nullTerminated
+    # A value option takes the rest of the cluster, or the next argument.
+    check parseArgs(["-ig*.nim", "x"]).walk.globs == @["*.nim"]
+    check parseArgs(["-ig=*.nim", "x"]).walk.globs == @["*.nim"]
+    check parseArgs(["-ig", "-in", "x"]).walk.globs == @["-in"]
+    check parseArgs(["-nj2", "x"]).threads == 2
+    check parseArgs(["-nj", "3", "x"]).threads == 3
+    check parseArgs(["-hn"]).help
+
+  test "rejects an unknown option in a cluster":
+    for (args, name) in [
+      (@["-ix", "a"], "'-x'"),
+      (@["-xi", "a"], "'-x'"),
+      (@["-i-", "a"], "'--'"),
+      (@["-i=", "a"], "'-='"),
+      (@["-é", "a"], "'-é'"),
+      (@["-ié", "a"], "'-é'"),
+      (@["-i\xC3", "a"], "'-\xC3'"),
+    ]:
+      try:
+        discard parseArgs(args)
+        check false
+      except CliError as error:
+        check error.msg == "unknown option: " & name
+    expect CliError:
+      discard parseArgs(["-ij"])
+
+  test "every short option in the usage text works in a cluster":
+    # parseArgs keeps its own sets of short options; this catches one added
+    # to the usage text but not to them.
+    var shorts: seq[char]
+    for line in usageText.splitLines:
+      if line.len > 4 and line.startsWith("  -") and line[4] == ',':
+        shorts.add line[3]
+    check shorts.len > 0
+    for c in shorts:
+      # A value option takes the rest of the cluster, so it goes last; a flag
+      # is tried first and last.
+      let clusters =
+        if c in {'g', 'j'}:
+          @["-n" & c & "2"]
+        else:
+          @["-n" & c, "-" & c & "n"]
+      for cluster in clusters:
+        checkpoint cluster
+        discard parseArgs([cluster, "pat"])
+
   test "rejects a missing sort value":
     expect CliError:
       discard parseArgs(["--files", "--sort"])
