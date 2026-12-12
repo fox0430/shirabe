@@ -26,7 +26,10 @@ type
     crlf*: bool
       ## A line may end with `\r\n`: its last `\r` is not part of the line,
       ## so `$` matches before it and `.` does not match it. The pattern may
-      ## not hold a `\r` then; `newMatcher` raises `PatternError`.
+      ## not spell a `\r` on its own then (a literal, an escape, or a class
+      ## of only `\r` and `\n`); `newMatcher` raises `PatternError`. A class
+      ## with other members, such as `[a\r]`, is taken and matches a `\r`
+      ## inside a line.
     maxHits*: int
       ## Hits a search run keeps; a hit past them stops the run and reports
       ## the cut. Zero means no limit. `startSearch` reads it; a `Searcher`

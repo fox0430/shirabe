@@ -25,7 +25,10 @@ Oniguruma-compatible regex engine, so no external tools are needed.
   line is reported instead of read whole
 
 Patterns are matched one line at a time, so a pattern cannot match a newline
-or, under `crlf`, a `\r`.
+or, under `crlf`, the `\r` that ends a line; under `crlf` a pattern may not
+spell a `\r` on its own either (a literal, an escape, or a class of only `\r`
+and `\n`), though a class with other members, such as `[a\r]`, still matches
+a `\r` inside a line.
 
 ## Known differences
 
@@ -58,6 +61,14 @@ the limits (see Limits):
   already has it.
 - The CLI does not escape control characters in paths, lines or messages, as
   rg does; git always quotes such paths.
+- Under `--crlf` (`SearchOptions.crlf`), a `\r` inside a line is an ordinary
+  character: `^` and `$` do not take it as a line boundary, and `.` and the
+  classes that hold it, such as `[^a]`, `\s`, `\W` or `\D`, match it. rg
+  takes it as a line boundary for `^` and `$`, and none of these match it.
+- Under `--crlf`, the `\r` that ends a line is left out of the line, and the
+  pattern never sees it. rg also takes it as part of the line end, but its
+  pattern still sees it, so `\B` matches between the `\r` and the `\n` of
+  `c\r\n` in rg and not in shirabe.
 
 ## Requirements
 
