@@ -480,6 +480,22 @@ when defined(posix):
         "1:hit 1\nbinary file matches (found \"\\0\" byte around offset 100006)\n"
       check res.error.len == 0
 
+    test "a FIFO as PATH splits its lines at each NUL":
+      # Checked with rg 16.0.0.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let source = fixture.file("in.dat", "hit\0hit\n")
+      let fifo = fixture.fifo("pipe")
+      let writer = startProcess(
+        "/bin/sh", args = ["-c", "cat \"$1\" > \"$2\"", "sh", source, fifo]
+      )
+      defer:
+        writer.close()
+      let res = capture(fixture, ["-c", "hit", fifo])
+      check writer.waitForExit() == 0
+      check res.output == "2\n"
+
     test "a FIFO's first three bytes are a read of their own":
       # Checked with rg 16.0.0, which reads three bytes of a FIFO to look for
       # a byte order mark and hands them on alone.
@@ -606,6 +622,25 @@ when defined(posix):
         inFile.close()
       check capture(fixture, ["-n", "hit", "-"], inFile).output ==
         "binary file matches (found \"\\0\" byte around offset 100001)\n"
+
+    test "standard input splits its lines at each NUL":
+      # Checked with rg 16.0.0, whose line buffer turns each NUL into a
+      # newline.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      let twice = fixture.file("twice.dat", "hit\0hit\n")
+      let after = fixture.file("after.dat", "a\0hit\n")
+      var twiceFile = open(twice)
+      defer:
+        twiceFile.close()
+      check capture(fixture, ["-c", "hit"], twiceFile).output == "2\n"
+      var afterFile = open(after)
+      defer:
+        afterFile.close()
+      let res = capture(fixture, ["^hit"], afterFile)
+      check res.code == 0
+      check res.output == "binary file matches (found \"\\0\" byte around offset 1)\n"
 
     test "standard input ends at its first match after a NUL chunk":
       # Checked with rg 16.0.0: once a line is printed, the first match from
@@ -1730,7 +1765,29 @@ suite "cli search":
       check laterRes.output ==
         "1:hit\n4:zz hit\nbinary file matches (found \"\\0\" byte around offset 70015)\n"
 
-    check capture(output, ["-c", "hit", inLine]).output == "3\n"
+    when defined(macosx):
+      # Read in chunks, each NUL ends a line, as with rg 16.0.0 --no-mmap.
+      check capture(output, ["-c", "hit", inLine]).output == "4\n"
+    else:
+      check capture(output, ["-c", "hit", inLine]).output == "3\n"
+
+  test "a file PATH read in chunks splits its lines at each NUL":
+    # Checked with rg 16.0.0: its line buffer turns each NUL into a newline,
+    # but a file it maps into memory keeps them.
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    let plain = tree.file("plain.dat", "hit\0hit\n")
+    let bom = tree.file("bom.dat", "\xEF\xBB\xBFhit\0hit\n")
+
+    check capture(output, ["-c", "hit", bom]).output == "2\n"
+    when defined(macosx):
+      check capture(output, ["-c", "hit", plain]).output == "2\n"
+    else:
+      check capture(output, ["-c", "hit", plain]).output == "1\n"
 
   test "a walked file with a NUL past its first chunk keeps its hits and warns":
     # Checked with rg 16.0.0: the warning goes to standard output after the

@@ -745,10 +745,50 @@ suite "binary":
       diagnostics,
       allowBinary = true,
     ) == ssDone
+    # As rg reads a file in chunks, the NUL ends a line.
     check searcher.binary
     check searcher.binaryOffset == 3
     check searcher.hitsProduced == 1
+    check rows(hits) == @[(2, 2, "hhhit")]
+
+  test "keepNul leaves a NUL in its line unless the file has a byte order mark":
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("bin3.txt", "aaa\0hhhit\n")
+    discard fixture.file("bom.txt", "\xEF\xBB\xBFaaa\0hhhit\n")
+
+    var searcher = newSearcher(defaultSearchOptions("hit"))
+    var hits: seq[LineHit]
+    var diagnostics: seq[Diagnostic]
+    check searchFile(
+      searcher,
+      fixture.path("bin3.txt"),
+      "bin3.txt",
+      hits,
+      diagnostics,
+      allowBinary = true,
+      keepNul = true,
+    ) == ssDone
+    check searcher.binary
+    check searcher.binaryOffset == 3
+    check searcher.hitNulOffset == 3
     check rows(hits) == @[(1, 6, "aaa\0hhhit")]
+
+    hits.setLen(0)
+    check searchFile(
+      searcher,
+      fixture.path("bom.txt"),
+      "bom.txt",
+      hits,
+      diagnostics,
+      allowBinary = true,
+      keepNul = true,
+    ) == ssDone
+    check searcher.binary
+    check searcher.binaryOffset == 3
+    check searcher.hitNulOffset == -1
+    check rows(hits) == @[(2, 2, "hhhit")]
 
 suite "match end":
   test "a hit holds where its first match ends":

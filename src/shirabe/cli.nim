@@ -675,6 +675,7 @@ proc searchOneFile(
       allowBinary = true,
       flush = flush,
       flushAt = flushAt,
+      keepNul = mapped,
     )
   discard flush(hits, diagnostics)
   if opts.count:
