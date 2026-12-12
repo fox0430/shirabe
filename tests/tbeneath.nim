@@ -62,3 +62,90 @@ when defined(posix):
       check tryOpen(root, "a" / "link", dirFlags).int32 != 0
       check tryOpen(root, "a" / "link" / "secret.txt", O_RDONLY).int32 != 0
       check tryOpen(root, "top" / "d", dirFlags).int32 != 0
+
+  when declared(testOpenat2Error):
+    template withOpenat2Hooks(body: untyped) =
+      ## Runs `body` with openat2 unchecked, then clears every hook and what
+      ## the check found, even when `body` fails.
+      resetOpenat2State()
+      defer:
+        testOpenat2Error.store(0)
+        testOpenat2ProbeError.store(0)
+        resetOpenat2State()
+      body
+
+    test "paths openat2 refuses leave it in use and check it once":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.dir("a")
+      discard fixture.dir("b")
+      let root = openRoot(fixture)
+      defer:
+        discard posix.close(root)
+      let dirFlags = O_RDONLY or O_DIRECTORY or O_CLOEXEC
+      # Asked with a plain call, not the check: a check that wrongly finds
+      # openat2 refused must fail this test, not skip it.
+      if not openat2Opens(root):
+        skip() # openat2 is missing or filtered here
+      else:
+        withOpenat2Hooks:
+          let before = openat2Probes.load()
+          for error in [EPERM, EINVAL, ENOSYS, E2BIG, EPERM, EINVAL]:
+            # As a fanotify listener denies one directory, or a FUSE
+            # filesystem fails one lookup: the loop opens it.
+            testOpenat2Error.store(error)
+            check tryOpen(root, "a", dirFlags).int32 == 0
+            testOpenat2Error.store(0)
+            check tryOpen(root, "b", dirFlags).int32 == 0
+          check not openat2IsRefused()
+          check openat2Probes.load() - before == 1
+
+    test "a path openat2 denies gives its EACCES without the loop":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.dir("a")
+      let root = openRoot(fixture)
+      defer:
+        discard posix.close(root)
+      let dirFlags = O_RDONLY or O_DIRECTORY or O_CLOEXEC
+      if not openat2Opens(root):
+        skip() # openat2 is missing or filtered here
+      else:
+        withOpenat2Hooks:
+          let before = openat2Probes.load()
+          testOpenat2Error.store(EACCES)
+          # The loop would open "a"; openat2's own answer is EACCES.
+          check tryOpen(root, "a", dirFlags).int32 == EACCES
+          check tryOpen(root, "a", dirFlags).int32 == EACCES
+          check not openat2IsRefused()
+          check openat2Probes.load() - before == 1
+
+    test "openat2 a filter refuses everywhere goes to the loop":
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.dir("a")
+      let root = openRoot(fixture)
+      defer:
+        discard posix.close(root)
+      let dirFlags = O_RDONLY or O_DIRECTORY or O_CLOEXEC
+      for (error, probeError) in [
+        (EPERM, EPERM),
+        (EINVAL, EACCES),
+        (EPERM, ENOSYS),
+        (ENOSYS, ENOSYS),
+        (E2BIG, ENOSYS),
+        (EACCES, EACCES),
+      ]:
+        withOpenat2Hooks:
+          let before = openat2Probes.load()
+          testOpenat2Error.store(error)
+          testOpenat2ProbeError.store(probeError)
+          check tryOpen(root, "a", dirFlags).int32 == 0
+          check openat2IsRefused()
+          testOpenat2Error.store(0)
+          check tryOpen(root, "a", dirFlags).int32 == 0
+          check tryOpen(root, "a", dirFlags).int32 == 0
+          check openat2Probes.load() - before == 1
