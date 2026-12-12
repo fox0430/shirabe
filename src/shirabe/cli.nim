@@ -1,6 +1,7 @@
 ## Command line front end.
 
 import std/[cpuinfo, os, strutils, terminal]
+from std/unicode import runeLenAt
 when defined(posix):
   import std/posix
 elif defined(windows):
@@ -187,6 +188,21 @@ proc threadCount*(opts: CliOptions): int =
   else:
     clamp(countProcessors(), 1, maxAutoThreads)
 
+const
+  flagShorts = {'h', '.', 'L', '0', 'F', 'i', 's', 'S', 'n', 'N', 'c'}
+    ## The short options that take no value, which `parseArgs` splits off a
+    ## cluster such as `-in`
+  valueShorts = {'g', 'j'}
+    ## The short options that take the rest of a cluster as their value, or
+    ## the next argument when nothing is left
+
+proc unknownShort(arg: string): ref CliError =
+  ## The error for the short option `arg` starts with. It names the whole
+  ## first character, not its first byte, so `-é` is not cut in two. A lead
+  ## byte cut off at the end of `arg` is named alone.
+  let last = min(arg.high, arg.runeLenAt(1))
+  newException(CliError, "unknown option: '-" & arg[1 .. last] & "'")
+
 proc parseArgs*(args: openArray[string]): CliOptions =
   result = CliOptions(mode: cmNone, root: ".", walk: defaultWalkOptions())
   # rg prints whole lines, so lift the cap on a hit's text.
@@ -195,10 +211,24 @@ proc parseArgs*(args: openArray[string]): CliOptions =
   var optionsEnded = false
   var noIgnoreFiles = false
   var i = 0
+  # What is left of a cluster of short options, read next as an option.
+  var pending = ""
 
-  while i < args.len:
-    let arg = args[i]
-    inc i
+  while i < args.len or pending.len > 0:
+    var arg: string
+    if pending.len > 0:
+      arg = move pending
+      pending = ""
+      # As in rg, each character left in the cluster is a short option, so
+      # `-i-` holds no `--`.
+      if arg[1] notin flagShorts + valueShorts:
+        raise unknownShort(arg)
+    else:
+      arg = args[i]
+      inc i
+    if not optionsEnded and arg.len > 2 and arg[0] == '-' and arg[1] in flagShorts:
+      pending = "-" & arg[2 .. ^1]
+      arg.setLen(2)
 
     if optionsEnded or not arg.startsWith("-") or arg == "-":
       positional.add arg
@@ -294,6 +324,9 @@ proc parseArgs*(args: openArray[string]): CliOptions =
       result.search.countLines = true
     elif arg == "--crlf":
       result.search.crlf = true
+    elif arg.len > 2 and arg[1] != '-':
+      # A cluster names its first unknown option, as rg does.
+      raise unknownShort(arg)
     else:
       raise newException(CliError, "unknown option: '" & arg & "'")
 
