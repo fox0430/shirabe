@@ -169,7 +169,8 @@ type
       ## Once `binary` is set, the offset in the read stream of the first NUL
       ## in the line of the hit added last, or -1 when that line has none.
       ## With `flushAt = 1` the flush sees it for the hit it is handed.
-      ## Not tracked under `countLines`, where it stays -1.
+      ## Not tracked under `countLines`, where it stays -1. Only a search
+      ## that keeps its NULs (`keepNul`) has a line that holds one.
     hitsProduced*: int
       ## Hits the last search added, flushed ones included; under
       ## `countLines`, the matching lines it counted
@@ -694,7 +695,8 @@ proc readInto(
     source: var ChunkReader, buffer: var string, size: int, atEof, nulFound: var bool
 ) =
   ## Appends one read to `buffer`, decoded to UTF-8. `nulFound` tells that the
-  ## new bytes hold a NUL, which makes the chunk binary and unsearchable.
+  ## new bytes hold a NUL, which makes the chunk binary: unsearchable without
+  ## `allowBinary`, and split at each NUL under it unless `keepNul` keeps them.
   if source.first and source.stream:
     peekBom(source)
   if source.stream and source.encoding == encRaw:
@@ -735,7 +737,10 @@ proc readInto(
       source.bom = true
     elif n > 3:
       # A newline in the three bytes ends the first chunk there, and the
-      # next read asks for the room the carried bytes after it leave.
+      # next read asks for the room the carried bytes after it leave. rg
+      # also ends it at a NUL there that it turns into a newline; that is
+      # not followed, since both first chunks then hold the NUL and are
+      # binary from the start alike.
       nlAt = lastIndexOfByte(buffer, '\n', offset, offset + 3)
       if nlAt >= 0:
         keep = min(n, size + 1 + nlAt - offset)
@@ -1279,6 +1284,7 @@ proc searchOpened(
     stream = false,
     bufferSize = 0,
     knownSize = -1,
+    keepNul = false,
 ): SearchStatus =
   ## Reads and searches an open file in chunks, or a `stream` one read at a
   ## time. Windows reads a file through `file`; a stream, and every file on
@@ -1290,7 +1296,14 @@ proc searchOpened(
   ## buffer: each read asks for the room left in a buffer of `capacity`
   ## bytes, the carried tail included, and a full buffer without a newline
   ## grows to three times its size. The capacity is kept from one chunk to
-  ## the next. Each read that brings a newline ends a chunk for the NUL rule.
+  ## the next. Each read that brings a newline ends a chunk for the NUL rule,
+  ## and so does one that brings a NUL turned into a newline.
+  ##
+  ## Under `allowBinary` each NUL a read brings becomes a newline, as rg's
+  ## line buffer turns them into line terminators for a file named on the
+  ## command line. `keepNul` leaves them as bytes of their line instead, as
+  ## rg does in a file it maps into memory, unless the file starts with a
+  ## byte order mark: rg reads that one in chunks.
   let baseChunkSize =
     when defined(shirabeTestHooks):
       (if testChunkSize > 0: testChunkSize else: defaultChunkSize)
@@ -1391,6 +1404,13 @@ proc searchOpened(
         searcher.binary = true
         if searcher.binaryOffset < 0:
           searcher.binaryOffset = chunkStart + indexOfByte(bytes, '\0', 0, bytes.len)
+        if not keepNul or source.bom:
+          # Only the new bytes can hold a NUL: an earlier read of this chunk,
+          # and the carried tail, had theirs turned already.
+          var at = indexOfByte(bytes, '\0', readFrom, bytes.len)
+          while at >= 0:
+            bytes[at] = '\n'
+            at = indexOfByte(bytes, '\0', at + 1, bytes.len)
       # Only the line this read started on can pass the limit: the lines
       # after its newline fit in one read, so each is shorter than the read.
       # What came before this read holds no newline (the carried tail ends
@@ -1462,6 +1482,7 @@ proc searchFileBody(
     flush: HitFlusher,
     flushAt, flushBytes: int,
     followSymlinks: bool,
+    keepNul = false,
 ): SearchStatus =
   ## Opens and searches one file. A real `dir` opens `name` below that
   ## directory; a real `rootDir` resolves `path` below it, refusing every
@@ -1525,6 +1546,7 @@ proc searchFileBody(
     flushAt,
     flushBytes,
     knownSize = size,
+    keepNul = keepNul,
   )
 
 proc searchFile*(
@@ -1539,6 +1561,7 @@ proc searchFile*(
     flushAt = 0,
     flushBytes = 0,
     followSymlinks = true,
+    keepNul = false,
 ): SearchStatus =
   ## Searches the file at `absPath` and appends its matching lines to `hits`,
   ## in line order, or under `countLines` counts them in `hitsProduced`
@@ -1564,7 +1587,11 @@ proc searchFile*(
   ## holds a NUL byte is binary: without `allowBinary` it is not searched and
   ## the rest of the file is skipped.
   ## With it, as rg does for a file named on the command line, the chunk is
-  ## searched too and `binary`/`binaryOffset` tell the caller what was seen.
+  ## searched too, with each NUL read as a newline, and `binary`/
+  ## `binaryOffset` tell the caller what was seen. `keepNul` leaves each NUL
+  ## a byte of its line instead, as rg searches a file it maps into memory;
+  ## a file that starts with a byte order mark is still split at its NULs,
+  ## since rg reads that one in chunks.
   ## Without it, `binaryStopped`/`binaryOffset` tell that the search stopped
   ## at such a chunk, which matters when earlier chunks had hits.
   ##
@@ -1586,7 +1613,7 @@ proc searchFile*(
   ## device is reported as unreadable, and `searchStream` reads one of them.
   searchFileBody(
     searcher, noRootDirHandle, noRootDirHandle, "", absPath, path, hits, diagnostics,
-    maxHits, stop, allowBinary, flush, flushAt, flushBytes, followSymlinks,
+    maxHits, stop, allowBinary, flush, flushAt, flushBytes, followSymlinks, keepNul,
   )
 
 proc searchFileBelow*(
@@ -1668,8 +1695,9 @@ proc searchStream*(
   ## line from a pipe is searched as soon as it arrives. Bytes that Nim's
   ## buffered calls already took from `file` are not seen.
   ##
-  ## The reads follow rg's, since each read that brings a newline ends a
-  ## chunk for the NUL rule and so decides which lines print before a NUL.
+  ## The reads follow rg's, since each read that brings a newline, or a NUL
+  ## turned into one, ends a chunk for the NUL rule and so decides which
+  ## lines print before a NUL.
   ## The first three bytes are read alone to look for a byte order mark and
   ## handed on as a read of their own. Then each read asks for the room left
   ## in a 64 KiB buffer that holds the carried tail of the last chunk, and
