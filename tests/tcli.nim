@@ -1507,6 +1507,26 @@ suite "cli search":
     check capture(output, ["--sort", "path", "--crlf", "foo", tree.root]).output ==
       prefix & "crlf.txt:foo\r\n"
 
+  test "--crlf ends a count with \\r\\n":
+    # Checked with rg 16.0.0, for one file, a directory and standard input.
+    let tree = newFixture()
+    defer:
+      tree.remove()
+    let output = newFixture()
+    defer:
+      output.remove()
+    let file = tree.file("a.txt", "hit\nhit\n")
+
+    check capture(output, ["--crlf", "-c", "hit", file]).output == "2\r\n"
+    check capture(output, ["--crlf", "-c", "hit", tree.root]).output ==
+      rootPrefix(tree.root) & "a.txt:2\r\n"
+    check capture(output, ["--crlf", "-c", "--null", "hit", tree.root]).output ==
+      rootPrefix(tree.root) & "a.txt\0" & "2\r\n"
+    var inFile = open(file)
+    defer:
+      inFile.close()
+    check capture(output, ["--crlf", "-c", "hit"], inFile).output == "2\r\n"
+
   test "--crlf ends a line the file ended as rg does":
     # Checked with rg 16.0.0: a line without a terminator gets `\r\n`, after
     # the `\r` it may end with.

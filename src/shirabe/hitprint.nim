@@ -11,7 +11,9 @@ type HitFormat* = object ## What goes before a hit's line, in rg's `--no-heading
   lineNumber*: bool
   column*: bool ## Follows the line number when there is one
   nullTerminated*: bool
-  crlf*: bool ## A line the file ended takes `\r\n` instead of `\n`
+  crlf*: bool
+    ## The terminator rg adds itself is `\r\n` instead of `\n`: after
+    ## a hit that ends the file without one, and after a `-c` count
 
 const sendSize* = 64 * 1024
   ## Bytes of output the CLI gathers before writing them. A matched line this

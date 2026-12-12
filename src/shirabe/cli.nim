@@ -361,7 +361,8 @@ proc writeHits*(outFile: File, groups: openArray[FileHits], format: HitFormat) =
 proc addCount(buf: var string, format: HitFormat, path: string, count: int) =
   addPath(buf, format, path)
   buf.addInt count
-  buf.add '\n'
+  # rg ends a count with the terminator it searches for.
+  buf.add(if format.crlf: "\r\n" else: "\n")
 
 proc addCount(buf: var string, format: HitFormat, group: FileHits) =
   ## Appends the count line of a file's group under `countLines`, which is
