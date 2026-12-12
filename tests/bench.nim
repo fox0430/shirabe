@@ -90,20 +90,35 @@ proc drainListing(run: var FilesRun): Measure =
     sleep(0)
 
 proc drainSearch(run: var SearchRun): Measure =
+  ## Counts the matching lines as rg `-c` does, which counts none for a file
+  ## it stopped searching at a NUL after its hits. A file's groups come in a
+  ## row, over one take or more, and only its last group tells whether it
+  ## stopped there.
   let deadline = getMonoTime() + initDuration(milliseconds = benchTimeoutMs)
+  var path = ""
+  var pending = 0 ## Lines of the current file's groups so far
   while true:
     let batch = run.take(4096)
     for group in batch:
-      result.count += group.count
+      if group.path != path:
+        result.count += pending
+        path = group.path
+        pending = 0
+      if group.binaryStop:
+        pending = 0
+      else:
+        pending += group.count
     if batch.len > 0:
       continue
     let current = run.state()
     if current != rsRunning:
+      result.count += pending
       result.state = $current
       result.diagnostics = run.diagnostics()
       return
     if getMonoTime() >= deadline:
       run.stop()
+      result.count += pending
       result.state = "timed out"
       result.diagnostics = run.diagnostics()
       return
