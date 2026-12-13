@@ -523,7 +523,8 @@ suite "chunks":
       check hits[0].line == 1
       check diagnostics.len == 0
 
-  when declared(memoryInUse):
+  # The pages go back from destructors, which refc does not run.
+  when declared(memoryInUse) and defined(gcDestructors):
     test "a long line's buffers give back their pages once searched":
       # Nim's allocator keeps what a thread frees below a gigabyte, so each
       # thread that read a long line held its buffers' pages for good: the
@@ -556,6 +557,62 @@ suite "chunks":
         ) == ssDone
       check hits.len == 2
       check hits[1].textStart == lineBytes - maxTextHead
+      check diagnostics.len == 0
+
+  test "a line longer than a chunk leaves its buffer for the next file":
+    # A read buffer that such a line grows stays within the size that is
+    # shared. It is kept for the next file, which then reads into it without
+    # growing a buffer again; its pages go back when the searcher is
+    # destroyed.
+    let fixture = newFixture()
+    defer:
+      fixture.remove()
+    discard fixture.file("long.txt", "x".repeat(150 * 1024) & "needle\n")
+    discard fixture.file("long2.txt", "y".repeat(150 * 1024) & "needle\n")
+
+    var searcher = newSearcher(defaultSearchOptions("needle"))
+    var hits: seq[LineHit]
+    var diagnostics: seq[Diagnostic]
+    when sharesLongLineBuffers:
+      let shared = sharedBufferRooms()
+    check searchFile(searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics) ==
+      ssDone
+    let room = searcher.keptBufferRoom.line
+    check room in 150 * 1024 .. 5 * 64 * 1024
+    when sharesLongLineBuffers:
+      check sharedBufferRooms() == shared
+    check searchFile(
+      searcher, fixture.path("long2.txt"), "long2.txt", hits, diagnostics
+    ) == ssDone
+    check searcher.keptBufferRoom.line == room
+    check hits.len == 2
+    check diagnostics.len == 0
+
+  # The pages go back from destructors, which refc does not run.
+  when declared(memoryInUse) and defined(gcDestructors):
+    test "a searcher gives back the pages of the buffers it keeps":
+      # A read buffer that a line longer than a chunk grew is kept for the
+      # next file. Freed with its searcher, it would keep its pages in the
+      # thread's region; they go back when the searcher is destroyed.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("long.txt", "x".repeat(150 * 1024) & "needle\n")
+
+      var hits: seq[LineHit]
+      var diagnostics: seq[Diagnostic]
+      var during: int
+      block:
+        var searcher = newSearcher(defaultSearchOptions("needle"))
+        check searchFile(
+          searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics
+        ) == ssDone
+        check searcher.keptBufferRoom.line > 150 * 1024
+        during = memoryInUse()
+      let after = memoryInUse()
+      checkpoint "in use with the searcher " & $during & ", after it " & $after
+      check during - after >= 100 * 1024
+      check hits.len == 1
       check diagnostics.len == 0
 
   test "a UTF-16 file of CJK text leaves its buffers for the next file":
