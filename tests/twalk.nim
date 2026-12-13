@@ -1559,10 +1559,13 @@ suite "walk enumeration":
       let expected =
         [nativePath("big/f7.txt"), nativePath("jj/v"), nativePath("small/y")]
       let head = listingHead
+      let poolHead = poolListingHead
       defer:
         listingHead = head
+        poolListingHead = poolHead
       for lowered in [false, true]:
         listingHead = (if lowered: 1 else: head)
+        poolListingHead = (if lowered: 1 else: poolHead)
         var opts = defaultWalkOptions()
         opts.sorted = true
         checkPaths(runWalk(isolated, fixture.root, opts).paths, expected)
@@ -1586,7 +1589,9 @@ suite "walk enumeration":
         isolated.remove()
 
       # A 512-byte buffer holds one entry of a 255-byte name and few of the
-      # short ones, so the listing takes many calls and resumes after the head.
+      # short ones, so a listing takes many calls. With the default heads,
+      # `walkFiles` reads all of `many` within its head and only the team
+      # walk resumes after its own; with the heads lowered, both resume.
       var expected: seq[string]
       let long = repeat('n', 255)
       discard fixture.file("many/" & long)
@@ -1598,16 +1603,29 @@ suite "walk enumeration":
         discard fixture.file("many/g" & $i & ".skip")
       discard fixture.file("many/sub/inside.txt")
       expected.add nativePath("many/sub/inside.txt")
+      # Under the team's head too, yet over many buffers: a directory read
+      # whole across many calls. Its `.ignore` drops the `.skip` files on the
+      # lookup path as well, so this checks no entry is lost, not which path
+      # it took.
+      discard fixture.file("few/.ignore", "*.skip\n")
+      for i in 0 ..< 8:
+        let name = "few/" & repeat(char(ord('a') + i), 255)
+        discard fixture.file(name)
+        expected.add nativePath(name)
+        discard fixture.file("few/h" & $i & ".skip")
       expected.sort()
 
       let buffer = direntBufferBytes
       let head = listingHead
+      let poolHead = poolListingHead
       defer:
         direntBufferBytes = buffer
         listingHead = head
+        poolListingHead = poolHead
       direntBufferBytes = 512
       for lowered in [false, true]:
         listingHead = (if lowered: 1 else: head)
+        poolListingHead = (if lowered: 1 else: poolHead)
         var opts = defaultWalkOptions()
         opts.sorted = true
         checkPaths(runWalk(isolated, fixture.root, opts).paths, expected)
