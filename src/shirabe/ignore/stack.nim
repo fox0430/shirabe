@@ -642,10 +642,10 @@ proc readTextFile(
     named = false,
 ): Option[string] =
   ## Reads a regular file of at most `maxIgnoreFileBytes`. Anything else at the path,
-  ## and with `noFollow` a link, is skipped silently, unless the caller
-  ## `named` the file: then nothing there or a directory is reported as
-  ## unreadable too, and a FIFO or a device is read as well. A file that
-  ## holds more is skipped and reported.
+  ## a path that cannot even be looked at, and with `noFollow` a link, is
+  ## skipped silently, unless the caller `named` the file: then nothing there
+  ## or a directory is reported as unreadable too, and a FIFO or a device is
+  ## read as well. A file that holds more is skipped and reported.
   var file: File
   var error: OSErrorCode
   case openRegularFile(path, noFollow, file, error, special = named)
@@ -669,6 +669,13 @@ proc readTextFile(
   of openSymlink:
     return none(string)
   of openFailed:
+    when not defined(windows):
+      if not named and not existsAny(path):
+        # Nothing can be seen there, as in a directory that can be listed
+        # but not searched. rg checks `Path::exists` before it opens such a
+        # file, which is false on any stat error, so it is quiet whatever
+        # the error; it skips that check on Windows and reports there.
+        return none(string)
     var reason = osErrorMsg(error).strip(leading = false)
     if reason.len == 0:
       reason = "cannot open"
