@@ -9,6 +9,33 @@ import support/fixture
 when sharesLongLineBuffers:
   import std/algorithm
 
+when defined(linux):
+  import std/posix
+
+  proc memoryInUse(): int =
+    ## The resident bytes of the process.
+    let fields = strutils.splitWhitespace(readFile("/proc/self/statm"))
+    parseInt(fields[1]) * int(sysconf(SC_PAGESIZE))
+
+elif defined(macosx):
+  import std/posix
+
+  type RusageInfoV2 {.importc: "struct rusage_info_v2", header: "<sys/resource.h>".} = object
+    ri_phys_footprint: uint64
+
+  var rusageInfoV2 {.importc: "RUSAGE_INFO_V2", header: "<sys/resource.h>".}: cint
+
+  proc procPidRusage(
+    pid: cint, flavor: cint, buffer: pointer
+  ): cint {.importc: "proc_pid_rusage", header: "<libproc.h>".}
+
+  proc memoryInUse(): int =
+    ## The footprint of the process, which pages given back with
+    ## MADV_FREE_REUSABLE leave at once.
+    var info: RusageInfoV2
+    doAssert procPidRusage(cint(getpid()), rusageInfoV2, addr info) == 0
+    int(info.ri_phys_footprint)
+
 type SearchOutcome = object
   hits: seq[LineHit]
   status: SearchStatus
@@ -494,6 +521,41 @@ suite "chunks":
       check sorted(sharedBufferRooms()) == before
       check hits.len == 1
       check hits[0].line == 1
+      check diagnostics.len == 0
+
+  when declared(memoryInUse):
+    test "a long line's buffers give back their pages once searched":
+      # Nim's allocator keeps what a thread frees below a gigabyte, so each
+      # thread that read a long line held its buffers' pages for good: the
+      # rooms the read buffer grew out of, and the buffer itself once the
+      # last searcher was gone. A shared buffer keeps its room for the next
+      # long line, which must still find its hit.
+      const lineBytes = 12 * 1024 * 1024
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.file("long.txt", "x".repeat(lineBytes) & "needle\n")
+
+      var hits: seq[LineHit]
+      var diagnostics: seq[Diagnostic]
+      let before = memoryInUse()
+      block:
+        var searcher = newSearcher(defaultSearchOptions("needle"))
+        check searchFile(
+          searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics
+        ) == ssDone
+      let after = memoryInUse()
+      checkpoint "in use before " & $before & ", after " & $after
+      check after - before < 4 * 1024 * 1024
+      when sharesLongLineBuffers:
+        check max(sharedBufferRooms()) > lineBytes
+      block:
+        var searcher = newSearcher(defaultSearchOptions("needle"))
+        check searchFile(
+          searcher, fixture.path("long.txt"), "long.txt", hits, diagnostics
+        ) == ssDone
+      check hits.len == 2
+      check hits[1].textStart == lineBytes - maxTextHead
       check diagnostics.len == 0
 
   test "a UTF-16 file of CJK text leaves its buffers for the next file":

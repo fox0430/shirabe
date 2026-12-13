@@ -51,7 +51,9 @@ const
     ## A buffer grown past it by a long line goes to the buffers the
     ## searchers share when the search ends, where it waits for the next long
     ## line on any thread; there are at most four, and they are kept until
-    ## the process exits. Where they are not shared, it is freed.
+    ## the process exits, their pages given back to the system each time the
+    ## last `Searcher` is destroyed. Where they are not shared, it is freed
+    ## with its pages given back.
     ## Without one a raw file's read buffer holds a chunk and three bytes. A
     ## UTF-16 file's chunk decodes to at most one and a half chunks and a few
     ## bytes, which is also the most its carried tail holds, so its read
@@ -90,6 +92,53 @@ when defined(shirabeTestHooks):
   var testSizeShift* = 0
     ## Test hook: added to a file's size when its file system is trusted
     ## with it, to stand for a file that grew or shrank after it was opened.
+
+# Under `-d:useMalloc` a freed buffer goes back to malloc, which any thread
+# can use again and which returns a large one to the system, so the buffers
+# are not shared there. Nor are they where each thread has its own heap
+# (refc, markAndSweep), nor before Nim 2.2.12, whose allocator frees a chunk
+# into the region of the thread that allocated it even after that thread has
+# exited; 2.2.12 keeps a handle for that region that outlives the thread.
+const sharesBuffers =
+  not defined(useMalloc) and defined(gcDestructors) and
+  (NimMajor, NimMinor, NimPatch) >= (2, 2, 12)
+
+when defined(shirabeTestHooks):
+  const sharesLongLineBuffers* = sharesBuffers
+    ## Test hook: whether the buffers long lines grew are shared.
+
+when sharesBuffers:
+  import std/locks
+
+  const sharedBufferCount = 4
+    ## Most buffers past `keptBufferBytes` that the searchers keep between them.
+
+  var
+    sharedBuffersLock: Lock
+    sharedBuffers: array[sharedBufferCount, string]
+      ## Buffers a long line grew, kept for the next long line on any thread.
+      ## Nim's allocator does not give back to the system what a thread frees
+      ## below a gigabyte, and only that thread can use it again; without them
+      ## each thread that read a long line would hold its own buffer.
+    liveSearchers: Atomic[int]
+      ## The searchers built by `newSearcher` and not destroyed yet.
+
+  initLock(sharedBuffersLock)
+
+  type SharedBufferLease = object
+    ## Counts its `Searcher` in `liveSearchers` from `newSearcher` on.
+    held: bool
+
+  proc releaseSharedPages() {.gcsafe, raises: [].}
+
+  proc `=copy`(dest: var SharedBufferLease, src: SharedBufferLease) {.error.}
+
+  proc `=destroy`(lease: SharedBufferLease) =
+    ## Gives back the pages of the shared buffers when the last searcher
+    ## goes, so that a program that searches now and then does not hold them
+    ## between its searches. The buffers stay, for the next long line.
+    if lease.held and liveSearchers.fetchSub(1) == 1:
+      releaseSharedPages()
 
 when not defined(windows):
   type NonblockCache = object
@@ -181,6 +230,8 @@ type
       ## The read buffer and the carried tail, kept from one search to the
       ## next so that a file does not allocate them again. Only their room
       ## is kept; each search starts them empty.
+    when sharesBuffers:
+      lease: SharedBufferLease
 
   Encoding = enum
     encRaw
@@ -296,40 +347,48 @@ proc growUninit(s: var string, newLen: int) {.inline.} =
   else:
     s.setLen(newLen)
 
-# Under `-d:useMalloc` a freed buffer goes back to malloc, which any thread
-# can use again and which returns a large one to the system, so the buffers
-# are not shared there. Nor are they where each thread has its own heap
-# (refc, markAndSweep), nor before Nim 2.2.12, whose allocator frees a chunk
-# into the region of the thread that allocated it even after that thread has
-# exited; 2.2.12 keeps a handle for that region that outlives the thread.
-const sharesBuffers =
-  not defined(useMalloc) and defined(gcDestructors) and
-  (NimMajor, NimMinor, NimPatch) >= (2, 2, 12)
+when defined(linux) or defined(macosx):
+  # macOS's malloc gives back the pages of a freed block this way: like
+  # MADV_FREE, and the pages leave the task's footprint at once.
+  when defined(macosx):
+    var pageAdvice {.importc: "MADV_FREE_REUSABLE", header: "<sys/mman.h>".}: cint
+  else:
+    var pageAdvice {.importc: "MADV_DONTNEED", header: "<sys/mman.h>".}: cint
 
-when defined(shirabeTestHooks):
-  const sharesLongLineBuffers* = sharesBuffers
-    ## Test hook: whether the buffers long lines grew are shared.
+  proc c_madvise(
+    address: pointer, length: csize_t, advice: cint
+  ): cint {.importc: "madvise", header: "<sys/mman.h>".}
+
+proc releasePages(buffer: var string) =
+  ## Gives the whole pages inside `buffer`'s room back to the system and
+  ## leaves it empty; its room stays allocated, and a page comes back when
+  ## it is written. Nim's allocator does not give back to the system what a
+  ## thread frees below a gigabyte, so a buffer a long line grew would keep
+  ## its pages in the thread's region after it is freed. A block's bytes are
+  ## its owner's until it is freed, so this assumes nothing of the allocator.
+  ## Outside Linux and macOS it only empties `buffer`.
+  when defined(linux) or defined(macosx):
+    let room = buffer.capacity
+    if room <= 0:
+      return
+    if buffer.len == 0:
+      buffer.setLen(1)
+    let page = int(sysconf(SC_PAGESIZE))
+    let first = cast[int](addr buffer[0])
+    let pagesStart = (first + page - 1) and not (page - 1)
+    let pagesEnd = (first + room) and not (page - 1)
+    if pagesEnd > pagesStart:
+      {.cast(gcsafe).}:
+        discard c_madvise(
+          cast[pointer](pagesStart), csize_t(pagesEnd - pagesStart), pageAdvice
+        )
+  buffer.setLen(0)
 
 when sharesBuffers:
-  import std/locks
-
-  const sharedBufferCount = 4
-    ## Most buffers past `keptBufferBytes` that the searchers keep between them.
-
-  var
-    sharedBuffersLock: Lock
-    sharedBuffers: array[sharedBufferCount, string]
-      ## Buffers a long line grew, kept for the next long line on any thread.
-      ## Nim's allocator does not give back to the system what a thread frees
-      ## below a gigabyte, and only that thread can use it again; without them
-      ## each thread that read a long line would hold its own buffer.
-
-  initLock(sharedBuffersLock)
-
   proc giveSharedBuffer(buffer: sink string) =
     ## Keeps `buffer`, grown past `keptBufferBytes`, for a later long line in
     ## place of an empty slot or of the smallest buffer kept when that one is
-    ## smaller. The buffer left out is freed.
+    ## smaller. The buffer left out is freed, its pages given back.
     var dropped = move buffer
     dropped.setLen(0)
     {.cast(gcsafe).}:
@@ -340,18 +399,14 @@ when sharesBuffers:
             slot = i
         if sharedBuffers[slot].capacity < dropped.capacity:
           swap(sharedBuffers[slot], dropped)
-      # `dropped` is freed here, outside the lock.
+    releasePages(dropped)
+    # `dropped` is freed here, outside the lock.
 
-  proc takeSharedBuffer(buffer: var string, need: int) =
-    ## Swaps `buffer`, which holds what is read so far and has less room than
-    ## `need`, for the smallest shared buffer with room for `need`, with those
-    ## bytes copied into it. A buffer with less room is left: growing it
-    ## would copy the bytes again and free it. A replaced buffer grown past
-    ## `keptBufferBytes` is shared in turn; one within it is dropped, since
-    ## the searcher keeps its room only while that is at most
+  proc takeSharedBuffer(buffer: var string, need: int): bool =
+    ## Swaps `buffer` for the smallest shared buffer with room for `need`,
+    ## with its bytes copied into it, or returns false when none has. The
+    ## replaced buffer is shared in turn when it grew past
     ## `keptBufferBytes`.
-    if need <= keptBufferBytes or buffer.capacity >= need:
-      return
     var taken: string
     {.cast(gcsafe).}:
       withLock sharedBuffersLock:
@@ -363,7 +418,7 @@ when sharesBuffers:
         if fits >= 0:
           taken = move sharedBuffers[fits]
     if taken.capacity == 0:
-      return
+      return false
     let held = buffer.len
     taken.growUninit(held)
     if held > 0:
@@ -371,6 +426,20 @@ when sharesBuffers:
     swap(buffer, taken)
     if taken.capacity > keptBufferBytes:
       giveSharedBuffer(move taken)
+    true
+
+  proc releaseSharedPages() =
+    ## Gives back the pages of the shared buffers, which stay shared. They
+    ## are taken out while their pages go, so that the lock is not held over
+    ## the system calls; a long line meanwhile grows its own buffer.
+    var parked: array[sharedBufferCount, string]
+    {.cast(gcsafe).}:
+      withLock sharedBuffersLock:
+        swap(parked, sharedBuffers)
+    for buffer in parked.mitems:
+      if buffer.capacity > 0:
+        releasePages(buffer)
+        giveSharedBuffer(move buffer)
 
   when defined(shirabeTestHooks):
     proc sharedBufferRooms*(): seq[int] =
@@ -381,16 +450,39 @@ when sharesBuffers:
             result.add buffer.capacity
 
 else:
-  proc takeSharedBuffer(buffer: var string, need: int) {.inline.} =
-    discard
+  proc takeSharedBuffer(buffer: var string, need: int): bool {.inline.} =
+    false
 
-  proc giveSharedBuffer(buffer: sink string) {.inline.} =
-    discard
+  proc giveSharedBuffer(buffer: sink string) =
+    ## Frees `buffer`, its pages given back.
+    var dropped = move buffer
+    releasePages(dropped)
 
   when defined(shirabeTestHooks):
     proc sharedBufferRooms*(): seq[int] =
       ## Test hook: no buffers are shared here.
       @[]
+
+proc makeRoom(buffer: var string, need: int) =
+  ## Gives `buffer` room for `need` bytes and keeps its bytes. Within
+  ## `keptBufferBytes` Nim grows it when it is written. Past it, it takes
+  ## the smallest shared buffer with that room, or else grows here: Nim
+  ## would free the room it grew out of without giving its pages back. The
+  ## room left behind is shared when it grew past `keptBufferBytes`, or
+  ## freed with its pages given back.
+  if need <= keptBufferBytes or buffer.capacity >= need:
+    return
+  if takeSharedBuffer(buffer, need):
+    return
+  # Half its room again at least, as Nim grows a string.
+  var grown = newStringOfCap(max(need, buffer.capacity + buffer.capacity div 2))
+  let held = buffer.len
+  grown.growUninit(held)
+  if held > 0:
+    copyMem(addr grown[0], addr buffer[0], held)
+  swap(buffer, grown)
+  if grown.capacity > keptBufferBytes:
+    giveSharedBuffer(move grown)
 
 proc countNewlines(bytes: string, first, last: int): int =
   ## Counts the newlines in `bytes[first ..< last]`. A plain loop, which the
@@ -965,6 +1057,9 @@ proc newSearcher*(options: SearchOptions): Searcher {.raises: [PatternError].} =
   result.countLines = options.countLines
   result.binaryOffset = -1
   result.hitNulOffset = -1
+  when sharesBuffers:
+    discard liveSearchers.fetchAdd(1)
+    result.lease = SharedBufferLease(held: true)
 
 when defined(windows):
   proc openSearchFile(
@@ -1376,7 +1471,8 @@ proc searchOpened(
           inc testReadCount
       let readFrom = bytes.len
       # A read past the kept room takes a buffer a long line grew before,
-      # if one is kept, and so does not grow its own.
+      # if one is kept, and so does not grow its own; or else it grows its
+      # own here, where the room it grew out of gives back its pages.
       # Only a file's first raw read asks for three bytes more. A UTF-16
       # file decodes each two bytes it reads to at most three, and what the
       # decoder held from the last read or cuts at the end to a few more.
@@ -1387,7 +1483,7 @@ proc searchOpened(
           (if source.first: 3 else: 0)
         else:
           request div 2 + 16
-      takeSharedBuffer(bytes, bytes.len + request + extra)
+      makeRoom(bytes, bytes.len + request + extra)
       try:
         readInto(source, bytes, request, atEof, nulFound)
         searcher.bom = source.bom
@@ -1446,7 +1542,7 @@ proc searchOpened(
         bytes.len - searchLen
     # The carried bytes before are in `bytes` already.
     carry.setLen(0)
-    takeSharedBuffer(carry, tail)
+    makeRoom(carry, tail)
     carry.setLen(tail)
     if tail > 0:
       copyMem(addr carry[0], addr bytes[searchLen], tail)

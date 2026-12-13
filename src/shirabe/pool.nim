@@ -1427,6 +1427,10 @@ proc runSearchJob(s: ptr SearchRunShared) {.gcsafe.} =
   except CatchableError as error:
     diagnostics.add "internal error while searching: " & error.msg
   finally:
+    # Destroyed before the job ends, so that a run that has settled has
+    # given back the pages of the buffers long lines grew, with the last
+    # searcher.
+    reset(searcher)
     finishSearchJob(s, id, diagnostics)
 
 proc dropHelpers(pool: ptr PoolShared, run: pointer) =
