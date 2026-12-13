@@ -47,21 +47,24 @@ const
   unboundedRoom = high(int) div 2 ## Room for a decode that is not limited
 
   keptBufferBytes = 5 * defaultChunkSize
-    ## Most room a `Searcher` keeps in each of its buffers for the next file.
-    ## A buffer grown past it by a long line goes to the buffers the
-    ## searchers share when the search ends, where it waits for the next long
-    ## line on any thread; there are at most four, and they are kept until
-    ## the process exits, their pages given back to the system each time the
-    ## last `Searcher` is destroyed. Where they are not shared, it is freed
-    ## with its pages given back.
-    ## Without one a raw file's read buffer holds a chunk and three bytes. A
-    ## UTF-16 file's chunk decodes to at most one and a half chunks and a few
-    ## bytes, which is also the most its carried tail holds, so its read
-    ## buffer holds at most three chunks and a few bytes. Nim grows a string
-    ## past 32 KiB to the larger of what it needs and half its room again,
-    ## and only while its room is short of what it needs, so neither buffer's
-    ## room passes four and a half chunks and a few bytes. Five chunks keeps
-    ## both.
+    ## Most room a `Searcher` keeps in each of its buffers for the next file;
+    ## under ORC or ARC their pages are given back when it is destroyed (see
+    ## `ReadBuffers`).
+    ## A buffer grown past it by a long line goes, at the end of the file, to
+    ## the buffers the searchers share, where it waits for the next long line
+    ## on any thread. There are at most four, kept until the process exits,
+    ## their pages given back to the system each time the last `Searcher` is
+    ## destroyed. One left out is freed with its pages given back, as is
+    ## every such buffer where they are not shared (`-d:useMalloc`, refc,
+    ## Nim before 2.2.12).
+    ## Without a long line a raw file's read buffer holds a chunk and three
+    ## bytes. A UTF-16 file's chunk decodes to at most one and a half chunks
+    ## and a few bytes, which is also the most its carried tail holds, so its
+    ## read buffer holds at most three chunks and a few bytes. A buffer grows
+    ## to the larger of what it needs and half its room again, and only while
+    ## its room is short of what it needs, so neither buffer's room passes
+    ## four and a half chunks and a few bytes. Five chunks keeps both out of
+    ## the shared buffers.
 
 when defined(shirabeTestHooks):
   var testChunkSize* = defaultChunkSize
@@ -154,6 +157,28 @@ when not defined(windows):
     known: bool
     ignored: bool
 
+type ReadBuffers = object
+  ## The read buffer and the carried tail of a `Searcher`, kept from one
+  ## search to the next so that a file does not allocate them again. Only
+  ## their room is kept; each search starts them empty. Under ORC or ARC
+  ## their pages are given back when they are destroyed: Nim's allocator
+  ## does not give back to the system what a thread frees below a gigabyte,
+  ## so a buffer that a line longer than a chunk grew would keep its pages
+  ## in the thread's region after its searcher is gone. Giving them back at the end of each file
+  ## instead would fault them in again for the next one.
+  line, carry: string
+
+when defined(gcDestructors):
+  proc releasePages(buffer: var string) {.raises: [].}
+
+  proc `=destroy`(buffers: var ReadBuffers) =
+    releasePages(buffers.line)
+    releasePages(buffers.carry)
+    `=destroy`(buffers.line)
+    `=destroy`(buffers.carry)
+
+  proc `=copy`(dest: var ReadBuffers, src: ReadBuffers) {.error.}
+
 type
   LineEnd* = enum
     ## What ended a hit's line in the file.
@@ -226,10 +251,7 @@ type
     bom*: bool ## The last search read a byte order mark and dropped it
     when not defined(windows):
       nonblock: NonblockCache
-    lineBuffer, carryBuffer: string
-      ## The read buffer and the carried tail, kept from one search to the
-      ## next so that a file does not allocate them again. Only their room
-      ## is kept; each search starts them empty.
+    buffers: ReadBuffers
     when sharesBuffers:
       lease: SharedBufferLease
 
@@ -300,7 +322,7 @@ proc c_memchr(
 when defined(shirabeTestHooks):
   proc keptBufferRoom*(searcher: Searcher): tuple[line, carry: int] =
     ## Test hook: the room of the buffers `searcher` keeps for its next file.
-    (searcher.lineBuffer.capacity, searcher.carryBuffer.capacity)
+    (searcher.buffers.line.capacity, searcher.buffers.carry.capacity)
 
 proc indexOfByte(bytes: string, b: char, first, last: int): int =
   ## Index of the first `b` in `bytes[first ..< last]`, or -1.
@@ -406,7 +428,7 @@ when sharesBuffers:
     ## Swaps `buffer` for the smallest shared buffer with room for `need`,
     ## with its bytes copied into it, or returns false when none has. The
     ## replaced buffer is shared in turn when it grew past
-    ## `keptBufferBytes`.
+    ## `keptBufferBytes`, or freed with its pages given back.
     var taken: string
     {.cast(gcsafe).}:
       withLock sharedBuffersLock:
@@ -426,6 +448,8 @@ when sharesBuffers:
     swap(buffer, taken)
     if taken.capacity > keptBufferBytes:
       giveSharedBuffer(move taken)
+    else:
+      releasePages(taken)
     true
 
   proc releaseSharedPages() =
@@ -465,14 +489,17 @@ else:
 
 proc makeRoom(buffer: var string, need: int) =
   ## Gives `buffer` room for `need` bytes and keeps its bytes. Within
-  ## `keptBufferBytes` Nim grows it when it is written. Past it, it takes
-  ## the smallest shared buffer with that room, or else grows here: Nim
-  ## would free the room it grew out of without giving its pages back. The
-  ## room left behind is shared when it grew past `keptBufferBytes`, or
-  ## freed with its pages given back.
-  if need <= keptBufferBytes or buffer.capacity >= need:
+  ## `keptBufferBytes`, a buffer with no room yet is left for Nim to
+  ## allocate when it is written, and so is any buffer under `-d:useMalloc`,
+  ## whose realloc can grow a block in place and returns a large freed one
+  ## to the system. Past it, a buffer first takes the smallest shared buffer
+  ## with that room. Otherwise it grows here: Nim would free the room it
+  ## grew out of without giving its pages back. The room left behind is shared when it
+  ## grew past `keptBufferBytes`, or freed with its pages given back.
+  if buffer.capacity >= need or
+      (need <= keptBufferBytes and (buffer.capacity == 0 or defined(useMalloc))):
     return
-  if takeSharedBuffer(buffer, need):
+  if need > keptBufferBytes and takeSharedBuffer(buffer, need):
     return
   # Half its room again at least, as Nim grows a string.
   var grown = newStringOfCap(max(need, buffer.capacity + buffer.capacity div 2))
@@ -483,6 +510,8 @@ proc makeRoom(buffer: var string, need: int) =
   swap(buffer, grown)
   if grown.capacity > keptBufferBytes:
     giveSharedBuffer(move grown)
+  else:
+    releasePages(grown)
 
 proc countNewlines(bytes: string, first, last: int): int =
   ## Counts the newlines in `bytes[first ..< last]`. A plain loop, which the
@@ -1417,17 +1446,17 @@ proc searchOpened(
   # One buffer serves every chunk, so a capacity grown by a long line is not
   # allocated again for each later chunk. The searcher lends its buffers, so
   # that the next file does not allocate them either.
-  var bytes = move searcher.lineBuffer
-  var carry = move searcher.carryBuffer
+  var bytes = move searcher.buffers.line
+  var carry = move searcher.buffers.carry
   bytes.setLen(0)
   carry.setLen(0)
   defer:
     if bytes.capacity <= keptBufferBytes:
-      searcher.lineBuffer = move bytes
+      searcher.buffers.line = move bytes
     else:
       giveSharedBuffer(move bytes)
     if carry.capacity <= keptBufferBytes:
-      searcher.carryBuffer = move carry
+      searcher.buffers.carry = move carry
     else:
       giveSharedBuffer(move carry)
   var lineBase = 1
