@@ -1120,3 +1120,31 @@ suite "global ignore":
             check res.warnings.len == count
             for path in ignores:
               check res.warnings.filterIt(path in it).len == 1
+
+    test "ignore files of a directory that cannot be searched are skipped quietly":
+      # It can be listed, so its ignore files show, but nothing in it can be
+      # looked at; rg says nothing about them either. It lies inside a
+      # repository, so its .gitignore is tried as well.
+      let fixture = newFixture()
+      defer:
+        fixture.remove()
+      discard fixture.gitDir("repo/.git")
+      for path in ["repo/sub/.gitignore", "repo/sub/.ignore", "repo/sub/.rgignore"]:
+        discard fixture.file(path, "*.txt\n")
+      discard fixture.file("repo/sub/a.txt")
+      let denied = fixture.path("repo/sub")
+      doAssert chmod(denied.cstring, Mode(0o444)) == 0
+      defer:
+        discard chmod(denied.cstring, Mode(0o755))
+      if geteuid() == 0:
+        skip() # root can search the directory anyway
+      else:
+        for threads in [1, 4]:
+          let pool = newPool(threads)
+          var run = startFiles(pool, fixture.root, defaultWalkOptions(), maxFiles = 100)
+          let res = drain(run)
+          # Its rules are not read, so a.txt is listed.
+          checkPaths(res.paths, @["repo/sub/a.txt"])
+          check res.state == rsDone
+          check res.diagnostics.len == 0
+          check res.warnings.len == 0
