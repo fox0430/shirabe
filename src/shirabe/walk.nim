@@ -276,6 +276,17 @@ const
     ## directory once per batch instead of resolving its path for each file.
 
   defaultListingHead = 4096
+    ## Entries `walkFiles` (`enterDirectory`) reads before a directory's
+    ## ignore files. That covers a pool run that builds no team, sorted or
+    ## with no helper. It holds one head at a time, so a long head costs it
+    ## little.
+
+  defaultPoolListingHead = 256
+    ## The same for a job of a walk team (`processWalkTask`), even a team of
+    ## one thread. Kept small: the room a thread frees stays in its region,
+    ## so every job ends up holding the largest head it read. A longer
+    ## directory costs a lookup for each name `pushDir` looks for, and keeps
+    ## its handle and listing buffer open while its files are visited.
 
   maxQueuedFiles = 32 * 1024
     ## A job that lists a directory while its share of this many files is
@@ -287,13 +298,17 @@ when defined(shirabeTestHooks):
     ## Test hook: entries read before the ignore files, lowered so a small
     ## directory takes the path of a long one whatever order it lists in.
     ## Windows reads the listing whole and does not use it.
+  var poolListingHead* = defaultPoolListingHead
+    ## Test hook: `listingHead` for a job of a walk team.
 else:
+  # Entries of a directory read before its ignore files, by `walkFiles` and
+  # by a job of a walk team. A directory that ends within them, or that a
+  # sorted walk reads whole, has only the ignore files its listing shows
+  # opened. On POSIX, an unsorted walk of a longer one looks for every name;
+  # Windows always reads the listing whole. A listing that fails looks for
+  # every name.
   const listingHead = defaultListingHead
-    ## Entries of a directory read before its ignore files. A directory that
-    ## ends within them, or that a sorted walk reads whole, has only the
-    ## ignore files its listing shows opened. On POSIX, an unsorted walk of a
-    ## longer one looks for every name; Windows always reads the listing
-    ## whole. A listing that fails looks for every name.
+  const poolListingHead = defaultPoolListingHead
 
 proc defaultWalkOptions*(): WalkOptions =
   ## Honors every ignore file, skips hidden entries and walks unsorted.
@@ -920,8 +935,9 @@ proc readHead(
     diagnostics: var seq[Diagnostic],
     found: var set[DirMarker],
     entries: var seq[Entry],
+    limit: int,
 ): bool =
-  ## Reads up to `listingHead` entries into `entries`, noting the names
+  ## Reads up to `limit` entries into `entries`, noting the names
   ## `pushDir` looks for. Returns true when that was the whole directory, so
   ## `found` tells which ignore files and repository markers it holds.
   when defined(windows):
@@ -930,7 +946,7 @@ proc readHead(
   else:
     for entry in readEntries(opened, dir, diagnostics, found):
       entries.add entry
-      if entries.len >= listingHead:
+      if entries.len >= limit:
         return false
     true
 
@@ -1218,7 +1234,7 @@ proc enterDirectory(
   # most directories need no lookup for them.
   var found: set[DirMarker]
   var entries: seq[Entry]
-  var whole = readHead(opened, absDir, diagnostics, found, entries)
+  var whole = readHead(opened, absDir, diagnostics, found, entries, listingHead)
   if opts.sorted:
     when not defined(windows):
       if not whole:
@@ -2034,7 +2050,7 @@ proc processWalkTask(
   # As in `enterDirectory`, the listing shows which ignore files to read.
   var found: set[DirMarker]
   var entries: seq[Entry]
-  let whole = readHead(opened, absDir, diagnostics, found, entries)
+  let whole = readHead(opened, absDir, diagnostics, found, entries, poolListingHead)
   if task.relDir.len > 0:
     stack.pushDir(
       task.relDir,
