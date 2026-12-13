@@ -39,4 +39,4 @@ task bench, "Runs the corpus benchmark (needs SHIRABE_CORPUS and rg)":
 # Dependencies
 
 requires "nim >= 2.0.10"
-requires "reni >= 0.4.1"
+requires "reni >= 0.5.0"
