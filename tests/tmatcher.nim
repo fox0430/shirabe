@@ -316,6 +316,9 @@ suite "scans":
     check scan("a*", "baa") == spans([(0, 0), (1, 3)])
     check scan("a*", "baab") == spans([(0, 0), (1, 3), (4, 4)])
 
+  test "a \\K resumes where its match consumed":
+    check scan("a\\K", "aa") == spans([(1, 1), (2, 2)])
+
   test "a start keeps the bytes before it":
     check scan("^foo", "barfoo", 3).len == 0
     check scan("\\<foo", "barfoo", 3).len == 0
@@ -357,6 +360,10 @@ suite "scans":
     check scan("foo|(a+)+$", subject).len == 0
     expect RegexLimitError:
       discard scan("foo|(a+)+$", subject, stepLimit = 100)
+
+  test "no step limit at zero or less":
+    for limit in [0, -1]:
+      check scan("foo|(a+)+$", evilSubject, stepLimit = limit).len == 0
 
   test "a scan left early":
     var matcher = compileMatcher("o")
