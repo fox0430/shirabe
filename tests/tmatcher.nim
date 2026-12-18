@@ -362,8 +362,10 @@ suite "scans":
       discard scan("foo|(a+)+$", subject, stepLimit = 100)
 
   test "no step limit at zero or less":
+    # Past a limit of 100, and short enough to finish without one.
+    let subject = "aaaaaaaaaaaaaaaa" & "b"
     for limit in [0, -1]:
-      check scan("foo|(a+)+$", evilSubject, stepLimit = limit).len == 0
+      check scan("foo|(a+)+$", subject, stepLimit = limit).len == 0
 
   test "a scan left early":
     var matcher = compileMatcher("o")
