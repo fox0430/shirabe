@@ -287,6 +287,85 @@ suite "spans and iterations":
       discard matcher.find(evilSubject)
     check matcher.find("aaa").get == Span(a: 0, b: 3)
 
+proc scan(
+    pattern, subject: string, start = 0, stepLimit = DefaultStepLimit
+): seq[Span] =
+  var compiled = compileMatcher(pattern)
+  for span in compiled.matches(subject, start, stepLimit):
+    result.add span
+
+proc spans(pairs: openArray[(int, int)]): seq[Span] =
+  for (a, b) in pairs:
+    result.add Span(a: a, b: b)
+
+suite "scans":
+  test "every match, left to right":
+    check scan("fo+", "foo fooo f") == spans([(0, 3), (4, 8)])
+    check scan("zzz", "abc").len == 0
+    check scan("a", "").len == 0
+
+  test "matches on later lines":
+    check scan("foo", "foo\nbar foo\n") == spans([(0, 3), (8, 11)])
+    check scan("^b", "ab\nb\nb") == spans([(3, 4), (5, 6)])
+
+  test "empty matches step a character":
+    check scan("x*", "ab") == spans([(0, 0), (1, 1), (2, 2)])
+    check scan("x*", "日") == spans([(0, 0), (3, 3)])
+
+  test "no empty match where the last one ended, as rg":
+    check scan("a*", "baa") == spans([(0, 0), (1, 3)])
+    check scan("a*", "baab") == spans([(0, 0), (1, 3), (4, 4)])
+
+  test "a start keeps the bytes before it":
+    check scan("^foo", "barfoo", 3).len == 0
+    check scan("\\<foo", "barfoo", 3).len == 0
+    check scan("\\<foo", "bar foo", 4) == spans([(4, 7)])
+    check scan("(?<=bar)foo", "barfoo", 3) == spans([(3, 6)])
+    check scan("o", "foo", 3).len == 0
+
+  test "a start outside the subject":
+    var matcher = compileMatcher("a")
+    expect ValueError:
+      for span in matcher.matches("abc", 4):
+        discard
+    expect ValueError:
+      for span in matcher.matches("abc", -1):
+        discard
+
+  test "an uninitialized matcher raises ValueError":
+    var matcher: Matcher
+    expect ValueError:
+      for span in matcher.matches("abc"):
+        discard
+
+  test "the step limit ends the scan after the matches before it":
+    var matcher = compileMatcher("foo|(a+)+$")
+    var found: seq[Span]
+    expect RegexLimitError:
+      for span in matcher.matches("foo " & evilSubject):
+        found.add span
+    check found == spans([(0, 3)])
+    # The matcher scans on.
+    check matcher.find("aaa").get == Span(a: 0, b: 3)
+    found.setLen 0
+    for span in matcher.matches("foo aaa"):
+      found.add span
+    check found == spans([(0, 3), (4, 7)])
+
+  test "a lower step limit":
+    let subject = "aaaaaaaaaaaaaaaa" & "b"
+    check scan("foo|(a+)+$", subject).len == 0
+    expect RegexLimitError:
+      discard scan("foo|(a+)+$", subject, stepLimit = 100)
+
+  test "a scan left early":
+    var matcher = compileMatcher("o")
+    for span in matcher.matches("foo foo"):
+      check span == Span(a: 1, b: 2)
+      break
+    check matcher.find("bar baz bo").get == Span(a: 9, b: 10)
+    check matcher.find("foo foo", 3).get == Span(a: 5, b: 6)
+
 suite "threads":
   test "each thread compiles its own matcher":
     var hits: array[workerCount, int]

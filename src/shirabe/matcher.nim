@@ -8,7 +8,7 @@
 import std/options
 import reni
 
-export Span, RegexLimitError
+export Span, RegexLimitError, DefaultStepLimit
 
 const defaultMaxLineBytes* = 512
   ## `SearchOptions.maxLineBytes` when the caller leaves it unset.
@@ -46,7 +46,8 @@ type
   PatternError* = object of CatchableError
 
   Matcher* = object
-    ## Built by `newMatcher`; `find` raises `ValueError` on a zero `Matcher`.
+    ## Built by `newMatcher`; `find` and `matches` raise `ValueError` on a
+    ## zero `Matcher`.
     regex: Regex
     ctx: MatchContext
     match: Match
@@ -128,3 +129,37 @@ proc find*(matcher: var Matcher, subject: string, start = 0): Option[Span] {.gcs
       result = some(matcher.match.boundaries[0])
     else:
       result = none(Span)
+
+iterator matches*(
+    matcher: var Matcher, subject: string, start = 0, stepLimit = DefaultStepLimit
+): Span =
+  ## The matches of one left-to-right scan of `subject` from `start`, empty ones
+  ## too, as reni's `MatchScanner` walks it: the scan keeps the line it is in,
+  ## so it reads a long line once rather than once per match. Each search
+  ## resumes where the last match consumed its bytes, which is past a `\K`'s
+  ## reported span, and steps a character (a byte past a malformed one) after
+  ## an empty match. An empty match where the last match ended is skipped, as
+  ## rg does. With `\K` the scan can yield matches rg does not, since rg
+  ## resumes a byte past an empty reported span: `a\K` over "aa" gives the
+  ## empty spans at 1 and 2 here, and only the one at 1 in rg. Searches see
+  ## the whole `subject`, so `^`, `\<` and lookbehinds see the bytes before
+  ## `start`. `subject` must not change while the loop runs: the scan keeps
+  ## what it read of the current line. `stepLimit` bounds each position the
+  ## scan tries, and zero or less means no bound. Raises `RegexLimitError` past
+  ## it, after the matches before, and `ValueError` as `find` does.
+  if matcher.ctx == nil:
+    raise newException(ValueError, "the matcher is not initialized")
+  var scanner = initMatchScanner(subject, start, stepLimit = stepLimit)
+  var lastEnd = -1
+  while true:
+    # The cast covers the same reni global as in `newMatcher`.
+    var found: bool
+    {.cast(gcsafe).}:
+      found = scanNext(scanner, matcher.ctx, subject, matcher.regex, matcher.match)
+    if not found:
+      break
+    let span = matcher.match.boundaries[0]
+    if span.a == span.b and span.a == lastEnd:
+      continue
+    lastEnd = span.b
+    yield span
