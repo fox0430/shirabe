@@ -1,6 +1,6 @@
 # Package
 
-version = "0.2.1"
+version = "0.3.0"
 author = "Shuu"
 description = "Gitignore-aware recursive file listing and grep"
 license = "MIT"
